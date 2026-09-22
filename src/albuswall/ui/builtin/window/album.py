@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QListView, QScrollArea)
 
 from ..widgets.blur_overlay_label import BlurLabel
-from ..widgets.horizontal_square_scroll_area import HorizontalSquareScrollArea
+from ..widgets.square_grid import SquareGridView
 from ..utils.qt_objectname_utils import auto_set_object_names
 
 
@@ -25,7 +25,7 @@ class Album(BlurLabel):
     option_layout: QHBoxLayout
     edit_button: QPushButton
     add_button: QPushButton
-    view: HorizontalSquareScrollArea
+    view: SquareGridView
     more_view: QListView
 
     def __init__(self,
@@ -92,7 +92,7 @@ class Album(BlurLabel):
         self.option_layout.addWidget(self.edit_button)
         self.option_layout.addWidget(self.add_button)
 
-        self.view = HorizontalSquareScrollArea(parent=self.content)
+        self.view = SquareGridView(parent=self.content)
 
         self.hover_layout.addLayout(self.option_layout)
         self.hover_layout.addWidget(self.view)

@@ -55,8 +55,49 @@ class Presenter(QObject):
             self._target.album.close_button.clicked,
             self._target.overlay.show_blank
         )
+        self._connector(
+            self._target.menu.source_action.triggered,
+            lambda: self._target.overlay.setCurrentWidget(
+                self._target.source
+            )
+        )
+        self._connector(
+            self._target.source.close_button.clicked,
+            self._target.overlay.show_blank
+        )
+
+        self._connector(
+            self._target.menu.setting_action.triggered,
+            lambda: self._target.overlay.setCurrentWidget(
+                self._target.setting
+            )
+        )
+        self._connector(
+            self._target.setting.close_button.clicked,
+            self._target.overlay.show_blank
+        )
+        # # 菜单"设置" → 走 _open_setting（会先把浮动/关闭的 dock 收回，再切页）
         # self._connector(
-        #     self._target.menu.
+        #     self._target.menu.setting_action.triggered,
+        #     self._open_setting,
+        # )
+        #
+        # # dock 被用户关闭 → overlay 切空白
+        # self._connector(
+        #     self._target.setting_station.widget_closed,
+        #     self._target.overlay.show_blank,
+        # )
+        #
+        # # dock 被拖出成独立窗口 → overlay 切空白
+        # self._connector(
+        #     self._target.setting_station.dock_floated,
+        #     self._target.overlay.show_blank,
+        # )
+
+        # 拖回停靠：不自动切页（保持用户当前的页）
+        # self._connector(
+        #     self._target.setting_station.dock_docked,
+        #     lambda: self._target.overlay.setCurrentWidget(self._target.setting_station),
         # )
 
     def _apply_style_sheet(self, config: "Configue") -> None:
@@ -96,6 +137,20 @@ class Presenter(QObject):
         except Exception as e:
             _logger.error(f"Slot({slot}) connect Signal({signal}) "
                           f"failed as %s", e)
+
+    # def _open_setting(self) -> None:
+    #     """每次打开设置页：先把浮动/关闭的 dock 收回、恢复，再切页。"""
+    #     station = self._target.setting_station
+    #     dock = station.dock
+    #
+    #     # 关掉过 → 恢复显示
+    #     station.show_dock()
+    #
+    #     # 浮动过 → 收回停靠（会顺带触发 dock_docked，无害）
+    #     if dock is not None and dock.isFloating():
+    #         dock.setFloating(False)
+    #
+    #     self._target.overlay.setCurrentWidget(station)
 
 
 WindowPresenter = Presenter
