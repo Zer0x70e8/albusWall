@@ -42,12 +42,16 @@ class PassthroughStack(QStackedWidget):
             # 统一入口：不管走 setCurrentIndex(0) 还是 show_blank，行为一致
             self.show_blank()
             return
+        if index < 0 or index >= self.count():  # ← 越界就忽略
+            return
         super().setCurrentIndex(index)
         self._sync_interaction_state()
 
     def setCurrentWidget(self, widget) -> None:
         if widget is self._blank_page:
             self.show_blank()
+            return
+        if self.indexOf(widget) < 0:  # ← 不在栈里就别调
             return
         super().setCurrentWidget(widget)
         self._sync_interaction_state()

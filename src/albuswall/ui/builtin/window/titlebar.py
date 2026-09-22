@@ -32,7 +32,8 @@ class TitleBar(QWidget):
     close_button: CloseButton
 
     tool_bar: QWidget
-    tool_bar_layout: QHBoxLayout
+    tool_bar_layout: QVBoxLayout
+    tool_bar_sub_layout: QHBoxLayout
     tool_bar_holder: QWidget
     tool_bar_holder_layout: QHBoxLayout
 
@@ -52,6 +53,11 @@ class TitleBar(QWidget):
         super().__init__(parent)
 
         self._vo: TitleBarVO = TitleBarVO()
+        self._default_texts: dict[str, str] = {
+            "album": self.tr("album"),
+            "extra": self.tr("extra"),
+            "search": self.tr("search"),
+        }
 
         self.setup_ui()
 
@@ -62,10 +68,10 @@ class TitleBar(QWidget):
             camel_case=True,
             overwrite=True
         )
-        # self.floating_search_bar.setObjectName("SearchBar")
-
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(50, lambda: print(self.extra_button.objectName()))
+        # # self.floating_search_bar.setObjectName("SearchBar")
+        #
+        # from PySide6.QtCore import QTimer
+        # QTimer.singleShot(50, lambda: print(self.extra_button.objectName()))
 
     @property
     def vo(self) -> TitleBarVO:
@@ -98,9 +104,10 @@ class TitleBar(QWidget):
 
         # ---------------- 工具栏 ----------------
         self.tool_bar = QWidget(self)
-        self.tool_bar_layout = QHBoxLayout(self.tool_bar)
-        self.tool_bar_layout.setContentsMargins(0, 0, 0, 0)
-        self.tool_bar_layout.setSpacing(0)
+        self.tool_bar_layout = QVBoxLayout(self.tool_bar)
+        self.tool_bar_sub_layout = QHBoxLayout()
+        self.tool_bar_sub_layout.setContentsMargins(0, 0, 0, 0)
+        self.tool_bar_sub_layout.setSpacing(0)
 
         self.tool_bar_holder = QWidget(self.tool_bar)
         self.tool_bar_holder_layout = QHBoxLayout(self.tool_bar_holder)
@@ -135,8 +142,14 @@ class TitleBar(QWidget):
         self.tool_bar_holder_layout.addWidget(self.search_button)
         self.tool_bar_holder_layout.addWidget(self.extra_button)
 
-        self.tool_bar_layout.addLayout(self.title_and_icon_layout)
-        self.tool_bar_layout.addWidget(self.tool_bar_holder)
+        self.tool_bar_sub_layout.addLayout(self.title_and_icon_layout)
+        self.tool_bar_sub_layout.addWidget(
+            self.tool_bar_holder,
+            alignment=Qt.AlignmentFlag.AlignTop
+        )
+
+        self.tool_bar_layout.addLayout(self.tool_bar_sub_layout)
+        self.tool_bar_layout.addStretch(1)
 
         layout.addWidget(self.action_bar)
         layout.addWidget(self.tool_bar)
@@ -175,21 +188,6 @@ class TitleBar(QWidget):
         self._apply_vo(vo)
 
     # ---------------- 内部渲染 ----------------
-
-    @staticmethod
-    def _apply_icon(button: QPushButton, icon: Optional[Path]) -> None:
-        """图标字段：None 跳过；Path 设置图标（不触碰文本）。"""
-        if icon is None:
-            return
-        button.setIcon(QIcon(str(icon)))
-
-    @staticmethod
-    def _apply_text(button: QPushButton, text: Optional[str]) -> None:
-        """文本字段：None 跳过；str 设置文本（不触碰图标）。"""
-        if text is None:
-            return
-        button.setText(str(text))
-
     def _apply_vo(self, vo: TitleBarVO) -> None:
         # window_title：纯文本字段
         if vo.window_title is not None:
@@ -229,19 +227,26 @@ class TitleBar(QWidget):
             self.sub_title.setText(description)
             self.sub_title.setVisible(description != "")
 
-        # 三个按钮：图标和文本分开处理，互不干扰
-        self._apply_icon(self.album_button, vo.album_icon)
-        self._apply_icon(self.extra_button, vo.extra_icon)
-        self._apply_icon(self.search_button, vo.search_icon)
+        # # 三个按钮：图标和文本分开处理，互不干扰
+        # self._apply_icon(self.album_button, vo.album_icon)
+        # self._apply_icon(self.extra_button, vo.extra_icon)
+        # self._apply_icon(self.search_button, vo.search_icon)
+        #
+        # self._apply_text(self.album_button, vo.album_text)
+        # self._apply_text(self.extra_button, vo.extra_text)
+        # self._apply_text(self.search_button, vo.search_text)
+        #
+        # # 按钮显隐交给渲染层决定：这里只保证"有图标或有文本"的可见性
+        # for btn in (self.album_button, self.extra_button, self.search_button):
+        #     has_content = bool(btn.icon().isNull()) is False or bool(btn.text())
+        #     btn.setVisible(has_content)
 
-        self._apply_text(self.album_button, vo.album_text)
-        self._apply_text(self.extra_button, vo.extra_text)
-        self._apply_text(self.search_button, vo.search_text)
-
-        # 按钮显隐交给渲染层决定：这里只保证"有图标或有文本"的可见性
-        for btn in (self.album_button, self.extra_button, self.search_button):
-            has_content = bool(btn.icon().isNull()) is False or bool(btn.text())
-            btn.setVisible(has_content)
+        self._apply_button(
+            self.album_button, vo.album_icon, vo.album_text, "album")
+        self._apply_button(
+            self.extra_button, vo.extra_icon, vo.extra_text, "extra")
+        self._apply_button(
+            self.search_button, vo.search_icon, vo.search_text, "search")
 
         if vo.search_expanded is not None:
             (self.floating_search_bar.expand
@@ -261,3 +266,38 @@ class TitleBar(QWidget):
             parent,
             self.action_bar.rect().bottomLeft()
         ).y()
+
+    def refresh_translations(self) -> None:
+        self._default_texts = {
+            "album": self.tr("album"),
+            "extra": self.tr("extra"),
+            "search": self.tr("search"),
+        }
+        self._apply_vo(self._vo)  # 重刷按钮文案
+
+    def _apply_button(
+            self,
+            button: QPushButton,
+            icon: Optional[Path],
+            text: Optional[str],
+            fallback_key: str,
+    ) -> None:
+        """渲染策略：
+
+        - 有图标  -> 只显示图标（清空文本，避免"图标+文字"并排）
+        - 无图标  -> 显示文本；文本为空则回退到 self._default_texts
+        - 两者都空 -> 隐藏按钮（正常情况不会走到，仅作为兜底）
+        """
+        if icon is not None:
+            button.setIcon(QIcon(str(icon)))
+            button.setText("")
+        else:
+            # 显式清空图标，避免刷新时残留上一张图
+            button.setIcon(QIcon())
+            if text:
+                button.setText(str(text))
+            else:
+                button.setText(self._default_texts.get(fallback_key, ""))
+
+        has_content = (not button.icon().isNull()) or bool(button.text())
+        button.setVisible(has_content)

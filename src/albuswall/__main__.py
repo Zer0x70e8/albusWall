@@ -41,15 +41,20 @@ def _boot(app: Application) -> None:
         builtin_package="albuswall.plugins",
         user_dir=DATA_FILE_PATH / "plugins",
     )
-    plugin_disables = parse_section_file(
-        CONFIG_FILE_PATH / CONFIG_FILE_NAME,
-        "plugin_disables",
-        required=False,
-    )
+    conf_file = CONFIG_FILE_PATH / CONFIG_FILE_NAME
+    if conf_file.is_file():
+        plugin_disables = parse_section_file(
+            conf_file,
+            "plugin_disables",
+            required=False,
+        )
+    else:
+        _logger.info("Not found config file: %s", conf_file)
+        plugin_disables = {}
 
     app.plugins.activate(container, disabled=plugin_disables)
 
-    setup_config(container, CONFIG_FILE_PATH / CONFIG_FILE_NAME)
+    setup_config(container, conf_file)
     setup_log(container)
     app.log_enable = True
     register_database(container)

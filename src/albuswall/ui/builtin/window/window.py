@@ -11,6 +11,8 @@ from .titlebar import TitleBar
 from .content import Content
 from .album import Album
 from .menu import Menu
+from .source import IngestSource
+from ..setting import Setting, StackStation as SettingStation
 
 from ..widgets.passthrough_stack_widget import PassthroughStack
 
@@ -24,7 +26,10 @@ class Window(QWidget):
     content: Content
     overlay: PassthroughStack
     album: Album
+    source: IngestSource
     menu: Menu
+    setting: Setting
+    setting_station: SettingStation
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,6 +86,17 @@ class Window(QWidget):
         self.title_bar.extra_button.setMenu(self.menu)
 
         #
+        self.source = IngestSource(self)
+        self.overlay.addWidget(self.source)
+
+        # setting
+        self.setting = Setting(None)
+        self.setting.enable_close_button = True
+        # self.setting_station = SettingStation(self)
+        # self.setting_station.set_widget(self.setting, self.tr("setting"))
+        self.overlay.addWidget(self.setting)
+
+        #
         self.overlay.raise_()
         self.content.lower()
         self.back_ground.lower()
@@ -89,6 +105,7 @@ class Window(QWidget):
 
     def _update_overlay_geometry(self):
         y = self.title_bar.action_bar_bottom_y_in_parent + 1
+        # y = y + self.main_layout.spacing()
         self.overlay.setGeometry(
             0,
             y,
