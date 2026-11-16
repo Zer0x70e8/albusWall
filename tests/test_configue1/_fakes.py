@@ -98,3 +98,28 @@ def _merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
         else:
             out[key] = deepcopy(value)
     return out
+
+
+class StaticTextStore:
+    """TextStore 替身：所有路径都「已存在」，读出来的是同一份文本。
+
+    「文件里有值」的用例需要它——``MissingTextStore`` 永远报不存在，会让
+    ``load()`` 走 optional 占位分支（只剩默认值）。
+    """
+
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.written: dict[Path, str] = {}
+
+    def exists(self, path: Path) -> bool:
+        return True
+
+    def read_text(self, path: Path) -> str:
+        return self.text
+
+    def write_text(self, path: Path, text: str) -> None:
+        self.written[path] = text
+        self.text = text
+
+    def __repr__(self) -> str:
+        return f"StaticTextStore({self.text!r})"
