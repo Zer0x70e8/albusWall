@@ -15,8 +15,10 @@
   codec）、``ValueCodec``（文本 ⇄ typed 值）、``Serializer``（typed ⇄ 结构树）、
   ``BackendRegistry``、``TextStore``（文件文本读写）、``DeclarationSource``
   （声明表只读视图），外加 ``DELETE`` 与树类型别名；
-* ``coercion``    —— ``IniValueCodec``：``ValueCodec`` 的默认实现（类型转换
-  原语）。它取代了已删除的 ``utils/ini_parser.py``，且**只**经协议注入；
+* ``coercion``    —— **包**：``IniValueCodec``（``ValueCodec`` 的默认实现）是
+  唯一对外名字，内部按层拆成 ``scalars`` / ``containers`` / ``unions`` /
+  ``json_io`` / ``text_safety`` / ``primitives`` / ``codec``（见该包 docstring）。
+  它取代了已删除的 ``utils/ini_parser.py``，且**只**经协议注入；
 * ``serializer``  —— ``DefaultSerializer``：typed 树 ⇄ 结构树的默认实现，
   ``codec`` 由构造参数注入；
 * ``configue``    —— 运行期 ``Configue``：四个协作者（声明表 / 后端注册表 /

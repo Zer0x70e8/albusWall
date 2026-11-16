@@ -6,7 +6,7 @@
 
 原本还挂着 ``ini_parser``（INI 文本 ⇄ typed 值的转换原语 + 两套
 ``configparser`` 子类）。那个模块已删除：转换原语搬进
-``configue/coercion.py``（``IniValueCodec``，按 ``ports.ValueCodec`` 协议由
+``configue/coercion/``（``IniValueCodec``，按 ``ports.ValueCodec`` 协议由
 装配层注入），格式解析归 ``infrastructure.config.ini``。这里不再有它。
 """
 
