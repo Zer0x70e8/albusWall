@@ -114,7 +114,7 @@ class DeleteType:
     def __repr__(self) -> str:
         return "DELETE"
 
-    def __reduce__(self):
+    def __reduce__(self) -> Any:
         # pickle / deepcopy 都走这里：复制之后仍是同一个单例，
         # ``value is DELETE`` 这类身份判断才不会在深拷贝后静默失效。
         return (_get_delete, ())
