@@ -72,6 +72,7 @@ from .registry import (
     classes_in,
     configclass,
     current_config,
+    use_config,
     declarations,
     default_registry,
     field,
@@ -102,7 +103,8 @@ __all__ = [
     "Declarations",
     "default_registry",
     "fork_registry",
-    # 当前配置器的显式注入点（装配层用；测试可注入自己的实例）
+    # 当前 Resolver 的显式绑定入口（装配层用；测试可嵌套自己的实例）
+    "use_config",
     "set_config_provider",
     "current_config",
     # 运行期（四个协作者全部由 registry_config 注入容器后装配）
