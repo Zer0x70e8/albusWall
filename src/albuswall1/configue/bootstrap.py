@@ -11,8 +11,9 @@
                                    **不注册** ``config`` 别名。
 2. ``setup_config(container)``    **组装**：从容器取原料 → 显式构造
                                    ``Configue`` → ``load()`` → ``bind()`` →
-                                   把实例写进容器（``config`` / ``configue``），
-                                   并把「取当前实例」的函数注入声明表。
+                                   把实例写进容器（``config`` / ``configue``）。
+                                   ``bind()`` 就是「在当前上下文里 ``use_config``」，
+                                   描述符因此不需要任何全局注册表。
 ===============================  ==============================================
 
 顺序契约::
@@ -266,10 +267,10 @@ def setup_config(container: "Container") -> "Configue":
 
     组装完做两件「接线」：
 
-    * ``config.bind()``：登记为默认实例（构造函数本身没有全局副作用）；
-    * ``registry_module.set_config_provider(lambda: container.get("config"))``：
-      把「取当前配置器」注入声明表，于是 ``@configclass`` 描述符不必 import
-      运行期实现。
+    * ``config.bind()``：把实例设为**当前作用域**的 Resolver（构造函数本身没有
+      全局副作用）。这是 ``use_config(cfg)`` 的常驻版本——单实例就是「在最外层
+      绑一次」，多实例（嵌套 / 协程）走同一条路径；
+    * 把实例写进容器的 ``config`` / ``configue`` 两个键（阶段 2 的唯一写入点）。
 
     Returns:
         组装好的 ``Configue`` 实例。
@@ -299,11 +300,8 @@ def setup_config(container: "Container") -> "Configue":
     )
     config.load()
 
-    # 接线：默认实例 + 声明表的取值函数（两者都是显式注入，不是隐式全局）
+    # 接线：把实例设为当前 Resolver（显式注入，不是隐式全局）
     config.bind()
-    provide = getattr(declarations, "set_config_provider", None)
-    if callable(provide):
-        provide(lambda: container.get("config"))
 
     container.set("config", config)
     container.set("configue", config)

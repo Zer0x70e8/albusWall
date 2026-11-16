@@ -161,10 +161,15 @@ def _config_node(key: str) -> tuple[str, str, str]:
 
 
 def _current_config() -> Any:
-    """当前已组装的 ``Configue``（``setup_config`` 之后才有）。"""
-    from albuswall1.configue import Configue  # noqa: PLC0415  避免导入期循环
+    """当前作用域里的 ``Configue``（``setup_config`` / ``use_config`` 之后才有）。
 
-    config = Configue._instance  # noqa: SLF001  唯一的装配点写入它
+    走 ``configue.registry.current_config()``（ContextVar），不读
+    ``Configue._instance``：「当前配置器」是上下文的事实，不是一个进程级
+    最后写者——日志装配因此能在嵌套作用域 / 多实例下读到对的那一份。
+    """
+    from albuswall1.configue.registry import current_config  # noqa: PLC0415
+
+    config = current_config()
     if config is None:
         raise RuntimeError(
             "no Configue assembled; call configue.bootstrap.setup_config() first"
