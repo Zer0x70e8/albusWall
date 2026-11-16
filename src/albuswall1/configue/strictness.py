@@ -21,12 +21,19 @@
 ``dump`` 的静默降级是被明令禁止的（写坏配置比写失败痛得多，C5）。所以
 ``STRICT`` 不等于「读写都严格」，它只描述**读**。
 
-默认值
-======
+两个默认值，不是一件事
+======================
 
-本 release 默认 ``LEGACY``（行为零变化）；下一个 release 改成 ``STRICT``。
-那个计划写在 ``CHANGELOG`` 与 :data:`DEFAULT_STRICTNESS` 的注释里，**代码里
-不留两条默认值**。
+**装配层的默认是 ``STRICT``**（:data:`SPEC_STRICTNESS`）：新装配
+（``registry_config()`` / ``ConfigSpec``）产出的 ``Configue`` 一律严格读，
+写错类型当场炸。这是应用自己的意图，也是本批迁移的目标。
+
+**``Configue.__init__`` 的默认仍是 ``LEGACY``**（:data:`DEFAULT_STRICTNESS`）：
+直接构造 ``Configue`` 的外部 / 遗留调用方看到的行为一个字都没变——它们没有
+``spec``，不该被装配层的策略静默改掉；想严格就显式传 ``strictness=STRICT``。
+
+下一个 release 把 :data:`DEFAULT_STRICTNESS` 也翻成 ``STRICT`` 并删除
+``LEGACY`` 分支（见两个常量的 TODO）。
 
 迁移期辅助
 ==========
@@ -40,7 +47,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-__all__ = ["Strictness", "DEFAULT_STRICTNESS"]
+__all__ = ["Strictness", "DEFAULT_STRICTNESS", "SPEC_STRICTNESS"]
 
 
 class Strictness(Enum):
@@ -60,8 +67,19 @@ class Strictness(Enum):
         return self.value
 
 
-#: 本 release 的默认级别。
+#: **``Configue.__init__`` 的默认**（外部 / 遗留调用方）。
+#:
+#: 直接构造 ``Configue`` 的代码没有 ``spec``，所以它的默认值只服务于「行为
+#: 不变」；装配层**不**用它（见 :data:`SPEC_STRICTNESS`）。
 #:
 #: TODO(flip to STRICT)：一个 release 之后改成 ``Strictness.STRICT``，并删除
 #: ``LEGACY`` 分支（``coercion/unions.py``、``coercion/containers.py``）。
 DEFAULT_STRICTNESS: Strictness = Strictness.LEGACY
+
+#: **装配层的默认**（``ConfigSpec.strictness`` / ``registry_config()``）。
+#:
+#: 新装配一律走严格读：``albuswall1`` 自己的配置（``main.py`` → ``setup_config``）
+#: 就是这个路径，所以应用内部是 ``STRICT``；「兼容默认走 ``LEGACY``」只针对
+#: 不经装配、直接构造 ``Configue`` 的遗留调用方。两条路径由**一个 spec 字段**
+#: 决定，不会各自漂移。
+SPEC_STRICTNESS: Strictness = Strictness.STRICT

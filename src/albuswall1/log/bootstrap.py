@@ -161,18 +161,37 @@ def _config_node(key: str) -> tuple[str, str, str]:
 
 
 def _current_config() -> Any:
-    """当前作用域里的 ``Configue``（``setup_config`` / ``use_config`` 之后才有）。
+    """当前**作用域**里的 ``Configue``（``setup_config`` / ``use_config`` 之后才有）。
 
     走 ``configue.registry.current_config()``（ContextVar），不读
     ``Configue._instance``：「当前配置器」是上下文的事实，不是一个进程级
-    最后写者——日志装配因此能在嵌套作用域 / 多实例下读到对的那一份。
+    最后写者。
+
+    调用栈与本函数的边界（改前先读）：
+
+    * **装配路径不经过这里**：``setup_log(container)`` 用
+      ``container.require("config")`` 拿到实例（第 414 行），再显式传给
+      ``log_config_file(config)`` / ``apply_log_level(config=...)``。
+      所以 ``main.py`` 的装配在任何线程 / 任务里都能跑。
+    * 只有**便捷重载**用三件事的「省略 config」形态：
+      ``log_config_file()`` / ``_read(key)`` / ``apply_log_level()``。它们要求
+      调用方已经在活动作用域里（``setup_config`` 之后、同上下文），与
+      ``@configclass`` 描述符完全同一条规则——**跨线程 / 跨任务不会继承**。
+    * 后台线程 / 协程里要读配置，**传 ``config=``**（production 代码一律如此），
+      或者自己 ``with use_config(cfg):`` 进入作用域。不要指望这里回落全局单例：
+      那会让「作用域」和「进程最后写者」两套语义同时存在。
+
+    TODO(如果将来真的需要跨线程读)：在装载/启动处把 ``container.require("config")``
+    传给需要它的线程，而不是给本函数加 ``_instance`` 兜底。
     """
     from albuswall1.configue.registry import current_config  # noqa: PLC0415
 
     config = current_config()
     if config is None:
         raise RuntimeError(
-            "no Configue assembled; call configue.bootstrap.setup_config() first"
+            "no Configue in this context; call configue.bootstrap.setup_config() "
+            "first, wrap the scope in use_config(cfg), or pass config= explicitly "
+            "(log_config_file(config) / apply_log_level(config=...))"
         )
     return config
 

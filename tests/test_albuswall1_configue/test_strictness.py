@@ -35,7 +35,7 @@ from albuswall1.configue import (
 )
 from albuswall1.configue.bootstrap import DEFAULT_FORMATS, default_assembler
 from albuswall1.configue.serializer import DefaultSerializer
-from albuswall1.configue.strictness import DEFAULT_STRICTNESS
+from albuswall1.configue.strictness import DEFAULT_STRICTNESS, SPEC_STRICTNESS
 from albuswall1.core import Container
 
 from ._fakes import FakeSerializer, MissingTextStore
@@ -49,9 +49,16 @@ def _codec(level: Strictness) -> IniValueCodec:
 # codec：三个级别的分流
 # ---------------------------------------------------------------------------
 
-def test_default_level_is_legacy_for_this_release() -> None:
+def test_two_defaults_are_different_things() -> None:
+    """装配层默认 STRICT；``Configue.__init__`` 默认 LEGACY。**不是一件事**。"""
+    assert SPEC_STRICTNESS is Strictness.STRICT
     assert DEFAULT_STRICTNESS is Strictness.LEGACY
+
+    # codec 的默认跟 Configue.__init__ 一致（遗留调用方的行为不变）
     assert IniValueCodec().strictness is Strictness.LEGACY
+
+    # spec 的默认是 STRICT（新装配一律严格读）
+    assert ConfigSpec(config_dir="/tmp").strictness is Strictness.STRICT
 
 
 def test_optional_failure_by_level() -> None:
@@ -236,6 +243,39 @@ def test_tolerant_load_also_yields_none_for_optional(tmp_path: Path) -> None:
     with use_config(config):
         assert Conf().port is None
         assert config.strictness is Strictness.TOLERANT
+
+
+def test_registry_config_defaults_to_strict(tmp_path: Path) -> None:
+    """``registry_config(container, dir, file)`` 不传级别时是 STRICT（不是 LEGACY）。"""
+    from albuswall1.configue.bootstrap import CONFIG_SPEC_KEY
+
+    container = Container()
+    registry_config(container, tmp_path, "config.ini")
+    spec = container.get(CONFIG_SPEC_KEY)
+    assert spec.strictness is Strictness.STRICT
+
+    config = setup_config(container)
+    assert config.strictness is Strictness.STRICT
+
+
+def test_bootstrap_configue_strictness_equals_the_spec(tmp_path: Path) -> None:
+    """硬要求：装配产出的 ``Configue.strictness`` == ``spec.strictness``。"""
+    for level in Strictness:
+        container = Container()
+        registry_config(container, tmp_path, "config.ini", strictness=level)
+        config = setup_config(container)
+        assert config.strictness is level
+        assert config._serializer.codec.strictness is level  # noqa: SLF001
+
+
+def test_main_boot_declares_strict_explicitly() -> None:
+    """组合根（``main.py``）显式写 STRICT，不靠默认值。"""
+    import inspect
+
+    from albuswall1 import main as app_main
+
+    source = inspect.getsource(app_main._boot)
+    assert "strictness=Strictness.STRICT" in source
 
 
 def test_strictness_capability_flows_without_bootstrap_edits(tmp_path: Path) -> None:

@@ -488,6 +488,31 @@ class Declarations:
         """已 ``@configclass`` 的声明（``ClassInfo``）。"""
         return self.classes
 
+    # ---- 拒绝写入（语义收窄的显式化）----------------------------------------
+
+    def reg(self, *args: Any, **kwargs: Any) -> None:
+        """**快照不可登记**：这里收窄了 ``Configue.registry`` 的语义。
+
+        改造前 ``Configue.registry`` 返回的是活表（模块 / 登记表对象），
+        ``config.registry.reg(...)`` 真的能往里塞。现在运行期只持有冻结快照，
+        想登记就去拿 ``DeclarationRegistry``（容器 ``config_registry``，或
+        ``default_registry()`` / ``fork()``）。这里显式抛 ``TypeError``
+        而不是让 ``AttributeError`` 去猜：调用方看得到「为什么不行、该改用什么」。
+        """
+        raise TypeError(
+            "Declarations is a frozen snapshot and cannot be registered into; "
+            "use the DeclarationRegistry instead (container key "
+            "'config_registry', registry.default_registry() or .fork())"
+        )
+
+    def configclass(self, *args: Any, **kwargs: Any) -> Callable[[type], type]:
+        """**快照不可登记**（同 :meth:`reg`）。"""
+        raise TypeError(
+            "Declarations is a frozen snapshot and cannot be registered into; "
+            "use the DeclarationRegistry instead (container key "
+            "'config_registry', registry.default_registry() or .fork())"
+        )
+
     # ---- 便捷查询 -----------------------------------------------------------
 
     def file(self, name: str) -> FileInfo | None:
@@ -717,21 +742,26 @@ class _ConfigSlot:
     ``Config().debug = x`` 这类**实例级**赋值。
 
     重要边界：Python 没有 metaclass 拦截时，**类级赋值 ``Config.debug = x``
-    会直接替换掉本描述符**。因此访问层不应依赖「类属性始终是 slot」这一前提，
-    路由与状态一律以 ``_CLASSES[type(instance)]`` 为准。
+    会直接替换掉本描述符**。所以「类属性始终是 slot」不是可依赖的前提——谁被
+    换掉了，谁就不在寻址范围内（``_slots_of`` 只看还剩哪些 slot）。
 
-    ``type`` / ``default`` 在 ``configclass`` 构造时即回填，是**装饰时快照**；
-    访问层可直接 ``Config.debug.type`` / ``Config.debug.default`` 读取
-    （在未被类级覆盖前）。运行时路由不走这两个字段，走 ``_CLASSES``。
+    ``type`` / ``default`` / ``file`` / ``owner`` 在 ``configclass`` 构造时即
+    回填，是**装饰时快照**；访问层可直接 ``Config.debug.type`` 之类读取
+    （在未被类级覆盖前）。运行时路由只用这四个快照字段，不查任何表。
 
     ``self.path`` 存**完整 field_path**（如 ``("database", "connection", "host")``）；
-    节点标识由 ``_node_key(self.file, self.path)`` 组合而成——``file`` / ``owner``
-    是**装饰期快照**，因此描述符的寻址不依赖任何登记表：它只认
-    ``self`` + 上下文里的 Resolver，多实例 / ``fork()`` 出来的登记表天然隔离。
+    节点标识由 ``_node_key(self.file, self.path)`` 组合而成，因此描述符的寻址
+    不依赖任何登记表：多实例 / ``fork()`` 出来的登记表天然隔离。
 
-    契约（与旧实现一致）：委身于别的类的描述符（``class Stranger: x = Core.x``）
-    仍然报 ``ConfigClassNotRegistered``——``owner`` 不匹配就说明这不是它该服务的
-    实例。
+    两条**语义收窄**（改造前的行为在括号里，改动前请先读）：
+
+    1. **借用**（``class Stranger: x = Core.x``）：``owner`` 不匹配 →
+       ``ConfigClassNotRegistered``（改造前也是报错，一致）。
+    2. **继承**：字段只属于声明它的类。子类**没**装饰 → 报错（一致）；子类
+       **装饰了但没重声明该字段** → 也报错（改造前会静默读**子类登记的文件**
+       里的同名节点——那等于「同一个字段两种解释」，与 ``@configclass``
+       「只读取自身注解，不收集父类字段」的契约相反）。要用就在子类文件里
+       重声明：那时 slot 的 ``file`` / ``owner`` 都是子类自己的。
     """
 
     __slots__ = ("path", "type", "default", "file", "owner")

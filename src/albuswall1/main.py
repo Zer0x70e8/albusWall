@@ -46,6 +46,7 @@ from pathlib import Path
 
 from albuswall1.command import registry_command_registry
 from albuswall1.configue.bootstrap import registry_config, setup_config
+from albuswall1.configue.strictness import Strictness
 from albuswall1.core import Application, Container, ExitCode, Runtime
 from albuswall1.infrastructure import registry_infrastructure
 from albuswall1.infrastructure.platform.paths import CONFIG as _CONFIG_DIR
@@ -70,7 +71,14 @@ def _boot(app: Application) -> None:
     #   序列化器、级别 / 格式 / 缓冲等原料进容器），不构造任何最终对象；
     #   setup_config 才从容器取原料组装（构造 Configue + load() + 写 config /
     #   configue 两个键）。
-    registry_config(container, CONFIG_DIR, CONFIG_FILE_NAME)
+    #
+    #   strictness 在组合根**显式**写出来（不靠默认值）：albuswall1 自己的配置
+    #   走严格读——读不出来的值当场炸，而不是悄悄变成 None。Configue.__init__
+    #   的默认仍是 LEGACY，那是留给「不经装配、直接构造」的外部调用方的兼容面。
+    registry_config(
+        container, CONFIG_DIR, CONFIG_FILE_NAME,
+        strictness=Strictness.STRICT,
+    )
     setup_config(container)
     registry_log(container)
     app.resolve_slot("config")
