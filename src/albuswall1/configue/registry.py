@@ -85,14 +85,18 @@ from __future__ import annotations
 
 import logging
 import types
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     ClassVar,
     Iterable,
+    Iterator,
     Literal,
     Union,
     get_args,
@@ -108,6 +112,9 @@ from .errors import (
 )
 from .utils.annotation import resolve_annotation
 
+if TYPE_CHECKING:  # 只做注解：描述符路由面是协议，不在运行期 import 实现
+    from .ports import ConfigResolver
+
 __all__ = [
     "ROOT",
     "NodeKey",
@@ -117,6 +124,7 @@ __all__ = [
     "classes_in",
     "declarations",
     "registered_files",
+    "use_config",
     "set_config_provider",
     "current_config",
     "release_config_provider",
@@ -801,77 +809,109 @@ class _ConfigSlot:
 
 
 # ---------------------------------------------------------------------------
-# 访问层辅助（当前配置器由**装配层注入**，本模块不 import 运行期实现）
+# 访问层路由：当前 Resolver 放在 ContextVar 里（不 import 运行期实现）
 # ---------------------------------------------------------------------------
 
-#: 「当前配置器」的取值函数；由装配层（``configue.bootstrap.setup_config``）
-#: 通过 :func:`set_config_provider` 注入。``None`` = 还没装配。
-_CONFIG_PROVIDER: "Callable[[], Any] | None" = None
+#: 「当前 Resolver」的上下文位。存的是**Resolver 值本身**，不是「域 key」：
+#: 域 → Resolver 的映射（如果有）属于装配层，且只在作用域进入时查一次。
+#:
+#: 为什么是 ContextVar 而不是模块级变量：嵌套 ``use_config`` 要能「退出恢复
+#: 外层」，asyncio 任务之间要隔离，单实例场景又是同一条路径——``setup_config``
+#: 调一次 ``Configue.bind()`` 就等价于在最外层 ``use_config``。模块级单槽位
+#: 做不到这三点中的任何一个（两个 Configue 并存时描述符永远读后装配的那个）。
+_current: ContextVar["ConfigResolver | None"] = ContextVar(
+    "albuswall1_config_resolver", default=None,
+)
+
+
+@contextmanager
+def use_config(resolver: "ConfigResolver | None") -> Iterator["ConfigResolver | None"]:
+    """把 ``resolver`` 设为当前作用域的 Resolver（contextmanager）。
+
+    ::
+
+        with use_config(cfg):
+            Conf.debug        # 读 cfg
+        # 退出后恢复进入前的 Resolver（嵌套时是外层 Resolver，最外层是 None）
+
+    传 ``None`` 就是「显式清空」——它和「从没设过」在语义上完全等价（都会被
+    ``_get_configue`` 判成 ``ConfigMissingError``），这样测试可以手动模拟
+    「还没装配」。
+
+    这是**唯一**的运行期绑定入口；``Configue.bind()`` 是它的常驻版本（用
+    token 记住上一个值，``close()`` 时还原）。
+    """
+    token = _current.set(resolver)
+    try:
+        yield resolver
+    finally:
+        _current.reset(token)
+
+
+def current_config() -> "ConfigResolver | None":
+    """返回当前 Resolver；没有时返回 ``None``（不抛）。"""
+    return _current.get()
 
 
 def set_config_provider(provider: "Callable[[], Any] | None") -> None:
-    """注入「当前配置器」的取值函数（装配层唯一入口；可注入 ``None`` 撤销）。
+    """已废弃：请改用 :func:`use_config`（或装配层调 ``Configue.bind()``）。
 
-    本模块的描述符（``_ConfigSlot``）需要运行期实例来读写节点，但**不能**
-    import ``configue.configue``（那是运行期实现，装配层才认识它）。所以这里
-    只保留一个可替换的取值函数：装配层把「容器里的 ``config``」或
-    ``Configue._instance`` 包成 callable 注入进来，测试也可以注入自己的
-    固定实例。``None`` 时回落到 ``Configue._instance``（兼容旧装配）。
+    旧语义是「注入一个取当前配置器的函数」，描述符每次读取都调它一次。新路由
+    存的是 Resolver **值本身**，一次性求值即可，所以这里退化成「立刻求值再
+    入上下文」——需要动态重读的旧调用方请改成在作用域进入处绑定一次。
     """
-    global _CONFIG_PROVIDER
-    _CONFIG_PROVIDER = provider
+    if provider is None:
+        _current_provider.set(None)
+        _current.set(None)
+        return
+    _current_provider.set(provider)
+    _current.set(provider())
 
 
-def current_config() -> Any:
-    """返回当前配置器；没有时返回 ``None``（不抛）。"""
-    if _CONFIG_PROVIDER is not None:
-        return _CONFIG_PROVIDER()
-    try:
-        from .configue import Configue
-    except ImportError:  # pragma: no cover  运行期未随包分发（最小实现）
-        return None
-    return Configue._instance
+#: 遗留 shim 的兜底位：只在 ``set_config_provider`` 路径上使用，
+#: 让 ``release_config_provider`` 还能判断「撤销的是不是同一份绑定」。
+# TODO(remove next release): 与 ``set_config_provider`` 一起删掉。
+_current_provider: ContextVar["Callable[[], Any] | None"] = ContextVar(
+    "albuswall1_config_provider", default=None,
+)
 
 
 def release_config_provider(instance: Any) -> bool:
-    """撤销注入的取值函数——**仅当**它当前返回的就是 ``instance``。
+    """已废弃：撤销 :func:`set_config_provider` 的绑定（仅当它指向 ``instance``）。
 
-    关闭 / 卸载一个配置器时调用：被关掉的实例不该继续通过注入的取值函数
-    暴露给描述符。返回是否真的撤销了（取值函数不指向它就什么也不做，避免
-    误伤新装配的实例）。
+    返回是否真的撤销了——不指向它就什么也不做，避免误伤新装配的实例。
     """
-    global _CONFIG_PROVIDER
-    if _CONFIG_PROVIDER is None:
+    provider = _current_provider.get()
+    if provider is None:
         return False
     try:
-        current = _CONFIG_PROVIDER()
+        current = provider()
     except Exception:  # noqa: BLE001  取值函数自己坏了：当作不指向
         current = None
     if current is not instance:
         return False
-    _CONFIG_PROVIDER = None
+    _current_provider.set(None)
+    if _current.get() is instance:
+        _current.set(None)
     return True
 
 
 # noinspection protected-member
-def _get_configue():
-    """返回当前配置器；不可用时抛 ``ConfigMissingError``。
+def _get_configue() -> "ConfigResolver":
+    """返回当前 Resolver；不可用时抛 ``ConfigMissingError``。
 
-    优先用注入的取值函数（``set_config_provider``），没有注入时才延迟 import
-    运行期实现读 ``Configue._instance``——这样「谁是当前配置器」在正常装配下
-    是一次显式注入，而不是本模块自己去摸全局单例。
+    **不回落到任何默认实例**：``_current.get()`` 是 ``None`` 就说明这个作用域
+    里没人装配过配置（装配层忘了 ``bind()`` / ``use_config()``，或者已经
+    ``close()``）——静默抓一个「某个曾经装配过的实例」只会把作用域 bug 变成
+    读到别人的值。
     """
-    inst = current_config()
+    inst = _current.get()
     if inst is not None:
         return inst
-    if _CONFIG_PROVIDER is not None:
-        raise ConfigMissingError(
-            "no config instance provided; the injected config provider "
-            "returned None (call configue.bootstrap.setup_config() first)"
-        )
     raise ConfigMissingError(
-        "Configue not initialized; "
-        "call configue.bootstrap.setup_config(container) first"
+        "no config resolver in this context; call "
+        "configue.bootstrap.setup_config(container) or wrap the scope in "
+        "configue.registry.use_config(cfg)"
     )
 
 
