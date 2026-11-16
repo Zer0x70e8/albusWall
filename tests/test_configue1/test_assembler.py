@@ -229,7 +229,8 @@ def test_default_assembler_registers_capabilities_and_formats() -> None:
     assembler = default_assembler()
     assert assembler is default_assembler()      # 模块级一次
     assert assembler.names() == (
-        "registry", "codec", "backends", "serializer", "serializers", "textstore",
+        "registry", "codec", "backends", "serializer", "serializers",
+        "textstore", "strictness",
     )
     assert assembler.formats() == ("ini", "json")
     # 内部件不外露（codec 只喂给 serializer）
