@@ -82,6 +82,7 @@ from .registry import (
     set_config_provider,
 )
 from .coercion import IniValueCodec
+from .strictness import DEFAULT_STRICTNESS, Strictness
 from .configue import Configue
 from .serializer import DefaultSerializer
 from .bootstrap import (
@@ -145,6 +146,9 @@ __all__ = [
     "DeleteType",
     "DefaultSerializer",
     "IniValueCodec",
+    # 读方向的容错策略（Step 4）
+    "Strictness",
+    "DEFAULT_STRICTNESS",
     # 异常
     "ConfigError",
     "ConfigFileNotFound",
