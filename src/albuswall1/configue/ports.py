@@ -35,6 +35,13 @@
     声明表的最小只读视图（``registered_files`` / ``declarations``）。
     ``Configue`` 只认这两个方法，不认全局表长什么样。
 
+``ConfigResolver``
+    ``_ConfigSlot`` 描述符**唯一**允许调用的运行期面（读 / 写 / 类型 / 注入 /
+    落盘调度）。它存在的作用是给 C9 那条约束一个类型表达：描述符只按公开面
+    调用注入进来的 Resolver，不碰它的内部结构，因此 Resolver 可替换——而
+    「当前 Resolver 是哪一个」由 ``configue.registry.use_config`` 的上下文决定，
+    不是本协议的事。
+
 不变量（下游实现依赖）：
 
 R1
@@ -72,6 +79,7 @@ __all__ = [
     "ValueCodec",
     "TextStore",
     "DeclarationSource",
+    "ConfigResolver",
 ]
 
 #: 解析结果 / typed 树：`{section: {key: value}}`（键可以是嵌套的 dict）
@@ -273,6 +281,55 @@ class DeclarationSource(Protocol):
     # noinspection PyProtocol
     def declarations(self) -> tuple[Any, ...]:
         """已 ``@configclass`` 的声明（``ClassInfo``）。"""
+        ...
+
+
+@runtime_checkable
+class ConfigResolver(Protocol):
+    """描述符路由面：``_ConfigSlot`` **只**能调这几个方法。
+
+    为什么要单独一个协议：``configue.registry`` 描述符需要运行期实例，但
+    **不能** import ``configue.configue``（运行期实现，装配层才认识它）；
+    同时它的调用面必须收窄，否则「Resolver 可替换」就成了一句空话。方法
+    集合就是 C9 列出的那几项，一个不多（``register_default`` 之类的历史
+    成员不在其中：描述符不用它）。
+
+    ``node`` 的类型是 ``NodeKey = (file,) + field_path``（``tuple[str, ...]``），
+    这里按 stdlib 类型标注，避免本模块拖起上层包（C1）。
+    """
+
+    def __contains__(self, node: object) -> bool:
+        """节点有值（已声明默认值 / 文件里写了 / 运行期 ``set`` 过）。"""
+        ...
+
+    def get(self, node: tuple[str, ...]) -> Any:
+        """按 ``NodeKey`` 取值；未命中抛 ``ConfigMissingError``。"""
+        ...
+
+    def set(self, node: tuple[str, ...], value: Any) -> None:
+        """写值并标脏（落盘由 Resolver 自己安排）。"""
+        ...
+
+    def converter_of(self, node: tuple[str, ...]) -> Any:
+        """节点声明的类型（没有声明时 ``None``）。"""
+        ...
+
+    def register_type(self, node: tuple[str, ...], type_: Any) -> None:
+        """运行期补一个节点的声明类型。"""
+        ...
+
+    def inject_raw(
+            self,
+            node: tuple[str, ...],
+            value: Any,
+            *,
+            overwrite: bool = True,
+    ) -> None:
+        """注入一个值（默认值补注入走这里）。"""
+        ...
+
+    def schedule_persist(self, file_name: str) -> None:
+        """标记某个文件需要落盘。"""
         ...
 
 

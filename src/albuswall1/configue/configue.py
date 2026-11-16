@@ -28,10 +28,16 @@
 「默认实现」（那等于把实现选择偷偷搬回领域层）。唯一装配点是
 ``configue.bootstrap.setup_config()``。
 
-构造函数**没有全局副作用**：它不会把自己写成 ``Configue._instance``。
-「谁是当前配置器」本身是一次显式注入——装配层调 :meth:`Configue.bind`，
-并把 ``_current()`` 提供的取值函数注入声明表（``registry.set_config_provider``），
-于是 ``@configclass`` 描述符也不需要 import 本模块找全局单例。
+构造函数**没有全局副作用**：它既不写 ``_current`` 也不写 ``Configue._instance``。
+「谁是当前 Resolver」是上下文（``contextvars``）的事实，由装配层显式建立：
+
+* :meth:`Configue.bind`：常驻绑定（``setup_config`` 用），token 记下来给
+  :meth:`Configue.close` 还原；
+* ``registry.use_config(cfg)``：作用域绑定（测试 / 嵌套 / 并发任务用）。
+
+两者写的是**同一个** ContextVar，所以单实例与多实例走同一条路径：单实例
+只是「在最外层绑一次」。``Configue._instance`` 退化成遗留观测点，不参与
+任何取值路由。
 
 键空间
 ======
@@ -169,6 +175,8 @@ class Configue:
             Path(base_dir).expanduser().resolve() if base_dir is not None else None
         )
         self._lock = threading.RLock()
+        #: ``bind()`` 的 ContextVar token（``close()`` 用它还原上一个 Resolver）
+        self._bind_token: Any = None
 
         #: 已读入的结构树：``file name → tree``（按 load 顺序）
         self._trees: dict[str, Mapping[str, Any]] = {}
@@ -192,23 +200,50 @@ class Configue:
     # ------------------------------------------------------------------
 
     def bind(self) -> "Configue":
-        """登记为进程默认实例（**装配层显式调用**，构造不做这件事）。
+        """把 ``self`` 设为**当前作用域**的 Resolver（装配层显式调用）。
 
-        返回 ``self``，便于 ``registry_module`` / 容器的链式装配。
+        等价于对当前上下文执行一次常驻的 ``use_config(self)``：token 记下来，
+        :meth:`close` 时还原（于是「装第二个 → 关第二个」会退回第一个，而不是
+        回到空）。构造**不做**这件事（构造函数无全局副作用，C4）。
+
+        返回 ``self``，便于容器 / 装配代码的链式书写。
         """
+        from .registry import _current  # noqa: PLC0415  延迟 import 避免环
+
+        self._bind_token = _current.set(self)
+        # 遗留观测点（日志装配 / 存量测试读它）；不参与任何取值路由。
         Configue._instance = self
         return self
 
     def close(self) -> None:
-        """清脏标记并解除默认实例 / 注入的取值函数（已落盘的内容不受影响）。"""
+        """清脏标记并解除当前作用域的绑定（已落盘的内容不受影响）。
+
+        只**撤销自己那次绑定**：``ContextVar.reset`` 会恢复到 ``bind()`` 之前
+        的值（嵌套时是外层 Resolver）。在另一个上下文里关掉（例如 ``bind``
+        在此任务、``close`` 在彼任务）会 reset 失败，此时退化成「把当前位清空」
+        ——那正是「这个实例不再可见」想要的效果。
+        """
+        from .registry import _current  # noqa: PLC0415  延迟 import 避免环
+
         with self._lock:
             self._dirty.clear()
+
+        token = self._bind_token
+        self._bind_token = None
+        if token is not None:
+            try:
+                _current.reset(token)
+            except (RuntimeError, ValueError):
+                # token 属于别的上下文（或已被 reset 过）：至少别让本实例
+                # 继续被这个上下文看到。
+                if _current.get() is self:
+                    _current.set(None)
+        elif Configue._instance is self:
+            # 没经 bind() 装配过（例如直接构造后手动写 _instance）：清掉观测点。
+            Configue._instance = None
+
         if Configue._instance is self:
             Configue._instance = None
-        # 被关掉的实例不该继续通过描述符的注入取值函数暴露出去
-        from .registry import release_config_provider  # noqa: PLC0415
-
-        release_config_provider(self)
 
     @property
     def base_dir(self) -> Path | None:
