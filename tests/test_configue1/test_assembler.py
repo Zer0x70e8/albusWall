@@ -1,0 +1,236 @@
+#
+"""Step 3 验收：``ConfigSpec`` + ``ConfigAssembler``。
+
+钉死的语义（改实现前先看这里）：
+
+* 两阶段不合并：``registry_config`` 只登记 + 出 spec，``setup_config`` 才装配；
+* ``registry_config(container, dir, file)`` 的老调用点（含 6 个注入 kwarg）
+  仍然工作，且等价于往 ``spec.overrides`` 里塞显式覆盖；
+* 显式覆盖优先于默认工厂：``textstore=MemoryTextStore()`` 之后落盘就写进内存；
+* 加能力是 O(1)：``register(...)`` 一行 + spec 字段，**不改 bootstrap 函数体**；
+  若加了 ``Configue`` 不认识的能力，组装当场报出「需要配对 kwarg」而不是静默丢弃；
+* 未注册的 override / format 立刻报错（不猜、不回落）；
+* ``formats`` 决定「装配哪些格式」，不是把全部内置格式一股脑塞进去。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from albuswall1.configue import (
+    CONFIG_SPEC_KEY,
+    ConfigAssembler,
+    ConfigFile,
+    ConfigSpec,
+    Configue,
+    DeclarationRegistry,
+    default_assembler,
+    registry_config,
+    setup_config,
+)
+from albuswall1.configue.bootstrap import CONFIG_REGISTRY_KEY
+from albuswall1.core import Container
+from albuswall1.core.errors import MissingDependencyError
+from albuswall1.configue.ports import BackendRegistry
+
+from ._fakes import FakeBackend, FakeSerializer, MissingTextStore, StaticTextStore
+
+
+class MemoryTextStore:
+    """内存文件系统：``overrides`` 的典型用途（也让落盘断言不碰真磁盘）。"""
+
+    def __init__(self) -> None:
+        self.files: dict[Path, str] = {}
+
+    def exists(self, path: Path) -> bool:
+        return path in self.files
+
+    def read_text(self, path: Path) -> str:
+        return self.files.get(path, "")
+
+    def write_text(self, path: Path, text: str) -> None:
+        self.files[path] = text
+
+    def __repr__(self) -> str:
+        return f"MemoryTextStore(files={list(self.files)})"
+
+
+def _declared_registry() -> tuple[DeclarationRegistry, type]:
+    """登记一个 optional 的 ``config.ini`` + 一个 ``[core] port`` 声明类。"""
+    registry = DeclarationRegistry()
+    registry.reg(ConfigFile.INI, "config.ini", name="main", optional=True)
+
+    class Conf:
+        port: int = 8000
+
+    return registry, registry.configclass(("core",), "main")(Conf)
+
+
+# ---------------------------------------------------------------------------
+# 两阶段仍是两阶段
+# ---------------------------------------------------------------------------
+
+def test_legacy_two_stage_call_still_works(tmp_path: Path) -> None:
+    container = Container()
+
+    registry_config(container, tmp_path, "config.ini")  # 老签名，3 个位置参数
+    assert container.get("config") is None              # 阶段 1 不造实例
+    assert container.get(CONFIG_REGISTRY_KEY) is not None
+    spec = container.get(CONFIG_SPEC_KEY)
+    assert isinstance(spec, ConfigSpec)
+    assert spec.file_name == "config.ini"
+    assert spec.main_file == "main"
+
+    config = setup_config(container)
+    assert isinstance(config, Configue)
+    assert container.get("config") is config
+    assert container.get("configue") is config
+    assert config.base_dir == tmp_path.resolve()
+
+
+def test_setup_without_registry_config_fails_loudly() -> None:
+    with pytest.raises(MissingDependencyError):
+        setup_config(Container())
+
+
+def test_explicit_overrides_reach_the_runtime(tmp_path: Path) -> None:
+    registry, Conf = _declared_registry()
+    store = MemoryTextStore()
+    container = Container()
+
+    registry_config(
+        container, tmp_path, "config.ini",
+        registry=registry,
+        textstore=store,
+        serializer=FakeSerializer(),
+    )
+    config = setup_config(container)
+
+    assert Conf().port == 8000            # 默认值经 FakeSerializer 注入
+    config.set(("main", "core", "port"), 9000)
+    config.flush()
+
+    written = store.files[tmp_path.resolve() / "config.ini"]
+    assert "9000" in written              # 落盘走进注入的 textstore
+    assert not (tmp_path / "config.ini").exists()
+
+
+# ---------------------------------------------------------------------------
+# 装配器：能力注册是 O(1)
+# ---------------------------------------------------------------------------
+
+def test_new_capability_needs_no_bootstrap_change(tmp_path: Path) -> None:
+    """三个 register 一行一个：能力表 + 工厂，函数体一个字不改。"""
+    registry, Conf = _declared_registry()
+    built: list[tuple[str, ...]] = []
+
+    assembler = ConfigAssembler()
+    assembler.register("registry", lambda spec, deps: registry.snapshot())
+    assembler.register("backends", lambda spec, deps: _record(built, spec, BackendRegistry()))
+    assembler.register("serializer", lambda spec, deps: FakeSerializer())
+    assembler.register("textstore", lambda spec, deps: MissingTextStore())
+    assembler.register_format("ini", backend=FakeBackend)
+    assembler.register_format("json", backend=FakeBackend)
+
+    spec = ConfigSpec(config_dir=tmp_path, registry=registry, formats=("ini", "json"))
+    config = assembler.assemble(spec)
+
+    assert isinstance(config, Configue)
+    assert built == [("ini", "json")]     # formats 原样传给工厂（工厂自己决定用哪些）
+    assert config.load() == ("main",)
+
+
+def _record(
+        sink: list[tuple[str, ...]],
+        spec: ConfigSpec,
+        backends: BackendRegistry,
+) -> BackendRegistry:
+    sink.append(tuple(spec.formats))
+    backends.register(FakeBackend())
+    return backends
+
+
+def test_new_format_is_one_registration(tmp_path: Path) -> None:
+    """把 ``ini`` 换成替身后端：格式登记是「一行 + spec 的 formats」。"""
+    registry, Conf = _declared_registry()
+
+    class LoudBackend(FakeBackend):
+        def parse_text(self, text: str) -> dict[str, Any]:
+            return {"core": {"port": "1234"}}
+
+    assembler = ConfigAssembler()
+    assembler.register("registry", lambda spec, deps: registry.snapshot())
+    assembler.register("serializer", lambda spec, deps: FakeSerializer())
+    assembler.register("textstore", lambda spec, deps: StaticTextStore("[core]\nport = 1\n"))
+    assembler.register(
+        "backends",
+        lambda spec, deps: _backends_of(spec, assembler),
+    )
+    assembler.register_format("ini", backend=LoudBackend)
+
+    config = assembler.assemble(ConfigSpec(config_dir=tmp_path, formats=("ini",)))
+    config.load()
+
+    # 主文件走的是 LoudBackend 的解析结果（不是默认的 IniBackend）
+    assert config.get(("main", "core", "port")) == "1234"
+
+
+def _backends_of(spec: ConfigSpec, assembler: ConfigAssembler) -> BackendRegistry:
+    backends = BackendRegistry()
+    for name in spec.formats:
+        backends.register(assembler.backend_for(name))
+    return backends
+
+
+def test_unknown_capability_override_is_rejected(tmp_path: Path) -> None:
+    assembler = ConfigAssembler()
+    assembler.register("textstore", lambda spec, deps: MissingTextStore())
+
+    spec = ConfigSpec(config_dir=tmp_path, overrides={"txstore": MissingTextStore()})
+    with pytest.raises(ValueError, match="unknown capabilities"):
+        assembler.assemble(spec)
+
+
+def test_unknown_format_is_rejected(tmp_path: Path) -> None:
+    assembler = ConfigAssembler()
+    spec = ConfigSpec(config_dir=tmp_path, formats=("toml",))
+    with pytest.raises(ValueError, match="unknown formats"):
+        assembler.assemble(spec)
+
+
+def test_capability_unknown_to_configue_is_reported(tmp_path: Path) -> None:
+    """新能力必须在 ``Configue.__init__`` 有配对 kwarg——不静默丢弃。"""
+    registry, _Conf = _declared_registry()
+    assembler = ConfigAssembler()
+    assembler.register("registry", lambda spec, deps: registry.snapshot())
+    assembler.register("backends", lambda spec, deps: BackendRegistry())
+    assembler.register("serializer", lambda spec, deps: FakeSerializer())
+    assembler.register("textstore", lambda spec, deps: MissingTextStore())
+    assembler.register("remote_source", lambda spec, deps: object())  # 没有配对 kwarg
+    assembler.register_format("ini", backend=FakeBackend)
+
+    with pytest.raises(ValueError, match="needs a matching Configue keyword"):
+        assembler.assemble(ConfigSpec(config_dir=tmp_path, formats=("ini",)))
+
+
+def test_assemble_requires_a_spec(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="expects a ConfigSpec"):
+        default_assembler().assemble(tmp_path)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 默认装配器
+# ---------------------------------------------------------------------------
+
+def test_default_assembler_registers_capabilities_and_formats() -> None:
+    assembler = default_assembler()
+    assert assembler is default_assembler()      # 模块级一次
+    assert assembler.names() == (
+        "registry", "codec", "backends", "serializer", "serializers", "textstore",
+    )
+    assert assembler.formats() == ("ini", "json")
+    # 内部件不外露（codec 只喂给 serializer）
+    assert assembler._expose["codec"] is False    # noqa: SLF001

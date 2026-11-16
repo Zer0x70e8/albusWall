@@ -84,14 +84,25 @@ from .registry import (
 from .coercion import IniValueCodec
 from .configue import Configue
 from .serializer import DefaultSerializer
-from .bootstrap import registry_config, setup_config
+from .bootstrap import (
+    CONFIG_SPEC_KEY,
+    ConfigAssembler,
+    ConfigSpec,
+    default_assembler,
+    registry_config,
+    setup_config,
+)
 
 __all__ = [
     # 注册接口
     "reg",
-    # 装配两阶段（registry → setup）
+    # 装配两阶段（registry → setup）+ 规格 / 装配器
     "registry_config",
     "setup_config",
+    "ConfigSpec",
+    "ConfigAssembler",
+    "default_assembler",
+    "CONFIG_SPEC_KEY",
     "configclass",
     "field",
     # 内省（只读）
