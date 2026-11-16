@@ -255,12 +255,21 @@ class Configue:
         return self
 
     def close(self) -> None:
-        """清脏标记并解除当前作用域的绑定（已落盘的内容不受影响）。
+        """清脏标记 + 撤销**本上下文内**的绑定 + 清掉全局观测点。
 
-        只**撤销自己那次绑定**：``ContextVar.reset`` 会恢复到 ``bind()`` 之前
-        的值（嵌套时是外层 Resolver）。在另一个上下文里关掉（例如 ``bind``
-        在此任务、``close`` 在彼任务）会 reset 失败，此时退化成「把当前位清空」
-        ——那正是「这个实例不再可见」想要的效果。
+        三件事，边界很清楚：
+
+        * 脏标记：本实例自己的状态；
+        * ``_current``：只撤销 ``bind()`` 那次（``reset(token)``，嵌套时恢复到
+          外层 Resolver）；
+        * ``_instance``：进程级观测点，无条件清掉（它不参与任何路由）。
+
+        **跨上下文关实例是调用方 bug，本方法不负责修它**：``bind()`` 在 A
+        上下文、``close()`` 在 B 上下文时，``reset(token)`` 必然失败（token 属于
+        另一个 Context）。此时**只清 ``_instance``，不碰 ``_current``**——
+        B 上下文里的 ``_current`` 是 B 自己的局部状态，B 里该生效哪个 Resolver
+        只有 B 知道；在这里 ``set(None)`` 会把 B 里另一个 Configue 的绑定一起
+        抹掉。A 里这个实例「还挂着」正是事实：要撤，得在 A 里关。
         """
         from .registry import _current  # noqa: PLC0415  延迟 import 避免环
 
@@ -272,14 +281,15 @@ class Configue:
         if token is not None:
             try:
                 _current.reset(token)
-            except (RuntimeError, ValueError):
-                # token 属于别的上下文（或已被 reset 过）：至少别让本实例
-                # 继续被这个上下文看到。
-                if _current.get() is self:
-                    _current.set(None)
-        elif Configue._instance is self:
-            # 没经 bind() 装配过（例如直接构造后手动写 _instance）：清掉观测点。
-            Configue._instance = None
+            except (RuntimeError, ValueError) as exc:
+                # 跨上下文（或 token 已被 reset 过）：_current 属于那个上下文，
+                # 本方法无权改写它——只留下可诊断的日志，不动 _current。
+                _logger.debug(
+                    "Configue.close(): cannot reset the binding of %r from this "
+                    "context (%s); leaving _current untouched (close it in the "
+                    "context that bound it)",
+                    self, exc,
+                )
 
         if Configue._instance is self:
             Configue._instance = None

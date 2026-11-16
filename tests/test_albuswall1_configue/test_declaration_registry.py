@@ -193,6 +193,42 @@ def test_declarations_satisfies_declaration_source() -> None:
 # 描述符自给自足
 # ---------------------------------------------------------------------------
 
+def test_configue_registry_property_is_a_read_only_snapshot() -> None:
+    """``Configue.registry`` 的语义收窄：从「活表」变成「冻结快照」。
+
+    改造前它返回模块 / 登记表对象（可 ``reg()``）；现在返回 ``Declarations``。
+    收窄是显式的：写操作抛 ``TypeError`` 并指路，而不是 ``AttributeError``。
+
+    消费方证据（本仓全部读者，见报告）：``config.registry`` 命令读的是**容器**
+    的 ``config_registry`` 键（活登记表，只调 ``registered_files()`` /
+    ``declarations()``）；没有任何代码读 ``Configue.registry``。
+    """
+    registry = DeclarationRegistry()
+    registry.reg(ConfigFile.INI, "main.ini", name="main", optional=True)
+
+    class Conf:
+        port: int = 8000
+
+    registry.configclass(("core",), "main")(Conf)
+    config = _config(registry.snapshot())
+    snapshot = config.registry
+
+    assert isinstance(snapshot, Declarations)
+    # 只读面照常
+    assert [f.name for f in snapshot.registered_files()] == ["main"]
+    assert [info.cls for info in snapshot.declarations()] == [Conf]
+    # 写面显式拒绝，并说明该改用什么
+    with pytest.raises(TypeError, match="frozen snapshot"):
+        snapshot.reg(ConfigFile.INI, "x.ini", name="x", optional=True)
+    with pytest.raises(TypeError, match="frozen snapshot"):
+        snapshot.configclass(("core",), "main")(Conf)
+
+    # 活表仍可写（容器 config_registry 那条路没被收窄）
+    registry.reg(ConfigFile.INI, "later.ini", name="later", optional=True)
+    assert [f.name for f in registry.registered_files()] == ["main", "later"]
+    assert [f.name for f in snapshot.registered_files()] == ["main"]
+
+
 def test_slot_carries_file_and_owner() -> None:
     registry = DeclarationRegistry()
     registry.reg(ConfigFile.INI, "main.ini", name="main", optional=True)
@@ -207,6 +243,55 @@ def test_slot_carries_file_and_owner() -> None:
     assert slot.file == "main"
     assert slot.owner is Conf
     assert slot.path == ("core", "port")
+
+
+def test_inherited_slot_semantics_are_pinned() -> None:
+    """**语义收窄**（改造前这里能读到值，改造后会报错）：继承字段必须重声明。
+
+    改造前：``_ConfigSlot.__get__`` 查 ``_CLASSES[type(instance)]``——子类一旦
+    装饰过，就读**子类登记的文件**（可能与声明字段的父类文件不同），于是
+    ``Sub().x`` 会静默路由到另一个节点。
+
+    改造后：描述符只认 ``self.file`` + ``self.owner``（声明它的那个类）。判定
+    规则与 ``@configclass`` 的既有契约一致——「只读取自身注解，不收集父类
+    字段」——所以：
+
+    * 子类**没**装饰：报 ``ConfigClassNotRegistered``（与改造前一致）；
+    * 子类**装饰了**但没重声明该字段：报 ``ConfigClassNotRegistered``（收窄：
+      不再静默读父类文件的节点）；
+    * 子类在自己文件里**重声明**该字段：正常工作（自己的声明自己的 slot）。
+    """
+    registry = DeclarationRegistry()
+    registry.reg(ConfigFile.INI, "main.ini", name="main", optional=True)
+    registry.reg(ConfigFile.INI, "sub.ini", name="sub", optional=True)
+
+    class Base:
+        port: int = 8000
+
+    registry.configclass(("core",), "main")(Base)
+
+    class Undecorated(Base):
+        pass
+
+    with pytest.raises(ConfigClassNotRegistered):
+        _ = Undecorated().port          # 与改造前一致
+
+    class Decorated(Base):
+        extra: str = "x"
+
+    registry.configclass(("core",), "sub")(Decorated)
+
+    with pytest.raises(ConfigClassNotRegistered, match="is not the owner"):
+        _ = Decorated().port            # 收窄：不静默读 main 里的节点
+    assert Decorated.__dict__["extra"].file == "sub"
+
+    class Redeclared(Base):
+        port: int = 8000
+        extra: str = "x"
+
+    registry.configclass(("core",), "sub")(Redeclared)
+    assert Redeclared.__dict__["port"].owner is Redeclared
+    assert Redeclared.__dict__["port"].file == "sub"
 
 
 def test_borrowed_slot_still_reports_unregistered() -> None:

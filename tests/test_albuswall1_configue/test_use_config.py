@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -246,3 +247,49 @@ def test_set_config_provider_shim_still_feeds_the_descriptor() -> None:
     with pytest.raises(ConfigMissingError):
         _ = Conf().port
     assert _current.get() is None
+
+
+def test_close_from_another_context_leaves_current_untouched() -> None:
+    """跨上下文关实例：只清 ``_instance``，**不碰** ``_current``。
+
+    场景：A 上下文 ``bind()``，B 上下文 ``close()``。``reset(token)`` 必然失败
+    （token 属于 A），此时 B 里该生效哪个 Resolver 只有 B 知道——若在这里
+    ``set(None)``，B 里另一个 Configue 的绑定会被误伤。
+    """
+    first_registry = DeclarationRegistry()
+    second_registry = DeclarationRegistry()
+    FirstConf = _make_conf(first_registry, file="main")
+
+    class SecondConf:
+        port: int = 2
+
+    second_registry.reg(ConfigFile.INI, "second.ini", name="second", optional=True)
+    second_registry.configclass(("core",), "second")(SecondConf)
+
+    with _build(first_registry) as first, _build(second_registry) as second:
+        first.bind()                       # A 上下文（主线程）
+        assert current_config() is first
+
+        seen: dict[str, Any] = {}
+
+        def worker() -> None:
+            with use_config(second):
+                first.close()              # 跨上下文：reset 失败
+                seen["after_close"] = current_config()
+            seen["after_scope"] = current_config()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+
+        # B 上下文里：自己的绑定还在（没被 close 抹成 None）
+        assert seen["after_close"] is second
+        assert seen["after_scope"] is None
+        # 全局观测点已清
+        assert Configue._instance is None
+        # A 上下文里：这个实例还挂着（事实如此，要撤得在 A 里关）
+        assert current_config() is first
+        assert FirstConf().port == 8000
+
+        # 测试自己的清理：close() 无权改写 A 的 _current，这里手动收尾
+        _current.set(None)

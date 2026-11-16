@@ -9,8 +9,10 @@
 * 拆分前后**行为零差异**（拆分当场用 6789 组「声明类型 × 输入 × 三个级别 ×
   读/写/native」矩阵对拍过；这里保留一组代表用例作为回归）；
 * 依赖自下而上无环：每个子模块都能被单独 import（回边只在函数体内延迟 import）；
-* 重复定义已消除：``_CONTAINER_ORIGINS`` / ``_OBJECT_REPR_RE`` 各只有一处；
-* 没有未注解的 def（``mypy --disallow-untyped-defs`` 的最小替代检查）。
+* 重复定义已消除：``_CONTAINER_ORIGINS`` / ``_OBJECT_REPR_RE`` 各只有一处。
+
+注解完整度另有独立用例（``test_annotations.py``），那里逐条列出了 AST 能守
+什么、mypy 能多抓什么——别把两者混为一谈。
 """
 
 from __future__ import annotations
@@ -128,30 +130,3 @@ def test_behaviour_is_unchanged() -> None:
         codec.to_text(object(), object)
 
 
-# ---------------------------------------------------------------------------
-# 注解完整度（mypy --disallow-untyped-defs 的最小替代）
-# ---------------------------------------------------------------------------
-
-def test_every_def_is_fully_annotated() -> None:
-    offenders: list[str] = []
-    for path in PACKAGE_DIR.glob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if node.returns is None:
-                offenders.append(f"{path.name}:{node.lineno} {node.name} (return)")
-            for arg in (
-                    list(node.args.posonlyargs)
-                    + list(node.args.args)
-                    + list(node.args.kwonlyargs)
-            ):
-                if arg.arg in ("self", "cls"):
-                    continue
-                if arg.annotation is None:
-                    offenders.append(f"{path.name}:{node.lineno} {node.name} ({arg.arg})")
-            if node.args.vararg and node.args.vararg.annotation is None:
-                offenders.append(f"{path.name}:{node.lineno} {node.name} (*)")
-            if node.args.kwarg and node.args.kwarg.annotation is None:
-                offenders.append(f"{path.name}:{node.lineno} {node.name} (**)")
-    assert offenders == []
