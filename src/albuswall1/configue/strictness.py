@@ -32,8 +32,8 @@
 ==========
 
 新装配可以通过 ``ConfigSpec.strictness``（或 ``Configue(strictness=...)``）
-显式选 ``STRICT``；``LEGACY`` 分支在 ``coercion`` 里带
-``# TODO(remove in 0.x+1)`` 标记。
+显式选 ``STRICT``；``LEGACY`` 分支在 ``coercion.unions`` 里带
+``# TODO(remove in 0.x+1)`` 标记（``coercion/unions.py``、``coercion/containers.py``）。
 """
 
 from __future__ import annotations
@@ -63,5 +63,5 @@ class Strictness(Enum):
 #: 本 release 的默认级别。
 #:
 #: TODO(flip to STRICT)：一个 release 之后改成 ``Strictness.STRICT``，并删除
-#: ``LEGACY`` 分支（``coercion`` 里带 ``# TODO(remove in 0.x+1)`` 的位置）。
+#: ``LEGACY`` 分支（``coercion/unions.py``、``coercion/containers.py``）。
 DEFAULT_STRICTNESS: Strictness = Strictness.LEGACY

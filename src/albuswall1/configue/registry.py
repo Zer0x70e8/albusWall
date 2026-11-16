@@ -753,7 +753,7 @@ class _ConfigSlot:
         #: 拥有这个字段的类（装饰期写入；判断「描述符被借用」）
         self.owner = owner
 
-    def _node(self, instance) -> NodeKey:
+    def _node(self, instance: Any) -> NodeKey:
         """定位节点：先校验 ``owner``，再拼 ``(file,) + field_path``。"""
         if not self.file:
             raise ConfigClassNotRegistered(
@@ -768,7 +768,7 @@ class _ConfigSlot:
             )
         return _node_key(self.file, self.path)
 
-    def __get__(self, instance, owner=None):
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
         if instance is None:
             return self
 
@@ -784,7 +784,7 @@ class _ConfigSlot:
             )
         return config.get(node)
 
-    def __set__(self, instance, value):
+    def __set__(self, instance: Any, value: Any) -> None:
         node = self._node(instance)
         config = _get_configue()
 
