@@ -87,7 +87,7 @@ from .registry import (
     default_registry,
     reg,
 )
-from .strictness import DEFAULT_STRICTNESS, Strictness
+from .strictness import SPEC_STRICTNESS, Strictness
 
 if TYPE_CHECKING:  # 只做注解，运行期不 import（容器 / 主类由调用方注入）
     from albuswall1.core import Container
@@ -172,8 +172,10 @@ class ConfigSpec:
     ``autosave`` / ``file_order`` / ``optional``
         ``reg()`` 的登记参数（语义见 ``configue.registry.reg``）。
     ``strictness``
-        读方向的容错级别（语义见 ``configue.strictness``）。它同时交给
-        ``IniValueCodec`` 与 ``Configue``——**一个 spec 字段，两处一致**，
+        读方向的容错级别（语义见 ``configue.strictness``）。**装配层默认
+        ``STRICT``**（``SPEC_STRICTNESS``）——新装配产出的 ``Configue`` 是严格读，
+        与 ``Configue.__init__`` 的遗留默认（``LEGACY``）是**两个**默认值。
+        它同时交给 ``IniValueCodec`` 与 ``Configue``：一个 spec 字段，两处一致，
         不存在「声明的级别」与「实际执行的级别」漂移。
     """
 
@@ -186,7 +188,7 @@ class ConfigSpec:
     file_order: int = DEFAULT_FILE_ORDER
     optional: bool = True
     overrides: Mapping[str, Any] = dataclass_field(default_factory=dict)
-    strictness: Strictness = DEFAULT_STRICTNESS
+    strictness: Strictness = SPEC_STRICTNESS
 
     def __post_init__(self) -> None:
         if not self.file_name:
@@ -533,7 +535,7 @@ def registry_config(
         serializers: "Mapping[str, Serializer] | None" = None,
         textstore: Any = None,
         formats: tuple[str, ...] = DEFAULT_FORMATS,
-        strictness: Strictness = DEFAULT_STRICTNESS,
+        strictness: Strictness = SPEC_STRICTNESS,
 ) -> None:
     """登记引导期依赖：收两个事实，压成一个 :class:`ConfigSpec` 放进容器。
 
@@ -558,8 +560,9 @@ def registry_config(
             实现（等价于 ``spec.overrides``）；默认全部由
             :func:`default_assembler` 的工厂选择。
         formats: 要声明的格式集合（默认 ``("ini", "json")``）。
-        strictness: 读方向的容错级别（默认 ``DEFAULT_STRICTNESS`` = ``LEGACY``，
-            与历史行为一致；下一个 release 默认改 ``STRICT``）。
+        strictness: 读方向的容错级别（默认 ``SPEC_STRICTNESS`` = ``STRICT``：
+            新装配是严格读。「兼容默认 LEGACY」只属于直接构造 ``Configue``
+            的遗留调用方，见 ``configue.strictness``）。
 
     Raises:
         ValueError: ``config_file_name`` 为空。
