@@ -53,6 +53,7 @@
 ``serializer``      ``Configue(serializer=...)``                    ``DefaultSerializer(codec)``
 ``serializers``     ``Configue(serializers=...)``                   ``{fmt: Serializer}``
 ``textstore``       ``Configue(textstore=...)``                     ``TextFileStore``
+``strictness``      ``Configue(strictness=...)`` / codec 的容错档位   ``ConfigSpec.strictness``
 ==================  =============================================  =====================
 
 ``Configue`` 的四个协作者仍然是**必填**关键字参数（C3）：Assembler 只负责
@@ -86,6 +87,7 @@ from .registry import (
     default_registry,
     reg,
 )
+from .strictness import DEFAULT_STRICTNESS, Strictness
 
 if TYPE_CHECKING:  # 只做注解，运行期不 import（容器 / 主类由调用方注入）
     from albuswall1.core import Container
@@ -169,6 +171,10 @@ class ConfigSpec:
         声明表（默认模块级 ``DeclarationRegistry``）；装配时取一次快照。
     ``autosave`` / ``file_order`` / ``optional``
         ``reg()`` 的登记参数（语义见 ``configue.registry.reg``）。
+    ``strictness``
+        读方向的容错级别（语义见 ``configue.strictness``）。它同时交给
+        ``IniValueCodec`` 与 ``Configue``——**一个 spec 字段，两处一致**，
+        不存在「声明的级别」与「实际执行的级别」漂移。
     """
 
     config_dir: str | Path
@@ -180,6 +186,7 @@ class ConfigSpec:
     file_order: int = DEFAULT_FILE_ORDER
     optional: bool = True
     overrides: Mapping[str, Any] = dataclass_field(default_factory=dict)
+    strictness: Strictness = DEFAULT_STRICTNESS
 
     def __post_init__(self) -> None:
         if not self.file_name:
@@ -190,6 +197,11 @@ class ConfigSpec:
             raise ValueError(
                 "ConfigSpec: formats must name at least one format "
                 "(the main file needs a parser backend)"
+            )
+        if not isinstance(self.strictness, Strictness):
+            raise ValueError(
+                "ConfigSpec: strictness must be a Strictness member, got "
+                f"{self.strictness!r}"
             )
         object.__setattr__(self, "formats", tuple(self.formats))
         object.__setattr__(self, "overrides", dict(self.overrides))
@@ -427,7 +439,10 @@ def default_assembler() -> ConfigAssembler:
         return _snapshot_of(spec.registry)
 
     def _codec(spec: ConfigSpec, deps: Mapping[str, Any]) -> Any:
-        return IniValueCodec()
+        return IniValueCodec(strictness=spec.strictness)
+
+    def _strictness(spec: ConfigSpec, deps: Mapping[str, Any]) -> Any:
+        return spec.strictness
 
     def _backends(spec: ConfigSpec, deps: Mapping[str, Any]) -> Any:
         backends = BackendRegistry()
@@ -467,6 +482,9 @@ def default_assembler() -> ConfigAssembler:
     assembler.register("serializer", _serializer)
     assembler.register("serializers", _serializers)
     assembler.register("textstore", _textstore)
+    # Step 4 的新依赖：新增能力 = 一行 register + Configue 一个 kwarg，
+    # bootstrap 的两个阶段函数体一个字不用改
+    assembler.register("strictness", _strictness)
 
     _ASSEMBLER = assembler
     return assembler
@@ -515,6 +533,7 @@ def registry_config(
         serializers: "Mapping[str, Serializer] | None" = None,
         textstore: Any = None,
         formats: tuple[str, ...] = DEFAULT_FORMATS,
+        strictness: Strictness = DEFAULT_STRICTNESS,
 ) -> None:
     """登记引导期依赖：收两个事实，压成一个 :class:`ConfigSpec` 放进容器。
 
@@ -539,6 +558,8 @@ def registry_config(
             实现（等价于 ``spec.overrides``）；默认全部由
             :func:`default_assembler` 的工厂选择。
         formats: 要声明的格式集合（默认 ``("ini", "json")``）。
+        strictness: 读方向的容错级别（默认 ``DEFAULT_STRICTNESS`` = ``LEGACY``，
+            与历史行为一致；下一个 release 默认改 ``STRICT``）。
 
     Raises:
         ValueError: ``config_file_name`` 为空。
@@ -581,6 +602,7 @@ def registry_config(
         file_order=DEFAULT_FILE_ORDER,
         optional=True,
         overrides=overrides,
+        strictness=strictness,
     )
     container.set(CONFIG_DIR_KEY, target_dir)
     container.set(CONFIG_FILE_NAME_KEY, config_file_name)
@@ -588,9 +610,10 @@ def registry_config(
     container.set(CONFIG_SPEC_KEY, spec)
 
     _logger.debug(
-        "config declared: name=%r file=%r dir=%s formats=%r overrides=%r",
+        "config declared: name=%r file=%r dir=%s formats=%r overrides=%r "
+        "strictness=%s",
         MAIN_FILE_NAME, config_file_name, target_dir, spec.formats,
-        sorted(overrides),
+        sorted(overrides), spec.strictness.value,
     )
 
 
