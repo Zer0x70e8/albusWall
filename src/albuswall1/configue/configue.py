@@ -87,6 +87,7 @@ from .errors import (
     ConfigMissingError,
 )
 from .registry import Declarations, NodeKey
+from .strictness import DEFAULT_STRICTNESS, Strictness
 
 if TYPE_CHECKING:  # 只做注解：四种协作者都是注入进来的
     from .ports import (
@@ -129,6 +130,33 @@ def _as_declarations(source: Any) -> Declarations:
     return Declarations(files=files, classes=classes)
 
 
+def _check_strictness_agrees(
+        strictness: Strictness,
+        serializer: Any,
+        serializers: Mapping[str, Any] | None,
+) -> None:
+    """``Configue`` 声明的级别必须与注入的 codec 一致（否则就是两套说法）。
+
+    转换发生在 codec 里，而 ``strictness`` 是架构级决策：两处不一致时「配置
+    说要 fail-fast、实际却吞掉错误」这类漂移最难查。装配层（``ConfigAssembler``）
+    用同一个 ``spec.strictness`` 构造两边，所以正常装配永远一致；这条校验是给
+    手工注入／测试替身的护栏。注入对象没有 ``strictness`` 时跳过（只校验
+    「说得出来」的那些）。
+    """
+    candidates: list[Any] = [serializer]
+    candidates.extend((serializers or {}).values())
+    for item in candidates:
+        codec = getattr(item, "codec", item)
+        declared = getattr(codec, "strictness", None)
+        if declared is not None and declared is not strictness:
+            raise ValueError(
+                f"Configue: strictness={strictness.value} disagrees with the "
+                f"injected codec's strictness={getattr(declared, 'value', declared)!r}; "
+                "build the codec with the same Strictness (assembly does this "
+                "from ConfigSpec.strictness)"
+            )
+
+
 class Configue:
     """薄配置运行期：多文件合并 + typed 值 + 键查询 + 落盘（全注入）。"""
 
@@ -147,6 +175,7 @@ class Configue:
             textstore: "TextStore",
             base_dir: str | Path | None = None,
             serializers: Mapping[str, "Serializer"] | None = None,
+            strictness: Strictness = DEFAULT_STRICTNESS,
     ) -> None:
         missing = [
             name for name, value in (
@@ -164,8 +193,18 @@ class Configue:
                 "configue.bootstrap.setup_config()"
             )
 
+        if not isinstance(strictness, Strictness):
+            raise ValueError(
+                f"Configue: strictness must be a Strictness member, "
+                f"got {strictness!r} ({type(strictness).__name__})"
+            )
+        _check_strictness_agrees(strictness, serializer, serializers)
+
         #: 声明表**冻结快照**（构造时收口一次；之后 registry 再变也不回灌）
         self._decls = _as_declarations(registry)
+        #: 读方向的容错级别（转换的执行点在注入的 codec 上，这里只是声明 +
+        #: 一致性校验：装配层把同一个值同时交给 codec 与 Configue）
+        self._strictness = strictness
         self._backends = backends
         self._serializer = serializer
         #: 按格式名覆盖的序列化器（INI / JSON 的落盘形态不同）
@@ -249,6 +288,15 @@ class Configue:
     def base_dir(self) -> Path | None:
         """配置文件所在目录。"""
         return self._base_dir
+
+    @property
+    def strictness(self) -> Strictness:
+        """读方向的容错级别（语义见 ``configue.strictness``）。
+
+        执行点在注入的 ``ValueCodec`` 上（``serializer.codec.strictness``）；
+        本属性是「这个实例被声明成什么级别」的只读视图，构造时已校验两者一致。
+        """
+        return self._strictness
 
     @property
     def registry(self) -> Declarations:

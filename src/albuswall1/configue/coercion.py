@@ -47,6 +47,8 @@ from typing import (
     get_origin,
 )
 
+from .strictness import DEFAULT_STRICTNESS, Strictness
+
 __all__ = ["IniValueCodec"]
 
 _logger = logging.getLogger(__name__)
@@ -88,12 +90,33 @@ class IniValueCodec:
     ``coerce_native`` 负责 JSON 那侧的原生值（``true`` / ``1`` / 列表）。
     实现是**无状态**的：``converters`` / ``serializers`` 这些「外部注册表」
     由调用方按次传入，本类不持有任何全局表。
+
+    唯一持有的状态是**容错策略**（``strictness``，见 :mod:`.strictness`）：
+    它是「读方向失败怎么办」的单一决策点。``to_typed`` / ``coerce_native``
+    还允许**按次覆盖**（不给就用实例策略），便于单点排错与测试；写方向
+    （``to_text``）不接受该参数——它不该有容错档位（C5）。
     """
 
     #: 注册表键（与后端同名，便于排查「哪个 codec 在处理这个值」）
     name = "ini"
 
-    __slots__ = ()
+    __slots__ = ("_strictness",)
+
+    def __init__(self, *, strictness: Strictness = DEFAULT_STRICTNESS) -> None:
+        if not isinstance(strictness, Strictness):
+            raise ValueError(
+                f"IniValueCodec: strictness must be a Strictness member, "
+                f"got {strictness!r} ({type(strictness).__name__})"
+            )
+        self._strictness = strictness
+
+    @property
+    def strictness(self) -> Strictness:
+        """读方向的容错级别（装配层按 ``ConfigSpec.strictness`` 选定）。"""
+        return self._strictness
+
+    def __repr__(self) -> str:
+        return f"IniValueCodec(strictness={self._strictness.value})"
 
     def to_typed(
             self,
@@ -101,9 +124,12 @@ class IniValueCodec:
             declared: Any,
             *,
             converters: Mapping[Any, Callable[[str], Any]] | None = None,
+            strictness: Strictness | None = None,
     ) -> Any:
         """文本 → 声明类型的值。"""
-        return _convert(raw, declared, _as_dict(converters))
+        return _convert(
+            raw, declared, _as_dict(converters), _level(strictness, self),
+        )
 
     def coerce_native(
             self,
@@ -111,9 +137,12 @@ class IniValueCodec:
             declared: Any,
             *,
             converters: Mapping[Any, Callable[[str], Any]] | None = None,
+            strictness: Strictness | None = None,
     ) -> Any:
         """原生值（JSON 已解析）→ 声明类型的值。"""
-        return _convert_dict_item(value, declared, _as_dict(converters))
+        return _convert_dict_item(
+            value, declared, _as_dict(converters), _level(strictness, self),
+        )
 
     def to_text(
             self,
@@ -128,15 +157,57 @@ class IniValueCodec:
             value, declared, _as_dict(converters), _as_dict(serializers),
         )
 
-    def __repr__(self) -> str:
-        return "IniValueCodec()"
-
 
 def _as_dict(table: Mapping[Any, Any] | None) -> dict[Any, Any] | None:
     """``None`` 原样返回（转换函数用它判断「有没有注册表」）。"""
     if table is None:
         return None
     return table if isinstance(table, dict) else dict(table)
+
+
+def _level(
+        strictness: Strictness | None,
+        codec: "IniValueCodec",
+) -> Strictness:
+    """按次覆盖优先，否则用 codec 实例的策略。"""
+    return codec.strictness if strictness is None else strictness
+
+
+def _union_failure(
+        raw: Any,
+        converter: Any,
+        strictness: Strictness,
+        *,
+        optional: bool,
+        cause: BaseException | None = None,
+) -> Any:
+    """Union / Optional 全部分支失败时按级别分流（**唯一**的决策点）。
+
+    ``STRICT``：一律抛。``TOLERANT``：``Optional[X]`` 回落 ``None``，普通
+    ``Union`` 抛。``LEGACY``：一律回落 ``None``（历史行为）。
+
+    ``optional`` 是「声明里含 ``None``（即 ``Optional[X]``）」——**不是**「这个值
+    恰好是 None」。后者在进来之前就被拦下了（空串 / ``None`` 一律映射成
+    ``None``，那是「没写」，不是转换失败）。
+
+    ``LEGACY`` 只为迁移期保留：``TODO(remove in 0.x+1)``，与
+    ``strictness.DEFAULT_STRICTNESS`` 的切换计划一起删。
+    """
+    if strictness is Strictness.LEGACY:
+        logger.trace(
+            "[_convert] Union conversion failed, returning None (LEGACY)"
+        )
+        return None
+    if strictness is Strictness.TOLERANT and optional:
+        logger.trace(
+            "[_convert] Optional conversion failed, falling back to None "
+            "(TOLERANT)"
+        )
+        return None
+    raise ValueError(
+        f"failed to convert {raw!r} to {converter!r}: "
+        f"no matching type in the union (strictness={strictness.value})"
+    ) from cause
 
 
 # ===========================================================================
@@ -230,6 +301,7 @@ def _convert_dict_item(
         value: Any,
         typ: Any,
         custom_converters: Optional[Dict[Any, Callable[[str], Any]]],
+        strictness: Strictness = DEFAULT_STRICTNESS,
 ) -> Any:
     """把 JSON 解析出的值按声明的 key / value 类型收敛（容器内部递归）。
 
@@ -249,8 +321,8 @@ def _convert_dict_item(
             return {str(k): v for k, v in value.items()}
         key_type, value_type = args
         return {
-            _convert_dict_item(k, key_type, custom_converters):
-                _convert_dict_item(v, value_type, custom_converters)
+            _convert_dict_item(k, key_type, custom_converters, strictness):
+                _convert_dict_item(v, value_type, custom_converters, strictness)
             for k, v in value.items()
         }
     if origin in (list, tuple, set, frozenset) \
@@ -269,6 +341,7 @@ def _convert_dict_item(
                 item,
                 item_types[i] if item_types and i < len(item_types) else None,
                 custom_converters,
+                strictness,
             )
             for i, item in enumerate(items)
         ]
@@ -285,21 +358,29 @@ def _convert_dict_item(
         non_none = [t for t in args if t is not type(None)]
         if value is None:
             return None
+        optional = len(non_none) != len(args)
         for t in non_none:
             if _matches_type(value, t):
-                return _convert_dict_item(value, t, custom_converters)
+                return _convert_dict_item(value, t, custom_converters, strictness)
+        last: BaseException | None = None
         for t in non_none:
             # noinspection PyBroadException
             try:
-                return _convert_dict_item(value, t, custom_converters)
-            except Exception:
+                return _convert_dict_item(value, t, custom_converters, strictness)
+            except Exception as exc:
+                last = exc
                 continue
-        return value
+        if strictness is Strictness.LEGACY:
+            # TODO(remove in 0.x+1): LEGACY 之外不再有「原样透传」
+            return value
+        return _union_failure(
+            value, typ, strictness, optional=optional, cause=last,
+        )
 
     # ── Literal：字符串按成员原样命中，其余按成员类型转换后判等 ──
     if origin is Literal:
         if isinstance(value, str):
-            return _convert_literal(value, args, custom_converters)
+            return _convert_literal(value, args, custom_converters, strictness)
         if value in args:
             return value
         raise ValueError(
@@ -309,11 +390,11 @@ def _convert_dict_item(
 
     # ── 标量 ─────────────────────────────────────────
     if isinstance(value, str):
-        return _convert(value, typ, custom_converters)
+        return _convert(value, typ, custom_converters, strictness)
     if typ is bool:
         return bool(value)
     if typ in (int, float, str):
-        return _convert(str(value), typ, custom_converters)
+        return _convert(str(value), typ, custom_converters, strictness)
     if custom_converters and typ in custom_converters:
         try:
             return custom_converters[typ](str(value))
@@ -341,6 +422,7 @@ def _convert_literal(
         raw: str,
         members: tuple[Any, ...],
         custom_converters: Optional[Dict[Any, Callable[[str], Any]]] = None,
+        strictness: Strictness = DEFAULT_STRICTNESS,
 ) -> Any:
     """把 ``raw`` 收敛成 ``Literal[...]`` 的某个成员（对称于 ``_deconvert``）。
 
@@ -365,7 +447,7 @@ def _convert_literal(
             continue
         # noinspection PyBroadException
         try:
-            converted = _convert(text, type(member), custom_converters)
+            converted = _convert(text, type(member), custom_converters, strictness)
         except Exception:  # noqa: BLE001  这个成员不匹配，继续试下一个
             continue
         # noinspection PyBroadException
@@ -384,7 +466,8 @@ def _convert_literal(
 def _convert(
         raw: str,
         converter: Any,
-        custom_converters: Optional[Dict[Any, Callable[[str], Any]]] = None
+        custom_converters: Optional[Dict[Any, Callable[[str], Any]]] = None,
+        strictness: Strictness = DEFAULT_STRICTNESS,
 ) -> Any:
     # noinspection string-conversion-without-dunder-method
     [logger.trace(l) for l in
@@ -414,34 +497,41 @@ def _convert(
         non_none = [t for t in args if t is not type(None)]
         if not non_none:
             return None
+        # 「声明里含 None」= Optional；容错策略只认这一种（见 _union_failure）
+        optional = len(non_none) != len(args)
         if len(non_none) == 1:
             inner_type = non_none[0]
             stripped = raw.strip()
             if stripped == "":
+                # 空串是「没写」，不是转换失败——所有级别都映射成 None
                 logger.trace("[_convert] Empty string for Optional type, returning None")
                 return None
             # noinspection PyBroadException
             try:
-                result = _convert(stripped, inner_type, custom_converters)
+                result = _convert(stripped, inner_type, custom_converters, strictness)
                 logger.trace(f"[_convert] Optional conversion succeeded: {result!r}")
                 return result
-            except Exception:
-                logger.trace("[_convert] Optional conversion failed, returning None")
-                return None
-        else:
-            for t in non_none:
-                # noinspection PyBroadException
-                try:
-                    result = _convert(raw.strip(), t, custom_converters)
-                    logger.trace(f"[_convert] Union member {t} succeeded: {result!r}")
-                    return result
-                except Exception:
-                    logger.trace(f"[_convert] Union member {t} failed, trying next")
-                    continue
-            logger.trace("[_convert] All Union members failed, returning None")
-            return None
+            except Exception as exc:
+                logger.trace(f"[_convert] Optional conversion failed: {exc}")
+                return _union_failure(
+                    raw, converter, strictness, optional=True, cause=exc,
+                )
+        last: BaseException | None = None
+        for t in non_none:
+            # noinspection PyBroadException
+            try:
+                result = _convert(raw.strip(), t, custom_converters, strictness)
+                logger.trace(f"[_convert] Union member {t} succeeded: {result!r}")
+                return result
+            except Exception as exc:
+                last = exc
+                logger.trace(f"[_convert] Union member {t} failed, trying next")
+                continue
+        return _union_failure(
+            raw, converter, strictness, optional=optional, cause=last,
+        )
     if origin is Literal:
-        result = _convert_literal(raw, args, custom_converters)
+        result = _convert_literal(raw, args, custom_converters, strictness)
         logger.trace(f"[_convert] Literal result: {result!r}")
         return result
     # 注意：container 分支必须放在 union 分支**外面**——它只处理
@@ -456,8 +546,8 @@ def _convert(
             else:
                 key_type, value_type = args
                 result = {
-                    _convert_dict_item(k, key_type, custom_converters):
-                        _convert_dict_item(v, value_type, custom_converters)
+                    _convert_dict_item(k, key_type, custom_converters, strictness):
+                        _convert_dict_item(v, value_type, custom_converters, strictness)
                     for k, v in parsed.items()
                 }
             logger.trace(f"[_convert] Dict result: {result!r}")
@@ -474,14 +564,17 @@ def _convert(
             nodes = _json_nodes(stripped)
             if nodes is not None:
                 result = [
-                    _convert_dict_item(n, item_type, custom_converters)
+                    _convert_dict_item(n, item_type, custom_converters, strictness)
                     for n in nodes
                 ]
                 logger.trace(f"[_convert] List (json) result: {result!r}")
                 return result
             parts = [p.strip() for p in stripped.split(",") if p.strip()]
             logger.trace(f"[_convert] List conversion: parts={parts}, item_type={item_type}")
-            result = [_convert(p, item_type, custom_converters) for p in parts]
+            result = [
+                _convert(p, item_type, custom_converters, strictness)
+                for p in parts
+            ]
             logger.trace(f"[_convert] List result: {result!r}")
             return result
         if origin is tuple:
@@ -494,7 +587,7 @@ def _convert(
             if nodes is not None:
                 if len(args) == 2 and args[1] is ...:
                     result = tuple(
-                        _convert_dict_item(n, args[0], custom_converters)
+                        _convert_dict_item(n, args[0], custom_converters, strictness)
                         for n in nodes
                     )
                 else:
@@ -503,6 +596,7 @@ def _convert(
                             n,
                             args[i] if i < len(args) else None,
                             custom_converters,
+                            strictness,
                         )
                         for i, n in enumerate(nodes)
                     )
@@ -512,7 +606,10 @@ def _convert(
             logger.trace(f"[_convert] Tuple conversion: parts={parts}, type_args={args}")
             if len(args) == 2 and args[1] is ...:
                 item_type = args[0]
-                result = tuple(_convert(p, item_type, custom_converters) for p in parts)
+                result = tuple(
+                    _convert(p, item_type, custom_converters, strictness)
+                    for p in parts
+                )
                 logger.trace(f"[_convert] Tuple (variadic) result: {result!r}")
                 return result
             if len(parts) != len(args):
@@ -524,7 +621,9 @@ def _convert(
             result_list = []
             for i, p in enumerate(parts):
                 if i < len(args):
-                    result_list.append(_convert(p, args[i], custom_converters))
+                    result_list.append(
+                        _convert(p, args[i], custom_converters, strictness)
+                    )
                 else:
                     break
             while len(result_list) < len(args):
@@ -544,14 +643,15 @@ def _convert(
             nodes = _json_nodes(stripped)
             if nodes is not None:
                 result = factory(
-                    _convert_dict_item(n, item_type, custom_converters)
+                    _convert_dict_item(n, item_type, custom_converters, strictness)
                     for n in nodes
                 )
                 logger.trace(f"[_convert] Set (json) result: {result!r}")
                 return result
             parts = [p.strip() for p in stripped.split(",") if p.strip()]
             result = factory(
-                _convert(p, item_type, custom_converters) for p in parts
+                _convert(p, item_type, custom_converters, strictness)
+                for p in parts
             )
             logger.trace(f"[_convert] Set result: {result!r}")
             return result
