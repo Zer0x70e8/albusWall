@@ -282,3 +282,46 @@ def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
     # 默认键没被这组参数化调用写到
     assert container.get("config") is None
     assert container.get("config_spec") is None
+
+
+def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
+    """共享一份声明表时，不同 ``main_file`` 的 ``FileInfo.name`` 互不覆盖。"""
+    shared = default_registry().fork()
+    container = Container()
+
+    registry_config(
+        container, tmp_path, "config.ini",
+        registry=shared, main_file="main",
+        spec_key="main_spec", dir_key="main_dir",
+        file_name_key="main_file_name", registry_key="main_registry",
+    )
+    main = setup_config(
+        container,
+        spec_key="main_spec", config_key="main_config",
+        configue_key="main_configue",
+    )
+
+    registry_config(
+        container, tmp_path, "cache.ini",
+        registry=shared, main_file="cache",
+        spec_key="cache_spec", dir_key="cache_dir",
+        file_name_key="cache_file_name", registry_key="cache_registry",
+    )
+    cache = setup_config(
+        container,
+        spec_key="cache_spec", config_key="cache_config",
+        configue_key="cache_configue",
+    )
+
+    main_info = main.registry.file("main")
+    cache_info = cache.registry.file("cache")
+    assert main_info is not None and main_info.file_path == "config.ini"
+    assert cache_info is not None and cache_info.file_path == "cache.ini"
+    # 两份 FileInfo 是不同条目：同名注册会覆盖，异名注册不会
+    assert main_info is not cache_info
+    assert main_info.name == "main"
+    assert cache_info.name == "cache"
+    # 先装配的实例快照里没有后来声明的文件
+    assert main.registry.file("cache") is None
+    assert cache.registry.file("main") is not None   # 共享表：它包含先登记的那条
+    assert cache.registry.file("main").file_path == "config.ini"
