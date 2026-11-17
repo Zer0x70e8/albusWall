@@ -541,13 +541,16 @@ def registry_config(
         dir_key: str = CONFIG_DIR_KEY,
         file_name_key: str = CONFIG_FILE_NAME_KEY,
         registry_key: str = CONFIG_REGISTRY_KEY,
+        optional: bool = True,
+        autosave: AutosavePolicy = DEFAULT_AUTOSAVE,
+        file_order: int = DEFAULT_FILE_ORDER,
 ) -> None:
     """登记引导期依赖：收两个事实，压成一个 :class:`ConfigSpec` 放进容器。
 
     做的事只有三件，都不涉及运行期：
 
-    1. 按 ``config_file_name`` 把主配置登记进声明表（``reg()``，``optional=True``
-       首次启动即用）；
+    1. 按 ``config_file_name`` 把主配置登记进声明表（``reg()``；默认
+       ``optional=True`` 首次启动即用）；
     2. 把「目录 / 文件名 / 注册名 / 格式集合 / 显式覆盖」压成 ``ConfigSpec``；
     3. 把 spec 与声明表写进容器（默认 ``config_spec`` / ``config_registry``），
        外加 ``config_dir`` / ``config_file_name`` 两个内省用 key。
@@ -596,6 +599,13 @@ def registry_config(
         file_name_key: 配置文件名的键（默认 ``config_file_name``，内省用）。
         registry_key: 声明表的键（默认 ``config_registry``；``config.registry``
             这类自省命令读它）。
+        optional: 主配置文件的登记策略（默认 ``True``：缺文件不算错）。
+            ``False`` 时 ``load()`` 读不到文件会抛 ``ConfigError``——cache 这类
+            「必须存在或重建」的文件由调用方决定何时收紧。
+        autosave: 该文件的落盘策略（默认 ``DEFAULT_AUTOSAVE``，本实现不自动
+            落盘：``Configue.flush()`` 由调用方显式触发）。
+        file_order: 该文件的 ``FileInfo.order``（默认 ``DEFAULT_FILE_ORDER``；
+            多文件 ``load()`` 按升序合并，大者赢）。
 
     Raises:
         ValueError: ``config_file_name`` 为空。
@@ -610,9 +620,9 @@ def registry_config(
     _register_main_file(
         source, config_file_name,
         name=main_file,
-        autosave=DEFAULT_AUTOSAVE,
-        order=DEFAULT_FILE_ORDER,
-        optional=True,
+        autosave=autosave,
+        order=file_order,
+        optional=optional,
     )
 
     # 2) 显式覆盖（None = 交给默认工厂；键是能力名）
@@ -634,9 +644,9 @@ def registry_config(
         main_file=main_file,
         formats=tuple(formats),
         registry=source,
-        autosave=DEFAULT_AUTOSAVE,
-        file_order=DEFAULT_FILE_ORDER,
-        optional=True,
+        autosave=autosave,
+        file_order=file_order,
+        optional=optional,
         overrides=overrides,
         strictness=strictness,
     )
