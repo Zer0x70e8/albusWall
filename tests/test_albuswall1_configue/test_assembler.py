@@ -28,6 +28,7 @@ from albuswall1.configue import (
     Configue,
     DeclarationRegistry,
     default_assembler,
+    default_registry,
     registry_config,
     setup_config,
 )
@@ -235,3 +236,49 @@ def test_default_assembler_registers_capabilities_and_formats() -> None:
     assert assembler.formats() == ("ini", "json")
     # 内部件不外露（codec 只喂给 serializer）
     assert assembler._expose["codec"] is False    # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# 多实例：同一容器里跑两个 Configue（容器键参数化）
+# ---------------------------------------------------------------------------
+
+def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
+    """两组容器键 → 两个实例并存，谁也盖不掉谁（默认键不受影响）。"""
+    container = Container()
+    main_registry = default_registry().fork()
+    cache_registry = default_registry().fork()
+
+    registry_config(
+        container, tmp_path, "config.ini",
+        registry=main_registry,
+        spec_key="main_spec", dir_key="main_dir",
+        file_name_key="main_file_name", registry_key="main_registry",
+    )
+    main = setup_config(
+        container,
+        spec_key="main_spec", config_key="main_config",
+        configue_key="main_configue",
+    )
+
+    registry_config(
+        container, tmp_path, "cache.ini",
+        registry=cache_registry,
+        spec_key="cache_spec", dir_key="cache_dir",
+        file_name_key="cache_file_name", registry_key="cache_registry",
+    )
+    cache = setup_config(
+        container,
+        spec_key="cache_spec", config_key="cache_config",
+        configue_key="cache_configue",
+    )
+
+    assert isinstance(main, Configue)
+    assert isinstance(cache, Configue)
+    assert main is not cache
+    assert container.get("main_config") is main
+    assert container.get("main_configue") is main
+    assert container.get("cache_config") is cache
+    assert container.get("cache_configue") is cache
+    # 默认键没被这组参数化调用写到
+    assert container.get("config") is None
+    assert container.get("config_spec") is None

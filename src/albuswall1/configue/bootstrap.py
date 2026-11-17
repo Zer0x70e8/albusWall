@@ -536,6 +536,10 @@ def registry_config(
         textstore: Any = None,
         formats: tuple[str, ...] = DEFAULT_FORMATS,
         strictness: Strictness = SPEC_STRICTNESS,
+        spec_key: str = CONFIG_SPEC_KEY,
+        dir_key: str = CONFIG_DIR_KEY,
+        file_name_key: str = CONFIG_FILE_NAME_KEY,
+        registry_key: str = CONFIG_REGISTRY_KEY,
 ) -> None:
     """登记引导期依赖：收两个事实，压成一个 :class:`ConfigSpec` 放进容器。
 
@@ -544,11 +548,20 @@ def registry_config(
     1. 按 ``config_file_name`` 把主配置登记进声明表（``reg()``，``optional=True``
        首次启动即用）；
     2. 把「目录 / 文件名 / 注册名 / 格式集合 / 显式覆盖」压成 ``ConfigSpec``；
-    3. 把 spec 与声明表写进容器（``config_spec`` / ``config_registry``），
+    3. 把 spec 与声明表写进容器（默认 ``config_spec`` / ``config_registry``），
        外加 ``config_dir`` / ``config_file_name`` 两个内省用 key。
 
     刻意**不**做：构造 ``Configue``、``load()``、注册 ``config`` / ``configue``。
     那些都是阶段 2（:func:`setup_config`）的事。
+
+    多实例
+    ======
+
+    四个 ``*_key`` 决定阶段 1 与阶段 2 的交接面。同一容器里要跑第二个实例
+    （例如主配置在 ``config/``、cache 配置在 ``cache/``）时，给两个实例各一组
+    互不相同的 key（:func:`setup_config` 的 ``spec_key`` 必须与这里一致），并各
+    注入 ``default_registry().fork()`` 的声明表——默认值下四个 key 与改动前
+    逐字相同，单实例调用方零改动。
 
     Args:
         container: 依赖容器。
@@ -563,6 +576,12 @@ def registry_config(
         strictness: 读方向的容错级别（默认 ``SPEC_STRICTNESS`` = ``STRICT``：
             新装配是严格读。「兼容默认 LEGACY」只属于直接构造 ``Configue``
             的遗留调用方，见 ``configue.strictness``）。
+        spec_key: 装配规格写进容器的键（默认 ``config_spec``）；阶段 2 的
+            ``setup_config(spec_key=...)`` 必须读到同一个键。
+        dir_key: 配置文件目录的键（默认 ``config_dir``，内省用）。
+        file_name_key: 配置文件名的键（默认 ``config_file_name``，内省用）。
+        registry_key: 声明表的键（默认 ``config_registry``；``config.registry``
+            这类自省命令读它）。
 
     Raises:
         ValueError: ``config_file_name`` 为空。
@@ -607,10 +626,10 @@ def registry_config(
         overrides=overrides,
         strictness=strictness,
     )
-    container.set(CONFIG_DIR_KEY, target_dir)
-    container.set(CONFIG_FILE_NAME_KEY, config_file_name)
-    container.set(CONFIG_REGISTRY_KEY, source)
-    container.set(CONFIG_SPEC_KEY, spec)
+    container.set(dir_key, target_dir)
+    container.set(file_name_key, config_file_name)
+    container.set(registry_key, source)
+    container.set(spec_key, spec)
 
     _logger.debug(
         "config declared: name=%r file=%r dir=%s formats=%r overrides=%r "
@@ -649,7 +668,13 @@ def _register_main_file(
 # 阶段 2：组装（setup）——从这里才开始造最终对象
 # ===========================================================================
 
-def setup_config(container: "Container") -> "Configue":
+def setup_config(
+        container: "Container",
+        *,
+        spec_key: str = CONFIG_SPEC_KEY,
+        config_key: str = "config",
+        configue_key: str = "configue",
+) -> "Configue":
     """组装最终对象：取 spec → ``assemble`` → ``load()`` → 写进容器。
 
     原料全部来自 :func:`registry_config` 写进容器的 ``config_spec``（顺序错了
@@ -664,17 +689,24 @@ def setup_config(container: "Container") -> "Configue":
       绑一次」，多实例（嵌套 / 协程）走同一条路径；
     * 把实例写进容器的 ``config`` / ``configue`` 两个键（阶段 2 的唯一写入点）。
 
+    多实例
+    ======
+
+    ``spec_key`` / ``config_key`` / ``configue_key`` 让第二个实例写入另一组
+    容器键（并与 :func:`registry_config` 的 ``spec_key`` 对齐），于是两个实例
+    可以并存于同一容器。默认值与改动前逐字相同。
+
     Returns:
         组装好的 ``Configue`` 实例。
 
     Raises:
-        MissingDependencyError: 没先调 ``registry_config()``。
+        MissingDependencyError: 没先调 ``registry_config()``（读 ``spec_key``）。
     """
     from .configue import Configue  # noqa: PLC0415  延迟 import
 
-    spec: ConfigSpec = container.require(CONFIG_SPEC_KEY)
+    spec: ConfigSpec = container.require(spec_key)
 
-    previous = container.get("config")
+    previous = container.get(config_key)
 
     config = default_assembler().assemble(spec)
     config.load()
@@ -682,8 +714,8 @@ def setup_config(container: "Container") -> "Configue":
     # 接线：把实例设为当前 Resolver（显式注入，不是隐式全局）
     config.bind()
 
-    container.set("config", config)
-    container.set("configue", config)
+    container.set(config_key, config)
+    container.set(configue_key, config)
 
     if isinstance(previous, Configue) and previous is not config:
         previous.close()  # 只清脏标记 / 撤销自己的绑定，不会解绑新实例
