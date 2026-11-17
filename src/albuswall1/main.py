@@ -16,12 +16,10 @@
 
 启动顺序与主程序一致，只是去掉了插件系统、数据库、任务与全部业务服务：
 
-1. ``reg config & log`` + ``setup config``：``configue.bootstrap.registry_config()``
-   只收「配置目录 + 文件名」两个事实——``reg()`` 登记配置文件、把实现选好
-   （INI/JSON codec、``IniValueCodec``、``DefaultSerializer``、
-   ``TextFileStore``）连同目录 / 登记参数放进容器；随后
-   ``configue.bootstrap.setup_config()`` 从容器取原料、显式构造 ``Configue``
-   （四个协作者全是必填构造参数）+ ``load()`` + ``bind()``。
+1. ``prepare cache`` + ``config assembly``：先 ``infrastructure.cache
+   .ensure_cache_files()`` 把 cache 目录缺的随包模板补齐（只补缺失、不覆盖），
+   再由 ``configue.multi.register_all()`` / ``setup_all()`` 装配 **main +
+   cache 两个配置实例**（各自一组容器键，只有 main 抢当前作用域）；
    ``log.bootstrap.registry_log()`` 同阶段把 logger 名 / 格式 / 输出流 /
    启动期缓冲登记进容器。主类本体不出现在本文件；
 2. ``plugins``：只解析默认的 PluginManager 槽位（本包不加载任何插件）；
@@ -45,10 +43,13 @@ import logging
 from pathlib import Path
 
 from albuswall1.command import registry_command_registry
-from albuswall1.configue.bootstrap import registry_config, setup_config
+from albuswall1.configue.multi import ConfigSlot, register_all, setup_all
+from albuswall1.configue.registry import default_registry
 from albuswall1.configue.strictness import Strictness
 from albuswall1.core import Application, Container, ExitCode, Runtime
 from albuswall1.infrastructure import registry_infrastructure
+from albuswall1.infrastructure.cache import CACHE_FILE_NAME, ensure_cache_files
+from albuswall1.infrastructure.platform.paths import CACHE as _CACHE_DIR
 from albuswall1.infrastructure.platform.paths import CONFIG as _CONFIG_DIR
 from albuswall1.log import getLogger
 from albuswall1.log.bootstrap import registry_log, setup_log
@@ -59,6 +60,37 @@ _logger = getLogger(__package__)
 
 CONFIG_DIR = Path(_CONFIG_DIR)
 CONFIG_FILE_NAME = "config.ini"
+CACHE_DIR = Path(_CACHE_DIR)
+
+
+def _assemble_config(container: Container) -> None:
+    """准备 cache 目录 + 登记 / 装配 main 与 cache 两个配置实例。
+
+    单独成函数是为了可测：``_boot`` 里剩下的部分（log / 主循环 / IPC / 服务）
+    依赖进程级单例，而配置这一段只依赖容器。
+
+    * cache 目录先播种（``ensure_cache_files``），播种后 cache slot 用
+      ``optional=False``——文件一定存在，缺了就是真错误；
+    * cache 实例用 ``default_registry().fork()``（多实例不能共享默认表），
+      主配置继续走 ``default_registry()``（``config.registry`` 自省命令依赖它）；
+    * 只有 main 抢当前作用域（``bind="main"``），cache 只进容器。
+    """
+    ensure_cache_files(CACHE_DIR)
+
+    slots = (
+        ConfigSlot(
+            "main", CONFIG_DIR, CONFIG_FILE_NAME,
+            strictness=Strictness.STRICT,
+        ),
+        ConfigSlot(
+            "cache", CACHE_DIR, CACHE_FILE_NAME,
+            registry=default_registry().fork(),
+            strictness=Strictness.STRICT,
+            optional=False,
+        ),
+    )
+    register_all(container, slots)
+    setup_all(container, slots, bind="main")
 
 
 def _boot(app: Application) -> None:
@@ -66,20 +98,18 @@ def _boot(app: Application) -> None:
     container: Container = app.container()
     app.on_init(lambda: _logger.debug("Program bootstrap completed."))
 
-    # phase 1: reg config & log + setup config
-    #   registry_config / registry_log 只登记默认依赖（声明文件、默认后端、
-    #   序列化器、级别 / 格式 / 缓冲等原料进容器），不构造任何最终对象；
-    #   setup_config 才从容器取原料组装（构造 Configue + load() + 写 config /
-    #   configue 两个键）。
+    # phase 1: prepare cache + config assembly + log registry
+    #   ``_assemble_config``：cache 目录播种（缺文件才从随包模板补，不覆盖）→
+    #   ``register_all`` 登记 main / cache 两份声明 → ``setup_all`` 组装两个
+    #   ``Configue``（main 写 ``config`` / ``configue``，cache 写 ``cache`` /
+    #   ``cache_configue``；只有 main 抢当前作用域）。
+    #   ``registry_log`` 只登记日志原料（logger 名 / 格式 / 输出流 / 缓冲），
+    #   不构造 handler。
     #
     #   strictness 在组合根**显式**写出来（不靠默认值）：albuswall1 自己的配置
     #   走严格读——读不出来的值当场炸，而不是悄悄变成 None。Configue.__init__
     #   的默认仍是 LEGACY，那是留给「不经装配、直接构造」的外部调用方的兼容面。
-    registry_config(
-        container, CONFIG_DIR, CONFIG_FILE_NAME,
-        strictness=Strictness.STRICT,
-    )
-    setup_config(container)
+    _assemble_config(container)
     registry_log(container)
     app.resolve_slot("config")
 
