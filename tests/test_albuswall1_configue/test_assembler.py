@@ -32,8 +32,8 @@ from albuswall1.configue import (
     registry_config,
     setup_config,
 )
-from albuswall1.configue.bootstrap import CONFIG_REGISTRY_KEY
-from albuswall1.configue.registry import current_config
+from albuswall1.configue.bootstrap import CONFIG_REGISTRY_KEY, DEFAULT_FILE_ORDER
+from albuswall1.configue.registry import _current, current_config
 from albuswall1.core import Container
 from albuswall1.core.errors import MissingDependencyError
 from albuswall1.configue.ports import BackendRegistry
@@ -244,8 +244,15 @@ def test_default_assembler_registers_capabilities_and_formats() -> None:
 # ---------------------------------------------------------------------------
 
 def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
-    """两组容器键 → 两个实例并存，谁也盖不掉谁（默认键不受影响）。"""
+    """两组容器键 → 两个实例并存，谁也盖不掉谁（默认键不受影响）。
+
+    **声明表来源**：两个实例各用一份 ``default_registry().fork()``（真隔离的
+    新表），而不是共享同一份 fork。这样两个实例的 ``main_file`` 可以都叫
+    ``"main"``——并存不靠 ``main_file`` 区分，隔离完全来自容器键与各自独立的
+    声明表；共享一份 fork 的形态由 ``test_main_file_names_do_not_collide`` 覆盖。
+    """
     container = Container()
+    before = current_config()
     main_registry = default_registry().fork()
     cache_registry = default_registry().fork()
 
@@ -293,19 +300,46 @@ def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
     assert cache_info.file_path == "cache.ini"
     assert main.registry.file_names == frozenset({"main"})
     assert cache.registry.file_names == frozenset({"main"})
+    # 各自 fork：两个快照是不同对象（隔离是对象级的，不是内容级）
+    assert main.registry is not cache.registry
+    assert main.registry.files is not cache.registry.files
 
-    # 对一个实例 set() 不影响另一个的脏标记
+    # 对一个实例 set() 不串另一个的脏标记（两个方向都验）
     main.set(("main", "probe"), 1)
     assert main.dirty == ("main",)
     assert cache.dirty == ()
+    cache.set(("main", "probe"), 2)
+    assert cache.dirty == ("main",)
+    assert main.dirty == ("main",)
 
-    # 第二个实例的装配没有把第一个实例 close() 掉
+    # 第二个实例的装配没有把第一个实例 close() 掉：两个绑定都还在
     assert main._bind_token is not None            # noqa: SLF001
-    assert main.dirty == ("main",)                 # 脏标记仍在
+    assert cache._bind_token is not None           # noqa: SLF001
+
+    # 反序关闭第二个实例（正常用法）；第一个实例故意保持未关闭
+    cache.close()
+    assert main.dirty == ("main",)                 # 脏标记没被别人的 close 清掉
+
+    # 探测第一个实例的绑定仍然有效：close() 会把 _bind_token 置 None 并 reset，
+    # 这里 reset 成功（不抛）就证明 close() 没碰过它。
+    # 故意访问私有 _current / _bind_token：本项断言的对象就是绑定语义本身。
+    token = main._bind_token                       # noqa: SLF001
+    assert token is not None
+    try:
+        _current.reset(token)
+    finally:
+        # 探测消耗了 token；显式把路由位还原成进入本例前的值，避免污染后续用例。
+        _current.set(before)
+    assert main._bind_token is token               # noqa: SLF001
 
 
 def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
-    """共享一份声明表时，不同 ``main_file`` 的 ``FileInfo.name`` 互不覆盖。"""
+    """共享一份声明表时，不同 ``main_file`` 的 ``FileInfo`` 互不覆盖。
+
+    两份文件都是 ``*.ini``（``config.ini`` / ``cache.ini``）：本测试只验证
+    ``name`` / ``file_path`` 的隔离与登记参数默认值，**不**验证「后缀参与格式
+    推断」——两个文件的后缀相同，格式推断的差异在这里看不出来。
+    """
     shared = default_registry().fork()
     container = Container()
 
@@ -335,12 +369,21 @@ def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
 
     main_info = main.registry.file("main")
     cache_info = cache.registry.file("cache")
+    files = {f.name: f for f in shared.registered_files()}
+    assert set(files) == {"main", "cache"}
     assert main_info is not None and main_info.file_path == "config.ini"
     assert cache_info is not None and cache_info.file_path == "cache.ini"
     # 两份 FileInfo 是不同条目：同名注册会覆盖，异名注册不会
     assert main_info is not cache_info
     assert main_info.name == "main"
     assert cache_info.name == "cache"
+    # 名字不同之外，落点（file_path）也不同——只断言 name 等于没测隔离
+    assert main_info.file_path != cache_info.file_path
+    assert main_info.file_path.endswith("config.ini")
+    assert cache_info.file_path.endswith("cache.ini")
+    # 两个实例都没传 file_order：默认值没被参数化改动
+    assert files["main"].order == files["cache"].order == DEFAULT_FILE_ORDER
+    assert files["main"].optional is True and files["cache"].optional is True
     # 先装配的实例快照里没有后来声明的文件
     assert main.registry.file("cache") is None
     assert cache.registry.file("main") is not None   # 共享表：它包含先登记的那条
@@ -398,21 +441,33 @@ def test_close_previous_false_keeps_the_overwritten_instance_alive(
 
 
 def test_legacy_signature_keeps_container_keys_unchanged(tmp_path: Path) -> None:
-    """不带任何新参数：容器键 / bind / close_previous 与改动前一致。"""
+    """不带任何新参数：六个容器键 / bind / close_previous 与改动前一致。"""
     container = Container()
     registry_config(container, tmp_path, "config.ini")   # 老签名
 
-    spec = container.get(CONFIG_SPEC_KEY)
+    # 阶段 1 写四个键：spec / dir / file_name / registry
+    spec = container.get("config_spec")
+    assert isinstance(spec, ConfigSpec)
     assert spec.main_file == "main"
-    assert container.get("config_dir") == tmp_path.resolve()
+    # 旧签名不传 registry：spec 拿到的就是模块级默认表本身（不是 fork）
+    assert spec.registry is default_registry()
+
+    config_dir = container.get("config_dir")
+    assert isinstance(config_dir, Path)
+    assert config_dir == tmp_path.resolve()
+    assert isinstance(container.get("config_file_name"), str)
     assert container.get("config_file_name") == "config.ini"
     assert container.get(CONFIG_REGISTRY_KEY) is default_registry()
+    # 阶段 1 不造实例
     assert container.get("config") is None
+    assert container.get("configue") is None
 
     config = setup_config(container)                     # 老签名
 
+    # 阶段 2 写两个键：config / configue（同一个实例）
     assert container.get("config") is config
     assert container.get("configue") is config
+    assert container.get("config") is container.get("configue")
     assert current_config() is config                    # bind 默认照旧
     assert config._bind_token is not None                # noqa: SLF001
 
@@ -429,3 +484,48 @@ def test_legacy_signature_keeps_container_keys_unchanged(tmp_path: Path) -> None
     assert container.get("config") is second
     assert config._bind_token is None                    # noqa: SLF001
     assert config.dirty == ()
+
+
+def _assembled(tmp_path: Path, tag: str) -> Configue:
+    """独立容器 + 独立 fork 表，装配一个实例（``bind`` 默认 True）。"""
+    container = Container()
+    registry_config(
+        container, tmp_path, f"{tag}.ini", registry=default_registry().fork(),
+    )
+    return setup_config(container)
+
+
+def test_nested_bind_requires_reverse_close_order(tmp_path: Path) -> None:
+    """同一上下文内多次 ``bind()`` 时，``close()`` 必须按 bind 的反序。
+
+    钉住 ``Configue.close()`` 文档「多实例顺序」段的已知约束：反序关闭不抛，
+    但 ``_current`` 会被还原到错误的层级，最终指向一个已关闭的实例。
+    故意访问私有 ``_current``：本测试的对象就是绑定栈语义本身。
+    """
+    before = _current.get()
+    try:
+        a = _assembled(tmp_path, "a")
+        b = _assembled(tmp_path, "b")
+        assert _current.get() is b                    # a bind → b bind
+
+        # 反例：先关非栈顶的 a。不抛，但 _current 被还原成 a bind 之前的旧值
+        # （不是 b）；接着关 b，_current 又变成已关闭的 a。
+        a.close()
+        assert _current.get() is not b
+        assert _current.get() is before               # 相对断言：不假设外层是 None
+
+        b.close()
+        assert _current.get() is a                    # 已关闭的实例留在路由位上
+
+        # 正例：先把上一步的错值清掉，再用新的一对演示正确用法
+        _current.set(before)
+        c = _assembled(tmp_path, "c")
+        d = _assembled(tmp_path, "d")
+        assert _current.get() is d
+        d.close()                                     # 后 bind 的先 close
+        assert _current.get() is c
+        c.close()
+        assert _current.get() is before
+    finally:
+        # 兜底：断言中途失败也不把局部状态留在 ContextVar 里。
+        _current.set(before)
