@@ -2,11 +2,12 @@
 
 ## 谁在用
 
-应用启动时（boot）为「主配置 + cache 配置」各声明一个 `ConfigSlot`，然后
-`register_all` 登记、`setup_all` 组装、退出时 `close_all`。当前 boot **未接入**
-（`main.py` 仍是单实例 `registry_config` + `setup_config`），`multi.py` 由
-`tests/test_albuswall1_configue/test_multi.py` 的 13 个用例验证；接入待 cache
-功能立项。
+应用启动时（boot 的 `main._assemble_config`）为「主配置 + cache 配置」各声明
+一个 `ConfigSlot`：cache 目录先由 `infrastructure.cache.ensure_cache_files()`
+从随包模板 `resources/cache/cache_mate.ini` 补齐（只补缺失、不覆盖），随后
+`register_all` 登记、`setup_all(container, slots, bind="main")` 组装。cache 的
+元信息文件（`cache_mate.ini`，偏移量式头部）目前是**空文件**，字段声明与读写
+随 cache 功能落地；现有行为由 `tests/test_albuswall1_cache_bootstrap.py` 覆盖。
 
 ## 四条约束（都是设计决策，不是 bug）
 
@@ -25,8 +26,12 @@
 
 ## 接入 check list（cache 功能落地时）
 
-- [ ] cache slot 传 `default_registry().fork()`
-- [ ] `optional=False` 之前先保证 cache 文件存在，或由 cache 模块重建
-- [ ] `setup_all(container, slots)` 默认绑 main，与现有 `_ConfigSlot` 用法兼容
-- [ ] `close_all` 在应用退出时调用，传入顺序 = `setup_all` 的 slots 顺序
-- [ ] config 两阶段先于 `registry_log`（log 的 `@configclass` 要在 config 快照后落表）
+- [x] cache slot 传 `default_registry().fork()`
+- [x] cache 文件缺失时由 `ensure_cache_files()` 从随包模板补齐；播种后 cache
+      slot 用 `optional=False`（缺文件即真错误）
+- [x] `setup_all(container, slots)` 默认绑 main，`_current` 不被 cache 抢
+- [ ] cache 元信息字段声明（`@configclass(..., file="cache")`，import 期登记）
+      与读写 / `flush()` 落盘
+- [ ] `close_all` 在应用退出时调用（boot 目前没有 teardown 阶段；接进
+      `Runtime` / `on_exit` 之后再传 `setup_all` 的 slots 顺序）
+- [x] config 两阶段先于 `registry_log`（log 的 `@configclass` 要在 config 快照后落表）
