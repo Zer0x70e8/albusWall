@@ -270,6 +270,20 @@ class Configue:
         B 上下文里的 ``_current`` 是 B 自己的局部状态，B 里该生效哪个 Resolver
         只有 B 知道；在这里 ``set(None)`` 会把 B 里另一个 Configue 的绑定一起
         抹掉。A 里这个实例「还挂着」正是事实：要撤，得在 A 里关。
+
+        多实例顺序
+        ----------
+        ``_current`` 是单个 ``ContextVar``，``reset(token)`` **不**校验 token 是否
+        来自最近一次 ``set``：它只是把值还原成该 token 创建时的旧值。所以
+        「A ``bind()`` → B ``bind()`` → A ``close()``」不会抛，但 ``_current`` 会被
+        还原成 **A bind 之前**的值（不是 B）；接着 B ``close()`` 再把 ``_current``
+        还原成 A——一个已经关闭的实例。
+
+        结论：同一上下文内多次 ``bind()`` 时，``close()`` **必须按 bind 的反序**
+        （后 bind 的先 close）。``setup_config(close_previous=False)`` 的多实例
+        场景由调用方自己保证反序；违反时不会抛异常，只是 ``_current`` 会指向
+        已关闭的实例。``ChainResolver``（见 ``registry._current`` 的 TODO）落地前
+        这是已知约束。
         """
         from .registry import _current  # noqa: PLC0415  延迟 import 避免环
 
