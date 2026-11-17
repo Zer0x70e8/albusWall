@@ -33,6 +33,7 @@ from albuswall1.configue import (
     setup_config,
 )
 from albuswall1.configue.bootstrap import CONFIG_REGISTRY_KEY
+from albuswall1.configue.registry import current_config
 from albuswall1.core import Container
 from albuswall1.core.errors import MissingDependencyError
 from albuswall1.configue.ports import BackendRegistry
@@ -283,6 +284,25 @@ def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
     assert container.get("config") is None
     assert container.get("config_spec") is None
 
+    # 两份声明快照互不包含对方的声明（同名的 FileInfo 是两个不同条目）
+    main_info = main.registry.file("main")
+    cache_info = cache.registry.file("main")
+    assert main_info is not None and cache_info is not None
+    assert main_info is not cache_info
+    assert main_info.file_path == "config.ini"
+    assert cache_info.file_path == "cache.ini"
+    assert main.registry.file_names == frozenset({"main"})
+    assert cache.registry.file_names == frozenset({"main"})
+
+    # 对一个实例 set() 不影响另一个的脏标记
+    main.set(("main", "probe"), 1)
+    assert main.dirty == ("main",)
+    assert cache.dirty == ()
+
+    # 第二个实例的装配没有把第一个实例 close() 掉
+    assert main._bind_token is not None            # noqa: SLF001
+    assert main.dirty == ("main",)                 # 脏标记仍在
+
 
 def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
     """共享一份声明表时，不同 ``main_file`` 的 ``FileInfo.name`` 互不覆盖。"""
@@ -325,3 +345,87 @@ def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
     assert main.registry.file("cache") is None
     assert cache.registry.file("main") is not None   # 共享表：它包含先登记的那条
     assert cache.registry.file("main").file_path == "config.ini"
+
+
+def test_bind_false_does_not_steal_the_current_resolver(tmp_path: Path) -> None:
+    """``bind=False``：不写 ``_current``、不写 ``Configue._instance``。"""
+    container = Container()
+    current_before = current_config()
+    instance_before = Configue._instance  # noqa: SLF001
+
+    registry_config(
+        container, tmp_path, "cache.ini",
+        spec_key="cache_spec", dir_key="cache_dir",
+        file_name_key="cache_file_name", registry_key="cache_registry",
+    )
+    cache = setup_config(
+        container, spec_key="cache_spec", bind=False,
+        config_key="cache_config", configue_key="cache_configue",
+    )
+
+    assert cache._bind_token is None                       # noqa: SLF001
+    assert current_config() is current_before              # 没抢路由
+    assert Configue._instance is instance_before           # noqa: SLF001
+    # 实例照样进容器
+    assert container.get("cache_config") is cache
+    assert container.get("config") is None
+
+
+def test_close_previous_false_keeps_the_overwritten_instance_alive(
+        tmp_path: Path,
+) -> None:
+    """``close_previous=False``：旧实例的绑定与脏标记都不动。"""
+    container = Container()
+
+    registry_config(
+        container, tmp_path, "config.ini", registry=default_registry().fork(),
+    )
+    first = setup_config(container)
+    first.set(("main", "probe"), 1)
+    token = first._bind_token                              # noqa: SLF001
+    assert token is not None
+    assert first.dirty == ("main",)
+
+    registry_config(
+        container, tmp_path, "config.ini", registry=default_registry().fork(),
+    )
+    second = setup_config(container, close_previous=False)
+
+    assert second is not first
+    assert container.get("config") is second
+    assert first._bind_token is token                      # noqa: SLF001
+    assert first.dirty == ("main",)                        # 脏标记没被清
+
+
+def test_legacy_signature_keeps_container_keys_unchanged(tmp_path: Path) -> None:
+    """不带任何新参数：容器键 / bind / close_previous 与改动前一致。"""
+    container = Container()
+    registry_config(container, tmp_path, "config.ini")   # 老签名
+
+    spec = container.get(CONFIG_SPEC_KEY)
+    assert spec.main_file == "main"
+    assert container.get("config_dir") == tmp_path.resolve()
+    assert container.get("config_file_name") == "config.ini"
+    assert container.get(CONFIG_REGISTRY_KEY) is default_registry()
+    assert container.get("config") is None
+
+    config = setup_config(container)                     # 老签名
+
+    assert container.get("config") is config
+    assert container.get("configue") is config
+    assert current_config() is config                    # bind 默认照旧
+    assert config._bind_token is not None                # noqa: SLF001
+
+    # 同键再装配一次：默认 close_previous=True 仍然把旧实例关掉
+    config.set(("main", "probe"), 1)
+    assert config.dirty == ("main",)
+
+    registry_config(
+        container, tmp_path, "config.ini", registry=default_registry().fork(),
+    )
+    second = setup_config(container)
+
+    assert second is not config
+    assert container.get("config") is second
+    assert config._bind_token is None                    # noqa: SLF001
+    assert config.dirty == ()

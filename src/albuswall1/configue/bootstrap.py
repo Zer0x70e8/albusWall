@@ -688,6 +688,8 @@ def setup_config(
         spec_key: str = CONFIG_SPEC_KEY,
         config_key: str = "config",
         configue_key: str = "configue",
+        bind: bool = True,
+        close_previous: bool = True,
 ) -> "Configue":
     """组装最终对象：取 spec → ``assemble`` → ``load()`` → 写进容器。
 
@@ -698,9 +700,9 @@ def setup_config(
 
     组装完做两件「接线」：
 
-    * ``config.bind()``：把实例设为**当前作用域**的 Resolver（构造函数本身没有
-      全局副作用）。这是 ``use_config(cfg)`` 的常驻版本——单实例就是「在最外层
-      绑一次」，多实例（嵌套 / 协程）走同一条路径；
+    * ``config.bind()``（``bind=False`` 时跳过）：把实例设为**当前作用域**的
+      Resolver（构造函数本身没有全局副作用）。这是 ``use_config(cfg)`` 的常驻
+      版本——单实例就是「在最外层绑一次」，多实例（嵌套 / 协程）走同一条路径；
     * 把实例写进容器的 ``config`` / ``configue`` 两个键（阶段 2 的唯一写入点）。
 
     多实例
@@ -709,6 +711,16 @@ def setup_config(
     ``spec_key`` / ``config_key`` / ``configue_key`` 让第二个实例写入另一组
     容器键（并与 :func:`registry_config` 的 ``spec_key`` 对齐），于是两个实例
     可以并存于同一容器。默认值与改动前逐字相同。
+
+    同一组容器键上的**覆盖**则靠这两个开关：
+
+    * ``bind=False``：不抢 ``_current``（描述符路由）也不写 ``Configue._instance``
+      ——另立的实例（例如 cache）只进容器、不做「当前作用域 Resolver」，
+      主配置的绑定不被顶掉；
+    * ``close_previous=False``：被覆盖的旧实例**不被** ``close()``（脏标记与
+      ``_bind_token`` 都留着）。**多实例场景调用方应传 ``close_previous=False``**，
+      并在自己生命周期结束时显式 ``close()`` 各实例——谁装配的谁负责关，
+      ``setup_config`` 不再替调用方决定旧实例的死活。
 
     Returns:
         组装好的 ``Configue`` 实例。
@@ -726,12 +738,17 @@ def setup_config(
     config.load()
 
     # 接线：把实例设为当前 Resolver（显式注入，不是隐式全局）
-    config.bind()
+    if bind:
+        config.bind()
 
     container.set(config_key, config)
     container.set(configue_key, config)
 
-    if isinstance(previous, Configue) and previous is not config:
+    if (
+            close_previous
+            and isinstance(previous, Configue)
+            and previous is not config
+    ):
         previous.close()  # 只清脏标记 / 撤销自己的绑定，不会解绑新实例
 
     _logger.info(
