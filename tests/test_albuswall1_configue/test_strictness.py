@@ -269,13 +269,17 @@ def test_bootstrap_configue_strictness_equals_the_spec(tmp_path: Path) -> None:
 
 
 def test_main_boot_declares_strict_explicitly() -> None:
-    """组合根（``main.py``）显式写 STRICT，不靠默认值。"""
+    """组合根（``main.py``）显式写 STRICT，不靠默认值。
+
+    两个实例（main / cache）各自显式传一次——多实例不能靠「反正默认就是
+    STRICT」推理，装配声明里看得见才算数。
+    """
     import inspect
 
     from albuswall1 import main as app_main
 
-    source = inspect.getsource(app_main._boot)
-    assert "strictness=Strictness.STRICT" in source
+    source = inspect.getsource(app_main._assemble_config)
+    assert source.count("strictness=Strictness.STRICT") == 2
 
 
 def test_strictness_capability_flows_without_bootstrap_edits(tmp_path: Path) -> None:
