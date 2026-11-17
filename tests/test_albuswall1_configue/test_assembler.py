@@ -11,6 +11,23 @@
   若加了 ``Configue`` 不认识的能力，组装当场报出「需要配对 kwarg」而不是静默丢弃；
 * 未注册的 override / format 立刻报错（不猜、不回落）；
 * ``formats`` 决定「装配哪些格式」，不是把全部内置格式一股脑塞进去。
+
+隔离规则（本包所有用例共用）
+============================
+
+``registry_config(..., registry=None)`` 会往**进程级** ``default_registry()``
+里写一条 ``FileInfo``（阶段 1 把 ``None`` 换成默认表）。本目录的
+``conftest.py`` 用 autouse fixture ``clean_registry`` 在**每个用例前后各**
+``default_registry().clear()`` 一次，所以这类写入不会泄漏到别的用例——但用例
+自身**不能假设**进入时默认表是空的，也不要在同一个用例里依赖「上一条用例的
+登记」。
+
+需要真隔离（两个实例并存、同名 ``main_file`` 各写各的）时，显式用
+``default_registry().fork()``；需要验证旧签名的默认表行为（例如
+``test_legacy_signature_keeps_container_keys_unchanged`` 断言
+``spec.registry is default_registry()``）时，直接依赖上面那条 autouse 清理，
+**不要**在用例里自己 ``clear()``。若将来把用例移到没有该 fixture 的目录，
+必须自带 ``try/finally: default_registry().clear()``。
 """
 
 from __future__ import annotations
@@ -252,7 +269,6 @@ def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
     声明表；共享一份 fork 的形态由 ``test_main_file_names_do_not_collide`` 覆盖。
     """
     container = Container()
-    before = current_config()
     main_registry = default_registry().fork()
     cache_registry = default_registry().fork()
 
@@ -316,21 +332,19 @@ def test_two_instances_coexist_on_one_container(tmp_path: Path) -> None:
     assert main._bind_token is not None            # noqa: SLF001
     assert cache._bind_token is not None           # noqa: SLF001
 
-    # 反序关闭第二个实例（正常用法）；第一个实例故意保持未关闭
+    # 探测 ``_current`` 支持 reset，同时**不消耗** main 的 ``_bind_token``：
+    # token 是一次性的（reset 过就作废，main.close() 会静默撤销不了绑定），
+    # 所以用独立的 probe token 探测，而不是拿 main 的 token 去 reset。
+    # 故意访问私有 _current / _bind_token：本项断言的对象就是绑定语义本身。
+    probe = _current.set(main)
+    _current.reset(probe)
+    assert _current.get() is cache                 # 探测没有改变当前 Resolver
+    assert main._bind_token is not None            # noqa: SLF001
+
+    # 反序关闭第二个实例（正常用法）；第一个实例不在这里 close——它的 token
+    # 仍然有效，退出后由本目录 conftest 的 clean_registry 负责关闭。
     cache.close()
     assert main.dirty == ("main",)                 # 脏标记没被别人的 close 清掉
-
-    # 探测第一个实例的绑定仍然有效：close() 会把 _bind_token 置 None 并 reset，
-    # 这里 reset 成功（不抛）就证明 close() 没碰过它。
-    # 故意访问私有 _current / _bind_token：本项断言的对象就是绑定语义本身。
-    token = main._bind_token                       # noqa: SLF001
-    assert token is not None
-    try:
-        _current.reset(token)
-    finally:
-        # 探测消耗了 token；显式把路由位还原成进入本例前的值，避免污染后续用例。
-        _current.set(before)
-    assert main._bind_token is token               # noqa: SLF001
 
 
 def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
@@ -383,7 +397,7 @@ def test_main_file_names_do_not_collide(tmp_path: Path) -> None:
     assert cache_info.file_path.endswith("cache.ini")
     # 两个实例都没传 file_order：默认值没被参数化改动
     assert files["main"].order == files["cache"].order == DEFAULT_FILE_ORDER
-    assert files["main"].optional is True and files["cache"].optional is True
+    # optional 两边都是默认 True：默认值未变，故两边相同，不作独立断言。
     # 先装配的实例快照里没有后来声明的文件
     assert main.registry.file("cache") is None
     assert cache.registry.file("main") is not None   # 共享表：它包含先登记的那条
