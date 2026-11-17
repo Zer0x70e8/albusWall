@@ -535,6 +535,7 @@ def registry_config(
         serializers: "Mapping[str, Serializer] | None" = None,
         textstore: Any = None,
         formats: tuple[str, ...] = DEFAULT_FORMATS,
+        main_file: str = MAIN_FILE_NAME,
         strictness: Strictness = SPEC_STRICTNESS,
         spec_key: str = CONFIG_SPEC_KEY,
         dir_key: str = CONFIG_DIR_KEY,
@@ -563,6 +564,16 @@ def registry_config(
     注入 ``default_registry().fork()`` 的声明表——默认值下四个 key 与改动前
     逐字相同，单实例调用方零改动。
 
+    ``main_file`` 是声明层的另一个隔离点：即便共用一个声明表（连 ``fork()``
+    都不做），只要两个实例的 ``main_file`` 不同（``"main"`` / ``"cache"``），
+    各自的 ``FileInfo.name`` 也不会互相覆盖。
+
+    .. warning::
+       ``_register_main_file`` 对**纯只读** ``DeclarationSource``（只有
+       ``registered_files()`` / ``declarations()``，没有 ``reg()``）会静默回退到
+       模块级 ``reg()``——也就是写 ``default_registry()``。多实例请注入
+       ``DeclarationRegistry``（含 ``fork()`` 出来的），不要传只读替身。
+
     Args:
         container: 依赖容器。
         config_dir: 配置文件所在目录（``str`` / ``Path``）。
@@ -573,6 +584,9 @@ def registry_config(
             实现（等价于 ``spec.overrides``）；默认全部由
             :func:`default_assembler` 的工厂选择。
         formats: 要声明的格式集合（默认 ``("ini", "json")``）。
+        main_file: 主配置的**注册名**（``FileInfo.name``，也是 ``NodeKey[0]``；
+            默认 ``"main"``）。``@configclass(file=...)`` / ``tree.<name>`` /
+            ``flush(file=...)`` 用它定位这个文件。
         strictness: 读方向的容错级别（默认 ``SPEC_STRICTNESS`` = ``STRICT``：
             新装配是严格读。「兼容默认 LEGACY」只属于直接构造 ``Configue``
             的遗留调用方，见 ``configue.strictness``）。
@@ -595,7 +609,7 @@ def registry_config(
     # 1) 声明层：登记配置文件（不需要任何运行期）
     _register_main_file(
         source, config_file_name,
-        name=MAIN_FILE_NAME,
+        name=main_file,
         autosave=DEFAULT_AUTOSAVE,
         order=DEFAULT_FILE_ORDER,
         optional=True,
@@ -617,7 +631,7 @@ def registry_config(
     spec = ConfigSpec(
         config_dir=target_dir,
         file_name=config_file_name,
-        main_file=MAIN_FILE_NAME,
+        main_file=main_file,
         formats=tuple(formats),
         registry=source,
         autosave=DEFAULT_AUTOSAVE,
@@ -634,7 +648,7 @@ def registry_config(
     _logger.debug(
         "config declared: name=%r file=%r dir=%s formats=%r overrides=%r "
         "strictness=%s",
-        MAIN_FILE_NAME, config_file_name, target_dir, spec.formats,
+        main_file, config_file_name, target_dir, spec.formats,
         sorted(overrides), spec.strictness.value,
     )
 
