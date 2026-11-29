@@ -1,7 +1,7 @@
 #
 """cache 目录准备：把随包模板补进 cache 目录（**只播种，不含缓存功能**）。
 
-`cache` 实例（``ConfigSlot("cache", ...)``）装配的是 cache 目录下的元信息文件
+``configue.bootstrap`` 的 ``cache`` 命名空间装配的是 cache 目录下的元信息文件
 （``cache_mate.ini``，语义类似 exe 头部的偏移量表：先有空文件，缓存功能落地后
 往里写偏移量）。这个文件不是用户手写的配置，而是**运行期资产**——首个进程启动
 时从 ``resources/cache/`` 复制一份过去，之后由缓存模块补写。
@@ -12,8 +12,8 @@
 * 同名文件**已存在就跳过**（用户 / 缓存模块写过的内容绝不覆盖）；
 * 内容是随包模板的逐字节副本（`:func:`resources.get` 只读源，不解析）。
 
-于是 boot 可以在播种之后把 cache slot 的 ``optional`` 收紧成 ``False``：文件
-一定存在（要么本来就有，要么刚补上），缺文件就是真错误。
+于是 ``configue.bootstrap.setup_config`` 可以按「先播种、后加载」的顺序读它：
+文件一定存在（要么本来就有，要么刚补上），缺文件就是真错误。
 """
 
 from __future__ import annotations
