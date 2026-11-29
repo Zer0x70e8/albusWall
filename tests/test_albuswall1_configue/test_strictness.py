@@ -33,7 +33,7 @@ from albuswall1.configue import (
     registry_config,
     setup_config,
 )
-from albuswall1.configue.bootstrap import DEFAULT_FORMATS, default_assembler
+from albuswall1.configue.stages import DEFAULT_FORMATS, default_assembler
 from albuswall1.configue.serializer import DefaultSerializer
 from albuswall1.configue.strictness import DEFAULT_STRICTNESS, SPEC_STRICTNESS
 from albuswall1.core import Container
@@ -247,7 +247,7 @@ def test_tolerant_load_also_yields_none_for_optional(tmp_path: Path) -> None:
 
 def test_registry_config_defaults_to_strict(tmp_path: Path) -> None:
     """``registry_config(container, dir, file)`` 不传级别时是 STRICT（不是 LEGACY）。"""
-    from albuswall1.configue.bootstrap import CONFIG_SPEC_KEY
+    from albuswall1.configue.stages import CONFIG_SPEC_KEY
 
     container = Container()
     registry_config(container, tmp_path, "config.ini")

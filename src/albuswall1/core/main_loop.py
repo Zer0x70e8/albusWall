@@ -10,6 +10,8 @@ import threading
 import traceback
 from collections.abc import Callable
 
+from albuswall1.utils.aop import pointcut
+
 from .exit_codes import ExitCode
 
 logger = logging.getLogger(__package__)
@@ -89,9 +91,10 @@ class HeadlessMainLoop(MainLoop):
         self._calls.put(fn)
 
     # noinspection PyBroadException
+    @pointcut("HeadlessMainLoop.lifecycle")
     def run(self) -> int:
         self._install_signals()
-        logger.debug("HeadlessMainLoop entering wait().")
+
         while not self._stop.is_set():
             try:
                 fn = self._calls.get(timeout=self._IDLE_POLL)
@@ -105,7 +108,7 @@ class HeadlessMainLoop(MainLoop):
                 self.quit(code)
             except Exception:
                 traceback.print_exc()
-        logger.debug("HeadlessMainLoop exited.")
+
         # 唯一真值来源：Runtime 设置过就是 Runtime 的，否则是信号/默认 0
         return self.code
 

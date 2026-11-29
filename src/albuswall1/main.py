@@ -42,13 +42,13 @@ import gc
 import logging
 from pathlib import Path
 
+from albuswall1.utils.aop import advice
 from albuswall1.command import registry_command_registry
-from albuswall1.configue.multi import ConfigSlot, register_all, setup_all
-from albuswall1.configue.registry import default_registry
+from albuswall1.configue.bootstrap import assemble as assemble_config
+from albuswall1.configue.multi import close_all
 from albuswall1.configue.strictness import Strictness
 from albuswall1.core import Application, Container, ExitCode, Runtime
 from albuswall1.infrastructure import registry_infrastructure
-from albuswall1.infrastructure.cache import CACHE_FILE_NAME, ensure_cache_files
 from albuswall1.infrastructure.platform.paths import CACHE as _CACHE_DIR
 from albuswall1.infrastructure.platform.paths import CONFIG as _CONFIG_DIR
 from albuswall1.log import getLogger
@@ -63,61 +63,34 @@ CONFIG_FILE_NAME = "config.ini"
 CACHE_DIR = Path(_CACHE_DIR)
 
 
-def _assemble_config(container: Container) -> None:
-    """准备 cache 目录 + 登记 / 装配 main 与 cache 两个配置实例。
-
-    单独成函数是为了可测：``_boot`` 里剩下的部分（log / 主循环 / IPC / 服务）
-    依赖进程级单例，而配置这一段只依赖容器。
-
-    * cache 目录先播种（``ensure_cache_files``），播种后 cache slot 用
-      ``optional=False``——文件一定存在，缺了就是真错误；
-    * cache 实例用 ``default_registry().fork()``（多实例不能共享默认表），
-      主配置继续走 ``default_registry()``（``config.registry`` 自省命令依赖它）；
-    * 只有 main 抢当前作用域（``bind="main"``），cache 只进容器。
-    """
-    ensure_cache_files(CACHE_DIR)
-
-    slots = (
-        ConfigSlot(
-            "main", CONFIG_DIR, CONFIG_FILE_NAME,
-            strictness=Strictness.STRICT,
-        ),
-        ConfigSlot(
-            "cache", CACHE_DIR, CACHE_FILE_NAME,
-            registry=default_registry().fork(),
-            strictness=Strictness.STRICT,
-            optional=False,
-        ),
-    )
-    register_all(container, slots)
-    setup_all(container, slots, bind="main")
-
-
 def _boot(app: Application) -> None:
     """装配全部依赖。只注册，不执行。"""
     container: Container = app.container()
     app.on_init(lambda: _logger.debug("Program bootstrap completed."))
 
-    # phase 1: prepare cache + config assembly + log registry
-    #   ``_assemble_config``：cache 目录播种（缺文件才从随包模板补，不覆盖）→
-    #   ``register_all`` 登记 main / cache 两份声明 → ``setup_all`` 组装两个
-    #   ``Configue``（main 写 ``config`` / ``configue``，cache 写 ``cache`` /
-    #   ``cache_configue``；只有 main 抢当前作用域）。
-    #   ``registry_log`` 只登记日志原料（logger 名 / 格式 / 输出流 / 缓冲），
-    #   不构造 handler。
-    #
-    #   strictness 在组合根**显式**写出来（不靠默认值）：albuswall1 自己的配置
-    #   走严格读——读不出来的值当场炸，而不是悄悄变成 None。Configue.__init__
-    #   的默认仍是 LEGACY，那是留给「不经装配、直接构造」的外部调用方的兼容面。
-    _assemble_config(container)
+    # phase 1: config assembly + log registry
+    #   配置装配（slot 结构 / cache 播种 / fork / bind）全部下沉到
+    #   configue.bootstrap.assemble；入口只表达「用默认环境、严格读」。
+    configs = assemble_config(container, strictness=Strictness.STRICT)
     registry_log(container)
     app.resolve_slot("config")
+    app.on_exit(lambda: close_all(configs))
 
     # phase 2: plugins（本包不加载任何插件，仅解析槽位）
     app.resolve_slot("plugins")
 
     # phase 3: setup log
     setup_log(container)
+
+    @advice("HeadlessMainLoop.lifecycle")
+    def logged_main_loop(func):
+        def w(*args, **kwargs):
+            _logger.debug("HeadlessMainLoop entering wait().")
+            results = func(*args, **kwargs)
+            _logger.debug("HeadlessMainLoop exited.")
+            return results
+
+        return w
 
     # phase 4: main loop（headless：阻塞等待，无 UI）
     loop = app.resolve_slot("main_loop")
