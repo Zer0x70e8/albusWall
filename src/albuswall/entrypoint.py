@@ -9,10 +9,7 @@ from albuswall.log import getLogger
 
 _logger = getLogger(__name__)
 
-_SUBCOMMANDS = frozenset({
-    "status", "start", "stop", "restart", "reload", "version",
-})
-_CLIENT_FLAGS = frozenset({"-h", "--help_", "--cli"})
+_CLIENT_FLAGS = frozenset({"-h", "--help", "--cli"})
 
 
 def should_launch_main() -> bool:
@@ -22,7 +19,7 @@ def should_launch_main() -> bool:
     -------
     bool
         True  → 启动 main()，本进程作为主实例。
-        False → 作为 CLI 客户端（子命令 / status）。
+        False → 作为 CLI 客户端（带任何参数 / ``--cli``）。
 
     Raises
     ------
@@ -60,4 +57,12 @@ def should_launch_main() -> bool:
 
 
 def _is_client_request(argv: list[str]) -> bool:
-    return any(tok in _SUBCOMMANDS or tok in _CLIENT_FLAGS for tok in argv)
+    """最小实现的判定：**任何**参数都算客户端请求。
+
+    主程序用「已知子命令 + 客户端 flag」白名单来判断，是因为它还有一整套
+    主实例启动参数要解析。本包没有任何启动参数，所以 ``python -m albuswall1``
+    裸调用 = 启动主实例，带任何参数 = 发一次 IPC 请求。这样
+    ``python -m albuswall1 nope`` 也会得到远端的 ``unknown_command``，
+    而不是在本地悄悄起一个服务。
+    """
+    return bool(argv) or any(tok in _CLIENT_FLAGS for tok in argv)

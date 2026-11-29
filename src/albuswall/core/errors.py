@@ -1,7 +1,7 @@
 #
 """"""
 
-__all__ = ["MissingDependencyError"]
+__all__ = ["MissingDependencyError", "CircularDependencyError"]
 
 
 class MissingDependencyError(KeyError):
@@ -18,3 +18,11 @@ class MissingDependencyError(KeyError):
     def __str__(self) -> str:
         # 覆盖 KeyError.__str__ 的 repr 引号行为
         return f"dependency {self.name!r} is not registered"
+
+
+# albuswall1/core/errors.py
+class CircularDependencyError(MissingDependencyError):
+    def __init__(self, name: str, chain: set[str]) -> None:
+        self.name = name
+        self.chain = chain
+        super().__init__(f"检测到循环依赖: {name!r}（链: {sorted(chain | {name})}）")

@@ -1,104 +1,100 @@
 #! /usr/bin/python3
 # -*- coding: utf-8 -*-
-""" Project AlbusWall entrance."""
+"""albuswall1 —— 最小 IPC 实现的主程序入口。
+
+这个包是 ``albuswall`` 的「按需裁剪副本」，只保留能**正常使用 IPC** 的
+最小闭环::
+
+    core（应用/容器/主循环）
+      + log（日志）
+      + infrastructure.ipc / config / platform / fs
+      + configue（注册表 + 注册接口 + 协议 + 类型转换 + 序列化器 + 运行期
+        + 装配层；运行期依赖全部由装配层注入）
+      + command + service.command（命令注册表、分派、IPC 适配器）
+      + handlers/builtin.py（ping / version / parse / help 四条诊断命令）
+      + handlers/config.py（config.registry / info / keys / get 四条配置自省命令）
+
+启动顺序与主程序一致，只是去掉了插件系统、数据库、任务与全部业务服务：
+
+1. ``prepare cache`` + ``config assembly``：先 ``infrastructure.cache
+   .ensure_cache_files()`` 把 cache 目录缺的随包模板补齐（只补缺失、不覆盖），
+   再由 ``configue.multi.register_all()`` / ``setup_all()`` 装配 **main +
+   cache 两个配置实例**（各自一组容器键，只有 main 抢当前作用域）；
+   ``log.bootstrap.registry_log()`` 同阶段把 logger 名 / 格式 / 输出流 /
+   启动期缓冲登记进容器。主类本体不出现在本文件；
+2. ``plugins``：只解析默认的 PluginManager 槽位（本包不加载任何插件）；
+3. ``setup log``：``log.bootstrap.setup_log()`` 从配置读 ``[log] config`` /
+   ``[log] level``（与 ``albuswall`` 同一套语义），按 ``log_config.ini`` 装配
+   结构、缺文件时退回 stderr，并重放启动期缓冲；
+4. ``main_loop``：headless 主循环（阻塞、0 CPU、响应 SIGINT/SIGTERM）；
+5. ``command_registry`` / ``ipc`` / ``service``：注册命令注册表、IPC 端点与
+   命令服务；
+6. ``on_loop``：装配 ``handlers``（``builtin`` + ``config``）→ ``freeze()`` →
+   挂上 IPC handler。
+
+IPC 端点与主程序**不同**（``albuswall1`` 而不是 ``albuswall``），所以两者可以
+同时运行，互不干扰。
+"""
+
+from __future__ import annotations
 
 import gc
 import logging
-from typing import TYPE_CHECKING
+from pathlib import Path
 
-import albuswall
+from albuswall.utils.aop import advice
 from albuswall.command import registry_command_registry
-from albuswall.configue.bootstrap import setup_config
-from albuswall.configue.utils.platform_dir import (
-    get_user_config_dir,
-    get_user_data_dir,
-)
+from albuswall.configue.bootstrap import assemble as assemble_config
+from albuswall.configue.multi import close_all
+from albuswall.configue.strictness import Strictness
 from albuswall.core import Application, Container, ExitCode, Runtime
 from albuswall.infrastructure import registry_infrastructure
+from albuswall.infrastructure.platform.paths import CACHE as _CACHE_DIR
+from albuswall.infrastructure.platform.paths import CONFIG as _CONFIG_DIR
 from albuswall.log import getLogger
-from albuswall.log.bootstrap import setup_log
+from albuswall.log.bootstrap import registry_log, setup_log
 from albuswall.log.handlers import MemoryCacheHandler
-from albuswall.plugin.discovery import discover_all
-from albuswall.repositories import registry_repository
 from albuswall.service import register_service
-
-if TYPE_CHECKING:
-    from albuswall.configue import Configue
-
-CONFIG_FILE_PATH = get_user_config_dir(
-    albuswall.__name__, albuswall.__author__)
-DATA_FILE_PATH = get_user_data_dir(
-    albuswall.__name__, albuswall.__author__)
-CONFIG_FILE_NAME = "config.ini"
-BUILTIN_PLUGINS_MODEL = "albuswall.plugins"
 
 _logger = getLogger(__package__)
 
-
-def plugin_disables(config: "Configue | None") -> set[str]:
-    """从配置读 ``[plugin_disables]`` 段，返回被禁用的插件名。
-
-    段的 key 就是插件名；value 只是「开关记法」，本阶段不参与判断——这与旧
-    实现的 ``parse_section_file(..., "plugin_disables")``（取 dict 的 keys）
-    保持同一语义。
-
-    **这里是树视图的合法用途**（不是漏网）：需要的是「文件里实际有什么」而不是
-    「某个已声明字段的值」。段名固定但 key 是运行期才知道的插件名（可能来自
-    第三方分发的插件），声明期写不出 ``@configclass`` 字段；``_SectionView``
-    可迭代、``in`` 判段存在，正好对上「枚举 + 探测」的需求。
-
-    ``Configue`` 没有 ``dict.get``（它是声明式树视图），所以先判「段存在」，
-    再对段视图取 keys。
-    """
-    if config is None:
-        return set()
-    tree = config.tree.main
-    if "plugin_disables" not in tree:
-        return set()
-    return set(tree["plugin_disables"])
+CONFIG_DIR = Path(_CONFIG_DIR)
+CONFIG_FILE_NAME = "config.ini"
+CACHE_DIR = Path(_CACHE_DIR)
 
 
-def _boot(app: Application):
+def _boot(app: Application) -> None:
+    """装配全部依赖。只注册，不执行。"""
     container: Container = app.container()
     app.on_init(lambda: _logger.debug("Program bootstrap completed."))
 
-    # phase 1: config
-    setup_config(
-        container,
-        base_dir=CONFIG_FILE_PATH,
-        file_name=CONFIG_FILE_NAME,
-        ignore_missing=True,
-        seed_defaults=True,
-    )
+    # phase 1: config assembly + log registry
+    #   配置装配（slot 结构 / cache 播种 / fork / bind）全部下沉到
+    #   configue.bootstrap.assemble；入口只表达「用默认环境、严格读」。
+    configs = assemble_config(container, strictness=Strictness.STRICT)
+    registry_log(container)
     app.resolve_slot("config")
+    app.on_exit(lambda: close_all(configs))
 
-    # phase 2: plugins
-    # 先 resolve 插件器（宿主可在 select_plugins 里替换），再发现插件。
-    # resolve 必须在 app.plugins() 之前——它是 @property，未 resolve 会抛
-    # SlotNotResolvedError。
+    # phase 2: plugins（本包不加载任何插件，仅解析槽位）
     app.resolve_slot("plugins")
-    discover_all(
-        builtin_package=BUILTIN_PLUGINS_MODEL,
-        user_dir=None,
-    )
-    manager = app.plugins()
-    manager.load_pending()
-    manager.setup_all(disabled=plugin_disables(container.get("config")))
 
-    # phase 3: logger
+    # phase 3: setup log
     setup_log(container)
 
-    # phase 4: main loop
-    # 插件在 setup 阶段注册的 select_loop hook 在这里触发（例如 builtin_ui）。
-    # 槽位工厂只造**被动的** Qt 主循环并把 ``ui_app`` 登记进容器；界面装配
-    # （语言 / 主窗口 / presenter）由 builtin_ui 在 init hook 里做——那时
-    # phase 6/7 已经把基础设施与服务装好，presenter 才拿得到自己依赖的服务。
-    # 本 phase 又必须早于 phase 7：服务层据此建 ``main_loop_service``。
+    @advice("HeadlessMainLoop.lifecycle")
+    def logged_main_loop(func):
+        def w(*args, **kwargs):
+            _logger.debug("HeadlessMainLoop entering wait().")
+            results = func(*args, **kwargs)
+            _logger.debug("HeadlessMainLoop exited.")
+            return results
+
+        return w
+
+    # phase 4: main loop（headless：阻塞等待，无 UI）
     loop = app.resolve_slot("main_loop")
-    # 放进容器：服务层据此建 ``main_loop_service``（写入口回主线程的通道）。
-    # 必须与 ``loop.run()`` 是**同一个对象**，否则调度会投递到没人消费的队列。
     container.set("main_loop", loop)
-    _logger.debug("Main loop: %r", type(loop).__name__)
 
     # phase 5: gc
     gc.collect()
@@ -107,7 +103,6 @@ def _boot(app: Application):
     # phase 6: infrastructure
     registry_command_registry(container)
     registry_infrastructure(container)
-    registry_repository(container)
 
     # phase 7: service
     register_service(container)
@@ -122,6 +117,7 @@ def _main(app: Application) -> ExitCode:
 
 
 def main() -> ExitCode:
+    """进程入口：装好顶层异常兜底后跑一遍 ``_boot`` + 主循环。"""
     logging.getLogger().setLevel(1)
     memory_handler = MemoryCacheHandler()
     _logger.addHandler(memory_handler)

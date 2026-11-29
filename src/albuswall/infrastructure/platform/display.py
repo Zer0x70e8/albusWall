@@ -1,19 +1,31 @@
 # -*- coding: utf-8 -*-
-"""桌面会话探测：尝试连接 X11 / Wayland，而不是只看环境变量。"""
+"""桌面会话探测：尝试连接 X11 / Wayland，而不是只看环境变量。
+
+平台分支统一走 :mod:`platform.system`（不再各处 ``sys.platform == "win32"``）。
+入口用它决定「已有实例时是弹个提示，还是静默退出」。
+"""
 
 from __future__ import annotations
 
 import os
 import socket
-import sys
 from pathlib import Path
+
+from . import system
+from .system import Platform
 
 
 def has_desktop() -> bool:
-    """当前是否有可用的桌面会话。"""
-    if sys.platform == "win32":
+    """当前是否有可用的桌面会话。
+
+    * Windows：有窗口站就算（程序一般在交互式会话里跑）；
+    * macOS：SSH 且没有 ``DISPLAY`` 时不假设有（无头登录）；
+    * POSIX：真的去连 Wayland / X11 的套接字，连上才算。
+    """
+    platform = system.current()
+    if platform is Platform.WINDOWS:
         return _win32_has_desktop()
-    if sys.platform == "darwin":
+    if platform is Platform.MACOS:
         return _darwin_has_desktop()
     return _unix_has_desktop()
 
@@ -21,6 +33,7 @@ def has_desktop() -> bool:
 def _win32_has_desktop() -> bool:
     try:
         import ctypes
+
         user32 = ctypes.windll.user32
         return bool(user32.GetProcessWindowStation())
     except Exception:
@@ -72,10 +85,9 @@ def _try_connect_unix(path: str, timeout: float = 0.5) -> bool:
     if not Path(path).exists():
         return False
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect(path)
-        s.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(path)
         return True
     except OSError:
         return False

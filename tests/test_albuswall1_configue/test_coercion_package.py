@@ -26,9 +26,9 @@ from typing import Literal, Optional, Union
 
 import pytest
 
-import albuswall1.configue.coercion as coercion
-from albuswall1.configue.coercion import IniValueCodec
-from albuswall1.configue.strictness import Strictness
+import albuswall.configue.coercion as coercion
+from albuswall.configue.coercion import IniValueCodec
+from albuswall.configue.strictness import Strictness
 
 PACKAGE_DIR = Path(coercion.__file__).resolve().parent
 SUBMODULES = (
@@ -52,14 +52,14 @@ def test_package_facade_exposes_only_the_codec() -> None:
 def test_submodules_import_standalone() -> None:
     """每个子模块都能被**单独** import：模块级没有环。"""
     for name in SUBMODULES:
-        module = importlib.import_module(f"albuswall1.configue.coercion.{name}")
+        module = importlib.import_module(f"albuswall.configue.coercion.{name}")
         assert module.__name__.endswith(name)
 
     # 真正在**干净的解释器**里逐个 import，排除「已被别的 import 顺带加载」
     for name in SUBMODULES:
         result = subprocess.run(
             [sys.executable, "-c",
-             f"import albuswall1.configue.coercion.{name}"],
+             f"import albuswall.configue.coercion.{name}"],
             capture_output=True,
             text=True,
         )
