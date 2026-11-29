@@ -193,6 +193,8 @@ def build_default_slots() -> SlotRegistry:
     registry = SlotRegistry()
 
     # ---- config: host-only，resolve 在 select_config phase ----
+    # 运行期实例由 ``configue.bootstrap.setup_config(container)`` 装配后写进
+    # 容器的 ``config`` / ``configue`` 两个键。
     registry.define(Slot(
         "config",
         default=SlotCandidate(

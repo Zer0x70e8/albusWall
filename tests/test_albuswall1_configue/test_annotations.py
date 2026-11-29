@@ -46,7 +46,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import albuswall1.configue as configue_pkg
+import albuswall.configue as configue_pkg
 
 #: 被检查的根目录（整个 configue 包，含 coercion 子包与 utils）。
 PACKAGE_DIR = Path(configue_pkg.__file__).resolve().parent

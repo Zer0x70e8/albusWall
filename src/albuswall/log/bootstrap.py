@@ -1,47 +1,44 @@
 #
-"""日志装配：两份配置来源 + 一个固定顺序。
-
-有两份文件都能影响日志，边界必须分清，否则「改了没反应」：
+"""日志装配（bootstrap）：两个阶段 + 两份配置来源。
 
 ===================  ======================================================
 ``log_config.ini``   **结构**：有哪些 logger / handler / formatter，以及各自
                      的 ``level``。由 :func:`logging.config.fileConfig`
                      装配。
 ``config.ini``       **应用意图**：``[log] config``（日志配置文件路径）与
-``[log]`` 段          ``[log] level``（对 ``albuswall`` 这棵 logger 树的
+``[log]`` 段          ``[log] level``（对 ``albuswall1`` 这棵 logger 树的
                      **显式级别覆盖**）。
 ===================  ======================================================
 
-装配顺序（:func:`setup_log`）::
+阶段划分（与 ``configue.bootstrap`` 同构）::
 
-    摘掉启动期缓冲 handler           （只影响「要不要重放」，不影响「要不要读配置」）
-    → fileConfig                    （结构：handler / formatter / 各 logger 自己的 level）
-    → 应用 [log] level              （只做「覆盖」这一件事，空值 = 不干预）
-    → 重放缓冲
-    → container.set("logger", ...)
+    registry_log(container)   # 阶段 1：登记**不依赖配置**的原料
+                              #   （logger 名 / 格式 / 时间格式 / 输出流 / 缓冲）
+    setup_log(container)      # 阶段 3：读 ``[log]`` → 装结构 → 应用级别覆盖
+                              #   → 重放缓冲 → container.set("logger", ...)
 
-**为什么 ``[log] level`` 只能当覆盖、不能当默认值**
+**为什么级别不在阶段 1 读**：阶段 1 与 ``registry_config`` 同阶段，那时
+``Configue`` 还没组装，``[log]`` 段根本不可见。任何「提前把级别算好放进
+容器」的做法都会绕开配置文件，成为第二套真值来源。
 
-``fileConfig`` 已经把每个 logger 的 level 配好了（包括 ``[logger_root]``）。
-如果这里无条件 ``setLevel(...)``，用户把 ``log_config.ini`` 里的
-``[logger_root] level`` 调到 TRACE 也毫无效果——``albuswall`` 父 logger 被
-钉死在 ``[log] level``（随包模板里曾是 ``WARNING``）上，``albuswall.*``
-全体继承它。所以语义钉成：
+**``[log] level`` 只能当覆盖，不能当默认值**：``fileConfig`` 已经把每个
+logger 的级别配好了（包括 ``[logger_root]``）。无条件 ``setLevel`` 会把父
+logger 钉死，用户改 ``log_config.ini`` 就再也看不到效果。所以：
 
-* ``[log] level`` **写了非空值** → 覆盖 ``albuswall`` logger（显式优先）；
-* ``[log] level`` **空 / 缺省** → 一个字节都不改，级别完全由
-  ``log_config.ini`` 决定。这是随包默认，也是推荐配置。
+* 非空值 → 覆盖 ``albuswall1`` logger；
+* 空 / 缺省 → 一个字节都不改，交给 ``log_config.ini``；
+* **两份来源都没有**（配置文件不存在、``[log] level`` 也没写）→ 落到
+  ``INFO``。这是本包与 ``albuswall`` 唯一的行为差异：``albuswall`` 随包带
+  一份 ``log_config.ini`` 模板，播种后总有来源；本包不带资源模板，缺文件时
+  必须给一个不刷屏的默认值。
 
-运行期改 ``[log] level``（设置页 / 树视图写入）不重建 handler，只重放级别：
-:func:`setup_log` 订阅 ``("log", "level")`` 并调用 :func:`apply_log_level`。
-值被清空或被 ``reset`` 回默认时，覆盖被撤销（回到 ``NOTSET``，即「继承
-root」），与「不干预」是同一个语义。
+**没有任何环境变量开关**：级别只认配置文件（旧版的
+``ALBUSWALL1_LOG_LEVEL`` 已移除），这样「配置在哪、为什么是这个级别」
+只有一处答案。
 
-**路径基准**
-
-``[log] config`` 与兜底路径都以 ``[path] config`` 为基准（不是进程 cwd，也
-不是重新调 ``get_user_config_dir()``）：``portable`` / 自定义 ``base_dir``
-时两者并不相同，日志配置必须跟着本次装配的配置目录走。
+**路径基准**：``[log] config`` 的相对路径、以及缺省路径
+``<base_dir>/log_config.ini``，都以本次装配的配置目录（``Configue.base_dir``）
+为准——不用进程 cwd，也不另算一份用户目录。
 """
 
 from __future__ import annotations
@@ -50,70 +47,101 @@ import logging
 import logging.config
 import sys
 from pathlib import Path
-from typing import Any, Callable, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import albuswall
 from albuswall.configue import configclass
-from albuswall.configue.bootstrap import Files, Paths
-from albuswall.core import Container
 
 from .common import to_levelno
 from .handlers import MemoryCacheHandler
 
-#: 应用根 logger 名（插件通过 ``ctx.require("logger")`` 拿到的就是它）。
+if TYPE_CHECKING:
+    from albuswall.core import Container
+
+__all__ = [
+    "LOGGER_NAME",
+    "LOG_CONFIG_FILE_NAME",
+    "LOG_SECTION",
+    "LOG_CONFIG_KEY",
+    "LOG_LEVEL_KEY",
+    "LOGGER_NAME_KEY",
+    "LOG_FORMAT_KEY",
+    "LOG_DATEFMT_KEY",
+    "LOG_STREAM_KEY",
+    "LOG_BUFFER_KEY",
+    "LogConf",
+    "log_config_file",
+    "apply_log_level",
+    "registry_log",
+    "setup_log",
+]
+
+#: 根 logger 名（``python -m albuswall1`` 下就是包名）。
 LOGGER_NAME: Final[str] = albuswall.__name__
+
+#: ``log_config.ini`` 的默认文件名（``[log] config`` 留空时用它）。
+LOG_CONFIG_FILE_NAME: Final[str] = "log_config.ini"
 
 #: ``[log]`` 段名与两个 key。
 LOG_SECTION: Final[str] = "log"
 LOG_CONFIG_KEY: Final[str] = "config"
 LOG_LEVEL_KEY: Final[str] = "level"
 
-#: 级别覆盖订阅的节点。
-_LEVEL_NODE: Final[tuple[str, str]] = (LOG_SECTION, LOG_LEVEL_KEY)
+#: 主配置在 ``configue`` 里的注册名（``registry_config`` 的 ``name``）。
+_CONFIG_FILE_NAME: Final[str] = "main"
 
-_DEFAULT_LOG_FORMAT = (
+#: 两份来源都没有时的级别（见模块 docstring 的「唯一行为差异」）。
+_DEFAULT_LOG_LEVEL: Final[str] = "INFO"
+
+_DEFAULT_LOG_FORMAT: Final[str] = (
     "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d - %(message)s"
 )
-_DEFAULT_DATEFMT = "%Y-%m-%d %H:%M:%S"
+_DEFAULT_DATEFMT: Final[str] = "%Y-%m-%d %H:%M:%S"
 
 _logger = logging.getLogger(__package__)
 
 # ---------------------------------------------------------------------------
-# 跨调用状态：只服务于「重复 setup_log / 运行期改级别」，都可被
-# :func:`_reset_module_state` 清掉（测试用）。
+# 容器 key —— 两个阶段之间**唯一**的交接面（阶段 1 写、阶段 2 读）
+# ---------------------------------------------------------------------------
+
+#: 根 logger 名。
+LOGGER_NAME_KEY = "logger_name"
+#: 格式串。
+LOG_FORMAT_KEY = "log_format"
+#: 时间格式串。
+LOG_DATEFMT_KEY = "log_datefmt"
+#: 输出流（缺省 ``sys.stderr``）。
+LOG_STREAM_KEY = "log_stream"
+#: 启动期缓冲 handler（可能为 ``None``）。
+LOG_BUFFER_KEY = "log_buffer"
+
+# ---------------------------------------------------------------------------
+# 跨调用状态：只服务于「重复 setup_log / 运行期改级别」
 # ---------------------------------------------------------------------------
 
 #: 上一次由 ``[log] level`` 亲手写下的级别；``None`` = 当前没有覆盖在生效。
 _explicit_level: int | None = None
 
 #: 覆盖生效**之前**的级别（通常是 ``log_config.ini`` 里写的那个）。
-#: 撤销覆盖时回到它，而不是一律打到 ``NOTSET``。
 _level_before_override: int | None = None
-
-#: 已挂上的「级别热更新」取消函数；再次 setup 时先撤旧的，避免重复订阅。
-_unsubscribe: Callable[[], None] | None = None
 
 #: 缺 ``log_config.ini`` 时挂上的兜底 handler；只挂一次、文件出现后摘掉。
 _fallback_handler: logging.Handler | None = None
 
 
 # noinspection bad-assignment
-@configclass("log", "main")
+@configclass((LOG_SECTION,), _CONFIG_FILE_NAME)
 class LogConf:
-    """``[log]`` 段（与 ``resources/config/conf.ini`` 一致）。
+    """``[log]`` 段的声明视图（类型 / 默认值与 ``albuswall`` 一致）。
 
-    - ``config``：日志配置文件（``log_config.ini``）路径。相对路径按
-      ``[path] config`` 解析；留空则退回 ``<[path] config>/<files.log>``。
-    - ``level``：``albuswall`` logger 的**显式**级别覆盖（``TRACE`` /
+    - ``config``：日志配置文件路径。相对路径按配置目录解析；留空则退回
+      ``<配置目录>/log_config.ini``。
+    - ``level``：``albuswall1`` logger 的**显式**级别覆盖（``TRACE`` /
       ``DEBUG`` / ``INFO`` / ``WARNING`` / ``ERROR`` / ``CRITICAL`` 或数字，
-      大小写不敏感）。**留空表示不干预**——级别交给 ``log_config.ini``，
-      这是随包默认。
+      大小写不敏感）。**留空 = 不干预**，级别交给 ``log_config.ini``。
 
-    语义与顺序见模块 docstring。这里只强调一处历史坑：旧包读的是
-    ``[logger] level`` / ``[files] logger`` / ``[logger] _config`` 三个键，
-    而随包 ``conf.ini`` 里根本没有它们，所以旧实现里 ``[log]`` 段是死键；
-    迁移到本类之后 ``[log] level`` 才真的生效——于是它必须「留空 = 不干预」，
-    否则会把 ``log_config.ini`` 里调好的级别压掉。
+    声明在这里而不是业务模块里：``config.registry`` 自省命令要能看到
+    「``[log]`` 段是哪些字段、默认值是什么」，那是这份声明的职责。
     """
 
     config: str | None = None
@@ -121,11 +149,57 @@ class LogConf:
 
 
 # ---------------------------------------------------------------------------
-# 路径解析
+# 配置来源
 # ---------------------------------------------------------------------------
 
 def _app_logger() -> logging.Logger:
     return logging.getLogger(LOGGER_NAME)
+
+
+def _config_node(key: str) -> tuple[str, str, str]:
+    return (_CONFIG_FILE_NAME, LOG_SECTION, key)
+
+
+def _current_config() -> Any:
+    """当前**作用域**里的 ``Configue``（``setup_config`` / ``use_config`` 之后才有）。
+
+    走 ``configue.registry.current_config()``（ContextVar），不读
+    ``Configue._instance``：「当前配置器」是上下文的事实，不是一个进程级
+    最后写者。
+
+    调用栈与本函数的边界（改前先读）：
+
+    * **装配路径不经过这里**：``setup_log(container)`` 用
+      ``container.require("config")`` 拿到实例（第 414 行），再显式传给
+      ``log_config_file(config)`` / ``apply_log_level(config=...)``。
+      所以 ``main.py`` 的装配在任何线程 / 任务里都能跑。
+    * 只有**便捷重载**用三件事的「省略 config」形态：
+      ``log_config_file()`` / ``_read(key)`` / ``apply_log_level()``。它们要求
+      调用方已经在活动作用域里（``setup_config`` 之后、同上下文），与
+      ``@configclass`` 描述符完全同一条规则——**跨线程 / 跨任务不会继承**。
+    * 后台线程 / 协程里要读配置，**传 ``config=``**（production 代码一律如此），
+      或者自己 ``with use_config(cfg):`` 进入作用域。不要指望这里回落全局单例：
+      那会让「作用域」和「进程最后写者」两套语义同时存在。
+
+    TODO(如果将来真的需要跨线程读)：在装载/启动处把 ``container.require("config")``
+    传给需要它的线程，而不是给本函数加 ``_instance`` 兜底。
+    """
+    from albuswall.configue.registry import current_config  # noqa: PLC0415
+
+    config = current_config()
+    if config is None:
+        raise RuntimeError(
+            "no Configue in this context; call configue.bootstrap.setup_config() "
+            "first, wrap the scope in use_config(cfg), or pass config= explicitly "
+            "(log_config_file(config) / apply_log_level(config=...))"
+        )
+    return config
+
+
+def _read(key: str, config: Any = None) -> Any:
+    """读 ``[log] <key>``；没有这个键就是 ``None``（不算错误）。"""
+    config = config if config is not None else _current_config()
+    return config.get(_config_node(key), None)
 
 
 def _is_blank(value: Any) -> bool:
@@ -133,35 +207,26 @@ def _is_blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-def log_config_file() -> Path:
+def log_config_file(config: Any = None) -> Path:
     """``[log] config`` → 绝对路径。
 
-    基准是 ``[path] config``：``portable`` / 自定义 ``base_dir`` 时它就是
-    本次装配的配置目录，而不是用户目录。相对路径按它解析，因为配置文件里
-    的路径约定一律是「相对配置目录」。
+    基准是配置目录（``Configue.base_dir``）：相对路径按它解析，缺省值也在
+    它下面。这样 ``portable`` / 自定义目录时日志配置跟着走，而不是读到一个
+    进程 cwd 里的文件。
     """
-    base = Path(Paths().config)
-    raw = LogConf().config
+    config = config if config is not None else _current_config()
+    base = Path(config.base_dir) if config.base_dir is not None else Path.cwd()
+
+    raw = _read(LOG_CONFIG_KEY, config)
     if _is_blank(raw):
-        return base / Files().log
-    path = Path(str(raw).strip())
+        return base / LOG_CONFIG_FILE_NAME
+    path = Path(str(raw).strip()).expanduser()
     return path if path.is_absolute() else base / path
 
 
 # ---------------------------------------------------------------------------
 # 结构：fileConfig
 # ---------------------------------------------------------------------------
-
-def _take_buffer_handler(logger: logging.Logger) -> MemoryCacheHandler | None:
-    """摘掉启动期缓冲 handler（``fileConfig`` 只清它自己声明的 logger）。"""
-    handler = next(
-        (h for h in logger.handlers if isinstance(h, MemoryCacheHandler)),
-        None,
-    )
-    if handler is not None:
-        logger.removeHandler(handler)
-    return handler
-
 
 def _drop_fallback_handler(logger: logging.Logger) -> None:
     global _fallback_handler
@@ -170,48 +235,60 @@ def _drop_fallback_handler(logger: logging.Logger) -> None:
     _fallback_handler = None
 
 
-def _install_fallback_handler(logger: logging.Logger) -> None:
-    """配置文件不可用时的落点：stderr ``StreamHandler``。幂等。"""
+def _install_fallback_handler(
+        logger: logging.Logger,
+        *,
+        fmt: str = _DEFAULT_LOG_FORMAT,
+        datefmt: str = _DEFAULT_DATEFMT,
+        stream: Any = None,
+) -> None:
+    """配置文件不可用时的落点：``StreamHandler``。幂等。"""
     global _fallback_handler
     if _fallback_handler is not None and _fallback_handler in logger.handlers:
         return
-    handler = logging.StreamHandler(sys.stderr)
+    handler = logging.StreamHandler(stream or sys.stderr)
     handler.setLevel(logging.NOTSET)
-    handler.setFormatter(
-        logging.Formatter(_DEFAULT_LOG_FORMAT, datefmt=_DEFAULT_DATEFMT)
-    )
+    handler.setFormatter(logging.Formatter(fmt, datefmt=datefmt))
     logger.addHandler(handler)
     _fallback_handler = handler
 
 
-def _apply_log_file(path: Path) -> bool:
-    """按 ``log_config.ini`` 装配结构；失败/缺失时退回 stderr。
+def _apply_log_file(
+        path: Path,
+        logger: logging.Logger,
+        *,
+        fmt: str,
+        datefmt: str,
+        stream: Any,
+) -> bool:
+    """按 ``log_config.ini`` 装配结构；失败/缺失时退回 ``stream``。
 
-    这一步**与缓冲 handler 无关**：缓冲只影响「要不要重放」，任何启动路径
-    （不经 ``main()``、二次装配、测试）都必须真的读到用户的日志配置。
+    返回 ``True`` 表示结构来自文件（此时级别归 ``log_config.ini`` 管），
+    ``False`` 表示走了兜底（此时需要 :func:`apply_log_level` 给默认级别）。
+
+    这一步**与缓冲 handler 无关**：缓冲只影响「要不要重放」，任何装配路径
+    都必须真的读到用户的日志配置。
     """
-    logger = _app_logger()
     if path.is_file():
         try:
-            logging.config.fileConfig(
-                path, disable_existing_loggers=False,
-            )
+            logging.config.fileConfig(path, disable_existing_loggers=False)
         except Exception as exc:  # noqa: BLE001  文件坏了不能掀掉启动
             _logger.warning(
                 "invalid logger config %s: %s; "
-                "falling back to stderr StreamHandler",
+                "falling back to a StreamHandler",
                 path, exc,
             )
-            _install_fallback_handler(logger)
+            _install_fallback_handler(
+                logger, fmt=fmt, datefmt=datefmt, stream=stream,
+            )
             return False
         _drop_fallback_handler(logger)
         return True
 
     _logger.warning(
-        "Not found logger config: %s; falling back to stderr StreamHandler",
-        path,
+        "Not found logger config: %s; falling back to a StreamHandler", path,
     )
-    _install_fallback_handler(logger)
+    _install_fallback_handler(logger, fmt=fmt, datefmt=datefmt, stream=stream)
     return False
 
 
@@ -222,7 +299,7 @@ def _apply_log_file(path: Path) -> bool:
 def _normalize_level(raw: int | str) -> int:
     """级别名（大小写不敏感）/ 数字串 / 数字 → 级别值。
 
-    比 :func:`to_levelno` 宽松的部分（大小写、纯数字）只在这一层做，
+    比 :func:`to_levelno` 宽松的部分（大小写、纯数字）只在这一层做；
     ``to_levelno`` 保持它的严格语义。非法的仍然抛 ``ValueError``。
     """
     if isinstance(raw, int):
@@ -236,15 +313,8 @@ def _normalize_level(raw: int | str) -> int:
         return to_levelno(text.upper())
 
 
-_UNSET: Final = object()
-
-
 def _drop_override(logger: logging.Logger) -> bool:
-    """撤销 ``[log] level`` 的覆盖，回到覆盖前的级别。
-
-    「覆盖前」正常就是 ``log_config.ini`` 里 ``[logger_albuswall]`` 写的那个；
-    没有声明过该 logger 时它是 ``NOTSET``（继承 root），与「不干预」同义。
-    """
+    """撤销 ``[log] level`` 的覆盖，回到覆盖前的级别。"""
     global _explicit_level, _level_before_override
     if _explicit_level is None:
         return False
@@ -256,26 +326,40 @@ def _drop_override(logger: logging.Logger) -> bool:
     return True
 
 
-def apply_log_level(level: Any = _UNSET) -> bool:
-    """把 ``[log] level`` 应用到 ``albuswall`` logger，返回是否真的改动了。
+_UNSET: Final = object()
+
+
+def apply_log_level(
+        level: Any = _UNSET,
+        *,
+        config: Any = None,
+        default: int | str | None = None,
+) -> bool:
+    """把 ``[log] level`` 应用到根 logger，返回是否真的改动了。
 
     Args:
         level: 省略时从配置读；显式传入便于测试与运行期复用。
+        config: 读配置用的 ``Configue``（省略时取当前实例）。
+        default: 两份来源都为空时的落点（只在兜底路径上传，
+            见模块 docstring 的「唯一行为差异」）。
 
     语义：
 
     * 非空值 → ``setLevel(value)``：**覆盖** ``log_config.ini`` 的决定；
-    * 空 / ``None`` → 撤销之前的覆盖（回到覆盖前的级别，通常 ``NOTSET`` =
-      继承 root）；当前本来就没有覆盖时**完全不动**，让 ``log_config.ini``
-      说的话算数；
+    * 空 / ``None`` → 撤掉之前的覆盖（回到覆盖前的级别）；当前本来就没有
+      覆盖时**完全不动**；
+    * 给了 ``default`` 而配置为空 → 用 ``default``（仍然记为一次覆盖，
+      这样运行期把值改成别的再清空，能回到这个默认）；
     * 非法值只警告、不改级别——一个笔误不该把日志变哑。
     """
     global _explicit_level, _level_before_override
     logger = _app_logger()
-    raw = LogConf().level if level is _UNSET else level
+    raw = _read(LOG_LEVEL_KEY, config) if level is _UNSET else level
 
     if _is_blank(raw):
-        return _drop_override(logger)
+        if default is None:
+            return _drop_override(logger)
+        raw = default
 
     try:
         levelno = _normalize_level(raw)  # type: ignore[arg-type]
@@ -293,83 +377,102 @@ def apply_log_level(level: Any = _UNSET) -> bool:
     return True
 
 
-def watch_log_level(config: Any) -> Callable[[], None]:
-    """订阅 ``("log", "level")``：运行期改级别立即生效，不重建 handler。
+# ===========================================================================
+# 阶段 1：登记（registry）——只注册不依赖配置的原料
+# ===========================================================================
 
-    返回取消函数。``config`` 是 ``Configue``（只用到它的 ``subscribe``）。
+def registry_log(container: "Container") -> None:
+    """登记引导期默认依赖（**不做任何 handler 变更**）。
+
+    1. 找启动期缓冲：根 logger 上已挂的 ``MemoryCacheHandler``（没挂就是
+       ``None``，启动早期日志因此不会丢也不会重复）；
+    2. 把 logger 名 / 格式 / 时间格式 / 输出流 / 缓冲放进容器。
+
+    **不登记级别**：级别属于配置（``[log] level`` / ``log_config.ini``），
+    而阶段 1 跑在 ``setup_config`` 之前，读不到它。
     """
-    def _on_change(node: Any, value: Any, source: str) -> None:
-        # 重新从配置读，而不是用事件里的 value：``remove`` / ``reset``
-        # 传进来的可能是默认值或 ``None``，重新读语义最稳。
-        apply_log_level()
+    root_logger = logging.getLogger(LOGGER_NAME)
 
-    return config.subscribe(_on_change, nodes=_LEVEL_NODE)
+    buffer_handler: MemoryCacheHandler | None = next(
+        (h for h in root_logger.handlers if isinstance(h, MemoryCacheHandler)),
+        None,
+    )
+
+    container.set(LOGGER_NAME_KEY, LOGGER_NAME)
+    container.set(LOG_FORMAT_KEY, _DEFAULT_LOG_FORMAT)
+    container.set(LOG_DATEFMT_KEY, _DEFAULT_DATEFMT)
+    container.set(LOG_STREAM_KEY, sys.stderr)
+    container.set(LOG_BUFFER_KEY, buffer_handler)
+
+    _logger.debug(
+        "log dependencies registered: name=%s buffer=%s",
+        LOGGER_NAME,
+        type(buffer_handler).__name__ if buffer_handler is not None else None,
+    )
 
 
-# ---------------------------------------------------------------------------
-# 装配
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 阶段 2：组装（setup）——从这里才开始装 handler、定级别
+# ===========================================================================
 
-def setup_log(container: Container) -> None:
+def setup_log(container: "Container") -> None:
     """装配日志：结构（fileConfig）→ 覆盖（``[log] level``）→ 重放缓冲。
 
-    顺序契约：日志配置来自 ``config`` 单例，所以本函数必须在
-    ``setup_config`` 之后调用。这里 ``require`` 一次，缺配置时立刻
-    ``MissingDependencyError``，而不是等到读 ``[log]`` 段才炸。
+    顺序契约：日志级别/路径来自 ``config`` 单例，所以本函数必须在
+    ``setup_config`` 之后调用；容器原料缺失（没先调 ``registry_log``）时抛
+    ``MissingDependencyError``——顺序错就报错，不猜默认值。
 
-    可重复调用：每次都会重新读取 ``log_config.ini``、重新应用级别、并重挂
-    「级别热更新」订阅（旧订阅先撤销）。
+    可重复调用：每次都会重新读取 ``log_config.ini`` 并重新应用级别（先撤掉
+    上一次的覆盖，再让文件说话）。
     """
-    global _unsubscribe
+    logger_name = container.require(LOGGER_NAME_KEY)
+    fmt = container.require(LOG_FORMAT_KEY)
+    datefmt = container.require(LOG_DATEFMT_KEY)
+    stream = container.require(LOG_STREAM_KEY)
+    buffer_handler: MemoryCacheHandler | None = container.get(LOG_BUFFER_KEY)
+    config = container.require("config")
 
-    container.require("config")
-    config = container.get("config")
+    root_logger = logging.getLogger(logger_name)
 
-    app_logger = _app_logger()
-    buffer_handler = _take_buffer_handler(app_logger)
-
-    # 先把上一次的覆盖撤掉，再让 fileConfig 决定结构——否则「上次的覆盖」
-    # 会盖在这一次读到的 log_config.ini 之上，重复装配就会漂移。
-    _drop_override(app_logger)
-    _apply_log_file(log_config_file())
-    apply_log_level()
-
-    if _unsubscribe is not None:
-        try:
-            _unsubscribe()
-        except Exception:  # noqa: BLE001  撤销失败不影响本次装配
-            _logger.debug("failed to unsubscribe previous log level watcher",
-                          exc_info=True)
-        _unsubscribe = None
-    if config is not None:
-        _unsubscribe = watch_log_level(config)
-
-    # 重放缓冲区：只放行最终级别允许的记录，避免「调到 WARNING 后仍刷 DEBUG」。
+    # 启动期的缓冲 handler：先摘下来，装好真 handler 后再重放。
     if buffer_handler is not None:
+        root_logger.removeHandler(buffer_handler)
+
+    # 先撤上一次的覆盖，再让 fileConfig 决定结构——否则「上次的覆盖」会盖在
+    # 这一次读到的 log_config.ini 之上，重复装配就会漂移。
+    _drop_override(root_logger)
+    from_file = _apply_log_file(
+        log_config_file(config), root_logger,
+        fmt=fmt, datefmt=datefmt, stream=stream,
+    )
+    apply_log_level(
+        config=config,
+        default=None if from_file else _DEFAULT_LOG_LEVEL,
+    )
+
+    # 重放缓冲区（按记录自身 logger 的级别过滤，等价于「一直在正常出日志」）
+    if buffer_handler is not None and hasattr(buffer_handler, "buffer"):
         for record in list(buffer_handler.buffer):
             source_logger = logging.getLogger(record.name)
             if source_logger.isEnabledFor(record.levelno):
                 source_logger.handle(record)
         buffer_handler.buffer.clear()
 
-    # 把配置好的根 logger 放进容器：插件通过 ``ctx.require("logger")``
-    # 拿到的就是它，能加 handler / 改 formatter / 改 level。
-    container.set("logger", app_logger)
+    container.set("logger", root_logger)
+
+    _logger.debug(
+        "logger ready: name=%s source=%s level=%s handler=%s",
+        logger_name,
+        "log_config.ini" if from_file else "fallback",
+        logging.getLevelName(root_logger.level),
+        type(root_logger.handlers[-1]).__name__ if root_logger.handlers else None,
+    )
 
 
 def _reset_module_state() -> None:
-    """清掉跨调用状态（测试用；生产只在 ``setup_log`` 内部推进）。
-
-    订阅、覆盖记录、兜底 handler 都是模块级的——测试反复装配时不清会让
-    上一个用例的结果泄漏到下一个。
-    """
-    global _explicit_level, _level_before_override, _unsubscribe, _fallback_handler
-    if _unsubscribe is not None:
-        try:
-            _unsubscribe()
-        except Exception:  # noqa: BLE001
-            pass
-    _unsubscribe = None
+    """清掉跨调用状态（测试用；生产只在 ``setup_log`` 内部推进）。"""
+    global _explicit_level, _level_before_override, _fallback_handler
     _explicit_level = None
     _level_before_override = None
     _fallback_handler = None
+

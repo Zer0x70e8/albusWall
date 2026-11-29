@@ -23,11 +23,11 @@ from pathlib import Path
 
 import pytest
 
-from albuswall1.configue import (
+from albuswall.configue import (
     Configue,
     default_registry,
 )
-from albuswall1.configue.stages import (
+from albuswall.configue.stages import (
     CONFIG_DIR_KEY,
     CONFIG_FILE_NAME_KEY,
     CONFIG_REGISTRY_KEY,
@@ -35,14 +35,14 @@ from albuswall1.configue.stages import (
     registry_config,
     setup_config,
 )
-from albuswall1.configue.multi import (
+from albuswall.configue.multi import (
     ConfigSlot,
     close_all,
     register_all,
     setup_all,
 )
-from albuswall1.configue.registry import _current, current_config
-from albuswall1.core import Container
+from albuswall.configue.registry import _current, current_config
+from albuswall.core import Container
 
 
 def _slot(name: str, tmp_path: Path, **kwargs: object) -> ConfigSlot:
