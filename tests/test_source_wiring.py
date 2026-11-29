@@ -794,7 +794,7 @@ def _load_legacy_lifecycle(
     里那份真实代码，不需要伪造一整套假配置。
 
     历史：本函数原叫 ``install_source_trash_lifecycle``，住在
-    ``service/old/source_trash/bootstrap.py``；随缩略图域迁到
+    ``service/old/source_trash/stages.py``；随缩略图域迁到
     ``service/thumbnail/cleaner.py`` 并改名（它管的是"脏退出后清缩略图孤儿"，
     跟源回收站没关系）。
     """
