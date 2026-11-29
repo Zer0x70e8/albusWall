@@ -12,7 +12,7 @@
 分层
     本包**不 import** ``configue``。代价是注册表的「默认实例」只能是一个协议
     兼容的最小实现：真正的类型 ``configue.ports.BackendRegistry`` 在**上层**，
-    装配点（``infrastructure/bootstrap.py`` 之类，两侧都能看见的地方）想用就
+    装配点（``infrastructure/stages.py`` 之类，两侧都能看见的地方）想用就
     注入。两边的契约是结构化的：``register`` / ``get`` / ``clear`` / ``names``。
 
     **本最小实现**没有配置器后端层（``configue.ports`` 未随包分发），所以

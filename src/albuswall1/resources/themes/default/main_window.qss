@@ -1,0 +1,2277 @@
+/* ============================================================================
+ *  AlbusWall Builtin UI  ·  Qt Style Sheet
+ * ============================================================================
+ *  设计语言：Big Capsule（大胶囊）
+ *    —— 所有可交互控件统一为「胶囊 / 圆形」轮廓，圆角恒等于高度的一半。
+ *
+ *  尺寸阶梯（Pill Scale）
+ *    ┌  XS   24px   圆角 12px   ── 窗口动作按钮
+ *    ├  S    32px   圆角 16px   ── 页面内按钮 / 导航按钮 / 折叠分组
+ *    └  L    48px   圆角 24px   ── 标题栏工具按钮 / 搜索栏
+ *
+ *  字号阶梯
+ *    —— 一律 1em，由 QWidget 基准继承，禁止在子组件里硬写 px 字号。
+ *
+ *  ⚠️  objectName 映射（由 ui/utils/qt_objectname_utils.py 实测，勿凭记忆改）：
+ *    旧名                          →  新名
+ *    #WindowBackground             →  #BlurLabel  (Window 直接子级)
+ *    #WindowTarget                 →  #WindowBackGroundScreenArea
+ *    #TitleBarSearchButton         →  #SearchPlaceholder
+ *    #TitleBarFloatingSearchBar    →  #FloatingSearchBarFloatingSearchBar
+ *    #TitleBarLineEdit             →  #SearchLineEdit
+ *    #TitleBarOptionCombo          →  #SearchOptionCombo
+ *    #TitleBarSearchBtn            →  #SearchSearchBtn
+ *    #TitleBarCloseBtn             →  #SearchCloseBtn
+ *    #IngestSourceView             →  #ColumnListView
+ *    #SettingMain                  →  #SettingSetting（设置页，目前未重建）
+ *    #AlbumView                    →  #AlbumAlbumView   (顶部相册网格)
+ *    #AlbumMoreView                →  #AlbumTrashView   (底部回收站)
+ *    #AlbumHover（旧按钮）          →  #AlbumHover      (现在是 QFrame 容器)
+ *    #TagBarContentWidget          →  #TagBarContentWidget (view 里显式命名)
+ *    #DetailInformationKey / Value →  已删除（键值由 MetadataDelegate 自绘）
+ *
+ *  自查方式：
+ *    QT_QPA_PLATFORM=offscreen python src/albuswall/ui/utils/qt_objectname_utils.py \
+ *        src/albuswall/ui/window/window.py --class Window --style tree
+ *
+ *  ─────────────────────────────────────────────────────────────────────────
+ *  v2 重构说明（2026）
+ *    · 所有跨章节复用的「胶囊按钮 / 深色输入框 / 滚动条 / 卡片容器」
+ *      统一下沉至 §1 REUSABLE，后文只保留差异；
+ *    · 清理死代码（#ColumnListView 在 2.6 的样式曾被 2.7 完全覆盖等）；
+ *    · selection-* 统一为 rgba(0, 122, 255, 0.55)。
+ * ============================================================================ */
+
+
+/* ============================================================================
+ *  0. GLOBAL BASE  ·  全局基准
+ * ============================================================================ */
+
+QWidget {
+    font-size: 1em;
+    color: rgba(240, 240, 240, 0.92);
+    selection-background-color: rgba(0, 122, 255, 0.55);
+    selection-color: #FFFFFF;
+}
+
+
+/* ============================================================================
+ *  1. REUSABLE COMPONENTS  ·  通用组件（所有界面共享）
+ * ============================================================================ */
+
+/* ---- 1.1 BlurLabel ---- */
+BlurLabel {
+    background: transparent;
+    border: none;
+    qproperty-blur_radius: 30.0;
+}
+
+/* ---- 1.2 CollapsibleGroupBox：可折叠胶囊卡片 ---- */
+CollapsibleGroupBox {
+    background: rgba(96, 96, 96, 0.22);
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 16px;
+    margin-top: 1.6em;
+    padding: 8px 4px 4px 4px;
+    font-weight: bold;
+
+    qproperty-simble_on_extend: "↓";
+    qproperty-simble_on_collapsible: "→";
+}
+
+CollapsibleGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 20px;
+    top: 0.6em;
+    background: rgba(40, 40, 40, 0.0);
+    padding: 0 8px;
+}
+
+CollapsibleGroupBox[collapsed="true"] {
+    background: transparent;
+    border: none;
+    border-top: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 0;
+    margin-top: 1.6em;
+    margin-left: 16px;
+    margin-right: 16px;
+    padding: 0;
+}
+
+CollapsibleGroupBox[collapsed="true"]::title {
+    background: palette(window);
+    padding: 0 8px;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.3  Button · 渐变胶囊 S 号（32px）  ·  主要操作
+ * ---------------------------------------------------------------------------
+ *  共享：
+ *    #AlbumAddButton / #AlbumEditButton
+ *    #IngestSourceAddButton / #IngestSourceApplyButton
+ *    #TagBarLayerTreeButton
+ * --------------------------------------------------------------------------- */
+
+#AlbumAddButton,
+#AlbumEditButton,
+#IngestSourceAddButton,
+#IngestSourceApplyButton,
+#TagBarLayerTreeButton {
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 16px;
+
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 16px;
+
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(96, 96, 96, 0.80),
+        stop:0.8  rgba(128, 128, 128, 0.50),
+        stop:1    rgba(196, 196, 196, 0.10)
+    );
+    color: rgba(200, 200, 200, 0.85);
+    font-size: 1em;
+}
+
+#AlbumAddButton:hover,
+#AlbumEditButton:hover,
+#IngestSourceAddButton:hover,
+#IngestSourceApplyButton:hover,
+#TagBarLayerTreeButton:hover {
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(96, 96, 96, 0.85),
+        stop:0.8  rgba(192, 192, 192, 0.55),
+        stop:1    rgba(255, 255, 255, 0.14)
+    );
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    color: #FFFFFF;
+}
+
+#AlbumAddButton:pressed,
+#AlbumEditButton:pressed,
+#IngestSourceAddButton:pressed,
+#IngestSourceApplyButton:pressed,
+#TagBarLayerTreeButton:pressed {
+    background: rgba(72, 72, 72, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+#AlbumAddButton:focus,
+#AlbumEditButton:focus,
+#IngestSourceAddButton:focus,
+#IngestSourceApplyButton:focus,
+#TagBarLayerTreeButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+/* —— 成对胶囊：左圆 / 右圆 —— */
+#AlbumAddButton {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    border-top-right-radius: 16px;
+    border-bottom-right-radius: 16px;
+}
+
+#AlbumEditButton {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+    border-top-left-radius: 16px;
+    border-bottom-left-radius: 16px;
+}
+
+/* —— 图层树入口：选中态走 Apple Blue —— */
+#TagBarLayerTreeButton:checked {
+    background-color: rgba(0, 122, 255, 0.65);
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    color: #FFFFFF;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.4  Button · 渐变胶囊 26px  ·  表单内小按钮
+ * ---------------------------------------------------------------------------
+ *  共享：
+ *    #IngestSourceDetailWidget QPushButton
+ *    #TagBarTagApplyButton
+ * --------------------------------------------------------------------------- */
+
+#IngestSourceDetailWidget QPushButton,
+#TagBarTagApplyButton {
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 14px;
+
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 13px;
+
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(96, 96, 96, 0.80),
+        stop:0.8  rgba(128, 128, 128, 0.50),
+        stop:1    rgba(196, 196, 196, 0.10)
+    );
+    color: rgba(220, 220, 220, 0.90);
+    font-size: 1em;
+}
+
+#IngestSourceDetailWidget QPushButton:hover,
+#TagBarTagApplyButton:hover {
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(96, 96, 96, 0.85),
+        stop:0.8  rgba(192, 192, 192, 0.55),
+        stop:1    rgba(255, 255, 255, 0.14)
+    );
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    color: #FFFFFF;
+}
+
+#IngestSourceDetailWidget QPushButton:pressed,
+#TagBarTagApplyButton:pressed {
+    background: rgba(72, 72, 72, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+#IngestSourceDetailWidget QPushButton:focus,
+#TagBarTagApplyButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.5  Button · 次要胶囊  ·  半透明灰底 + 细描边
+ * ---------------------------------------------------------------------------
+ *  Base（颜色 / 描边 / 圆角）：
+ *    #SettingSetting > QPushButton    页面内关闭按钮
+ *    #TagBarCollapseToggleButton      标签栏折叠切换
+ *  尺寸（S · 32px）：
+ *    #SettingSetting > QPushButton
+ *    #TagBarCollapseToggleButton
+ *  说明：#AlbumHover 已改成「悬浮操作行」容器（QFrame），不再是按钮，
+ *        见 §2.6；旧的按钮式规则已移除。
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting > QPushButton,
+#TagBarCollapseToggleButton {
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 16px;
+    background-color: rgba(96, 96, 96, 0.22);
+    color: rgba(192, 192, 192, 0.85);
+    font-size: 1em;
+}
+
+#SettingSetting > QPushButton,
+#TagBarCollapseToggleButton {
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 16px;
+}
+
+/* #SettingSetting > QPushButton 的额外布局约束 */
+#SettingSetting > QPushButton {
+    min-width: 0;
+    margin: 6px 8px 0 8px;
+}
+
+/* —— hover：关闭按钮泛红 —— */
+#SettingSetting > QPushButton:hover {
+    background-color: rgba(255, 96, 96, 0.50);
+    border: 1px solid rgba(255, 96, 96, 0.60);
+    color: #FFFFFF;
+}
+
+/* —— hover：折叠按钮提亮灰 —— */
+#TagBarCollapseToggleButton:hover {
+    background-color: rgba(96, 96, 96, 0.50);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    color: #FFFFFF;
+}
+
+#SettingSetting > QPushButton:pressed {
+    background-color: rgba(200, 64, 64, 0.65);
+    color: rgba(255, 255, 255, 0.92);
+}
+
+#SettingSetting > QPushButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+#TagBarCollapseToggleButton:pressed {
+    background-color: rgba(72, 72, 72, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+#TagBarCollapseToggleButton:checked {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.80);
+    color: #FFFFFF;
+}
+
+#TagBarCollapseToggleButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.6  Input · 深色胶囊（26px）  ·  文本 / 数字 / 下拉
+ * ---------------------------------------------------------------------------
+ *  覆盖：
+ *    #IngestSourceDetailWidget QLineEdit / QSpinBox / QComboBox
+ *    #TagBarTagLineEdit
+ *    #SettingSetting #SettingRow QLineEdit / QSpinBox / QDoubleSpinBox / QComboBox
+ *    #SettingSetting #SettingRowActionButton（复用基础，详见 3.5）
+ * --------------------------------------------------------------------------- */
+
+#IngestSourceDetailWidget QLineEdit,
+#IngestSourceDetailWidget QSpinBox,
+#IngestSourceDetailWidget QComboBox,
+#TagBarTagLineEdit,
+#SettingSetting #SettingRow QLineEdit,
+#SettingSetting #SettingRow QSpinBox,
+#SettingSetting #SettingRow QDoubleSpinBox,
+#SettingSetting #SettingRow QComboBox,
+#SettingSetting #SettingRowActionButton {
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 12px;
+
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 13px;
+
+    background-color: rgba(20, 20, 20, 0.75);
+    color: rgba(240, 240, 240, 0.95);
+    font-size: 1em;
+}
+
+#IngestSourceDetailWidget QLineEdit:hover,
+#IngestSourceDetailWidget QSpinBox:hover,
+#IngestSourceDetailWidget QComboBox:hover,
+#TagBarTagLineEdit:hover,
+#SettingSetting #SettingRow QLineEdit:hover,
+#SettingSetting #SettingRow QSpinBox:hover,
+#SettingSetting #SettingRow QDoubleSpinBox:hover,
+#SettingSetting #SettingRow QComboBox:hover,
+#SettingSetting #SettingRowActionButton:hover {
+    border: 1px solid rgba(160, 160, 160, 0.85);
+}
+
+#IngestSourceDetailWidget QLineEdit:focus,
+#IngestSourceDetailWidget QSpinBox:focus,
+#IngestSourceDetailWidget QComboBox:focus,
+#IngestSourceDetailWidget QComboBox:on,
+#TagBarTagLineEdit:focus,
+#SettingSetting #SettingRow QLineEdit:focus,
+#SettingSetting #SettingRow QSpinBox:focus,
+#SettingSetting #SettingRow QDoubleSpinBox:focus,
+#SettingSetting #SettingRow QComboBox:focus,
+#SettingSetting #SettingRow QComboBox:on {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    background-color: rgba(30, 30, 30, 0.78);
+}
+
+#IngestSourceDetailWidget QLineEdit:disabled,
+#IngestSourceDetailWidget QSpinBox:disabled,
+#TagBarTagLineEdit:disabled,
+#SettingSetting #SettingRow QLineEdit:disabled,
+#SettingSetting #SettingRow QSpinBox:disabled,
+#SettingSetting #SettingRow QDoubleSpinBox:disabled {
+    color: rgba(160, 160, 160, 0.55);
+    background-color: rgba(30, 30, 30, 0.30);
+    border: 1px solid rgba(80, 80, 80, 0.40);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.7  Input · SpinBox / ComboBox 子控件
+ * ---------------------------------------------------------------------------
+ *  覆盖：
+ *    #IngestSourceDetailWidget QSpinBox / QComboBox
+ *    #SettingSetting #SettingRow QSpinBox / QDoubleSpinBox / QComboBox
+ * --------------------------------------------------------------------------- */
+
+/* —— SpinBox 上下按钮 —— */
+#IngestSourceDetailWidget QSpinBox::up-button,
+#IngestSourceDetailWidget QSpinBox::down-button,
+#SettingSetting #SettingRow QSpinBox::up-button,
+#SettingSetting #SettingRow QSpinBox::down-button,
+#SettingSetting #SettingRow QDoubleSpinBox::up-button,
+#SettingSetting #SettingRow QDoubleSpinBox::down-button {
+    width: 18px;
+    border: none;
+    background: transparent;
+}
+
+#IngestSourceDetailWidget QSpinBox::up-arrow,
+#SettingSetting #SettingRow QSpinBox::up-arrow,
+#SettingSetting #SettingRow QDoubleSpinBox::up-arrow {
+    image: none;
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 5px solid rgba(200, 200, 200, 0.85);
+}
+
+#IngestSourceDetailWidget QSpinBox::down-arrow,
+#SettingSetting #SettingRow QSpinBox::down-arrow,
+#SettingSetting #SettingRow QDoubleSpinBox::down-arrow {
+    image: none;
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid rgba(200, 200, 200, 0.85);
+}
+
+/* —— ComboBox 下拉按钮 / 箭头 —— */
+#IngestSourceDetailWidget QComboBox::drop-down,
+#SettingSetting #SettingRow QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 22px;
+    border: none;
+    background: transparent;
+}
+
+#IngestSourceDetailWidget QComboBox::down-arrow,
+#SettingSetting #SettingRow QComboBox::down-arrow {
+    image: none;
+    width: 0;
+    height: 0;
+    margin-right: 6px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid rgba(210, 210, 210, 0.85);
+}
+
+/* —— ComboBox 弹出列表 —— */
+#IngestSourceDetailWidget QComboBox QAbstractItemView,
+#SettingSetting #SettingRow QComboBox QAbstractItemView {
+    background-color: rgba(40, 40, 40, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 4px;
+    outline: none;
+    selection-background-color: rgba(0, 122, 255, 0.55);
+    selection-color: #FFFFFF;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.8  ScrollBar · 细窄半透明（垂直 + 水平）
+ * ---------------------------------------------------------------------------
+ *  覆盖：Content（资产网格）/ IngestSource / Setting / Detail / TagBar /
+ *        LayerTreePopup 全部滚动条
+ * --------------------------------------------------------------------------- */
+
+#Content QScrollBar:vertical,
+#IngestSourceScrollArea QScrollBar:vertical,
+#SettingSetting QScrollBar:vertical,
+#DetailItemLineViewer QScrollBar:vertical,
+#TagBarTagsView QScrollBar:vertical,
+#LayerTreePopupTreeView QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 4px 2px 4px 0;
+    border: none;
+}
+
+#Content QScrollBar::handle:vertical,
+#IngestSourceScrollArea QScrollBar::handle:vertical,
+#SettingSetting QScrollBar::handle:vertical,
+#DetailItemLineViewer QScrollBar::handle:vertical,
+#TagBarTagsView QScrollBar::handle:vertical,
+#LayerTreePopupTreeView QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 0.35);
+    min-height: 24px;
+    border-radius: 4px;
+}
+
+#Content QScrollBar::handle:vertical:hover,
+#IngestSourceScrollArea QScrollBar::handle:vertical:hover,
+#SettingSetting QScrollBar::handle:vertical:hover,
+#DetailItemLineViewer QScrollBar::handle:vertical:hover,
+#TagBarTagsView QScrollBar::handle:vertical:hover,
+#LayerTreePopupTreeView QScrollBar::handle:vertical:hover {
+    background: rgba(255, 255, 255, 0.60);
+}
+
+#Content QScrollBar::handle:vertical:pressed,
+#IngestSourceScrollArea QScrollBar::handle:vertical:pressed,
+#SettingSetting QScrollBar::handle:vertical:pressed,
+#DetailItemLineViewer QScrollBar::handle:vertical:pressed,
+#TagBarTagsView QScrollBar::handle:vertical:pressed,
+#LayerTreePopupTreeView QScrollBar::handle:vertical:pressed {
+    background: rgba(0, 122, 255, 0.75);
+}
+
+#Content QScrollBar::add-line:vertical,
+#IngestSourceScrollArea QScrollBar::add-line:vertical,
+#Content QScrollBar::sub-line:vertical,
+#IngestSourceScrollArea QScrollBar::sub-line:vertical,
+#Content QScrollBar::add-page:vertical,
+#IngestSourceScrollArea QScrollBar::add-page:vertical,
+#Content QScrollBar::sub-page:vertical,
+#IngestSourceScrollArea QScrollBar::sub-page:vertical,
+#SettingSetting QScrollBar::add-line:vertical,
+#SettingSetting QScrollBar::sub-line:vertical,
+#SettingSetting QScrollBar::add-page:vertical,
+#SettingSetting QScrollBar::sub-page:vertical,
+#DetailItemLineViewer QScrollBar::add-line:vertical,
+#DetailItemLineViewer QScrollBar::sub-line:vertical,
+#DetailItemLineViewer QScrollBar::add-page:vertical,
+#DetailItemLineViewer QScrollBar::sub-page:vertical,
+#TagBarTagsView QScrollBar::add-line:vertical,
+#TagBarTagsView QScrollBar::sub-line:vertical,
+#TagBarTagsView QScrollBar::add-page:vertical,
+#TagBarTagsView QScrollBar::sub-page:vertical,
+#LayerTreePopupTreeView QScrollBar::add-line:vertical,
+#LayerTreePopupTreeView QScrollBar::sub-line:vertical,
+#LayerTreePopupTreeView QScrollBar::add-page:vertical,
+#LayerTreePopupTreeView QScrollBar::sub-page:vertical {
+    height: 0;
+    background: transparent;
+}
+
+/* —— 水平 —— */
+#SettingSetting QScrollBar:horizontal,
+#DetailItemLineViewer QScrollBar:horizontal,
+#TagBarTagsView QScrollBar:horizontal,
+#LayerTreePopupTreeView QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 0 4px 2px 4px;
+    border: none;
+}
+
+#SettingSetting QScrollBar::handle:horizontal,
+#DetailItemLineViewer QScrollBar::handle:horizontal,
+#TagBarTagsView QScrollBar::handle:horizontal,
+#LayerTreePopupTreeView QScrollBar::handle:horizontal {
+    background: rgba(255, 255, 255, 0.35);
+    min-width: 24px;
+    border-radius: 4px;
+}
+
+#SettingSetting QScrollBar::handle:horizontal:hover,
+#DetailItemLineViewer QScrollBar::handle:horizontal:hover,
+#TagBarTagsView QScrollBar::handle:horizontal:hover,
+#LayerTreePopupTreeView QScrollBar::handle:horizontal:hover {
+    background: rgba(255, 255, 255, 0.60);
+}
+
+#SettingSetting QScrollBar::handle:horizontal:pressed,
+#DetailItemLineViewer QScrollBar::handle:horizontal:pressed,
+#TagBarTagsView QScrollBar::handle:horizontal:pressed,
+#LayerTreePopupTreeView QScrollBar::handle:horizontal:pressed {
+    background: rgba(0, 122, 255, 0.75);
+}
+
+#SettingSetting QScrollBar::add-line:horizontal,
+#SettingSetting QScrollBar::sub-line:horizontal,
+#SettingSetting QScrollBar::add-page:horizontal,
+#SettingSetting QScrollBar::sub-page:horizontal,
+#DetailItemLineViewer QScrollBar::add-line:horizontal,
+#DetailItemLineViewer QScrollBar::sub-line:horizontal,
+#DetailItemLineViewer QScrollBar::add-page:horizontal,
+#DetailItemLineViewer QScrollBar::sub-page:horizontal,
+#TagBarTagsView QScrollBar::add-line:horizontal,
+#TagBarTagsView QScrollBar::sub-line:horizontal,
+#TagBarTagsView QScrollBar::add-page:horizontal,
+#TagBarTagsView QScrollBar::sub-page:horizontal,
+#LayerTreePopupTreeView QScrollBar::add-line:horizontal,
+#LayerTreePopupTreeView QScrollBar::sub-line:horizontal,
+#LayerTreePopupTreeView QScrollBar::add-page:horizontal,
+#LayerTreePopupTreeView QScrollBar::sub-page:horizontal {
+    width: 0;
+    background: transparent;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.9  Transparent Container  ·  完全透明的容器 / 滚动区
+ * ---------------------------------------------------------------------------
+ *  统一 `background: transparent; border: none;`
+ *  说明：凡是需要外层卡片或模糊层透出的容器都归此组。
+ * --------------------------------------------------------------------------- */
+
+#WindowBackGroundScreenArea,
+#WindowOverlay,
+#Content,
+#AlbumRoot,
+#AlbumContent,
+#AlbumHover,
+#AlbumScrollArea,
+#AlbumScrollArea > QWidget > QWidget,
+#AlbumAlbumView,
+#AlbumTrashView,
+#IngestSourceSplitter,
+#IngestSourceDetailContainer,
+#IngestSourceDetailWidgetContainer,
+#IngestSourceDetailWidget,
+#IngestSourceScrollArea,
+#IngestSourceScrollArea > QWidget > QWidget,
+#SettingSetting QScrollArea,
+#SettingSetting QScrollArea > QWidget > QWidget,
+#SettingSetting QSplitter,
+#SettingSetting #SettingRow,
+#SettingSetting #SettingExtraRow,
+#Detail,
+#DetailQWidget,
+#DetailOverlay,
+#DetailImageViewer,
+#DetailInformationPanel,
+#DetailInformationContent,
+#DetailPreviewHint,
+TagBar,
+#DetailTagBar,
+#TagBarContentWidget,
+#TagBarTagAddContainerWidget {
+    background: transparent;
+    border: none;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.10  Splitter Handle  ·  分隔条
+ * --------------------------------------------------------------------------- */
+
+#IngestSourceSplitter::handle,
+#SettingSetting QSplitter::handle {
+    width: 2px;
+    margin: 8px 0;
+    background: qlineargradient(
+        x1:0, y1:0, x2:1, y2:0,
+        stop:0    rgba(80, 80, 80, 0),
+        stop:0.5  rgba(80, 80, 80, 0.70),
+        stop:1    rgba(80, 80, 80, 0)
+    );
+}
+
+#IngestSourceSplitter::handle:hover,
+#SettingSetting QSplitter::handle:hover {
+    background: rgba(0, 122, 255, 0.65);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.11  Card Container  ·  深色卡片（键值区 / 缩略图条 / 标签列表）
+ * ---------------------------------------------------------------------------
+ *  覆盖：
+ *    #DetailInformationView     键值区（12px 圆角 · 大内边距）
+ *    #DetailItemLineViewer      缩略图导航条
+ *    #TagBarTagsView            标签列表
+ * --------------------------------------------------------------------------- */
+
+#DetailInformationView,
+#DetailItemLineViewer,
+#TagBarTagsView {
+    background-color: rgba(24, 24, 24, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    outline: none;
+}
+
+#DetailInformationView {
+    border-radius: 12px;
+    padding: 12px 16px;
+}
+
+#DetailItemLineViewer,
+#TagBarTagsView {
+    border-radius: 16px;
+    padding: 6px 8px;
+}
+
+#DetailItemLineViewer:hover,
+#TagBarTagsView:hover {
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+#DetailItemLineViewer:focus,
+#TagBarTagsView:focus {
+    border: 1px solid rgba(0, 122, 255, 0.65);
+}
+
+/* —— viewport：显式透明，避免 Qt 默认底色盖住卡片背景 —— */
+#DetailInformationView::viewport,
+#DetailItemLineViewer::viewport,
+#TagBarTagsView::viewport,
+#LayerTreePopupTreeView::viewport {
+    background: transparent;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  1.12  CheckBox / RadioButton  ·  胶囊指示器
+ * ---------------------------------------------------------------------------
+ *  覆盖：
+ *    #IngestSourceDetailWidget QCheckBox / QRadioButton
+ *    #SettingSetting #SettingRow QCheckBox
+ * --------------------------------------------------------------------------- */
+
+#IngestSourceDetailWidget QCheckBox,
+#IngestSourceDetailWidget QRadioButton,
+#SettingSetting #SettingRow QCheckBox {
+    background: transparent;
+    color: rgba(220, 220, 220, 0.92);
+    spacing: 8px;
+    font-size: 1em;
+    font-weight: normal;
+}
+
+#IngestSourceDetailWidget QCheckBox::indicator,
+#IngestSourceDetailWidget QRadioButton::indicator,
+#SettingSetting #SettingRow QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid rgba(160, 160, 160, 0.75);
+    background-color: rgba(30, 30, 30, 0.55);
+}
+
+#IngestSourceDetailWidget QCheckBox::indicator,
+#SettingSetting #SettingRow QCheckBox::indicator {
+    border-radius: 4px;
+}
+
+#IngestSourceDetailWidget QRadioButton::indicator {
+    border-radius: 7px;
+}
+
+#IngestSourceDetailWidget QCheckBox::indicator:hover,
+#IngestSourceDetailWidget QRadioButton::indicator:hover,
+#SettingSetting #SettingRow QCheckBox::indicator:hover {
+    border: 1px solid rgba(220, 220, 220, 0.95);
+}
+
+#IngestSourceDetailWidget QCheckBox::indicator:checked,
+#SettingSetting #SettingRow QCheckBox::indicator:checked {
+    background-color: rgba(0, 122, 255, 0.95);
+    border: 1px solid rgba(0, 122, 255, 1.0);
+}
+
+#IngestSourceDetailWidget QRadioButton::indicator:checked {
+    background-color: rgba(0, 122, 255, 0.95);
+    border: 4px solid rgba(30, 30, 30, 0.90);
+    border-radius: 7px;
+}
+
+#IngestSourceDetailWidget QCheckBox::indicator:disabled,
+#IngestSourceDetailWidget QRadioButton::indicator:disabled {
+    border: 1px solid rgba(80, 80, 80, 0.50);
+    background-color: rgba(30, 30, 30, 0.30);
+}
+
+/* 三态勾选（仅设置页） */
+#SettingSetting #SettingRow QCheckBox::indicator:indeterminate {
+    background-color: rgba(160, 160, 160, 0.55);
+    border: 1px solid rgba(200, 200, 200, 0.75);
+}
+
+
+/* ============================================================================
+ *  2. MAIN WINDOW  ·  主窗口
+ * ============================================================================ */
+
+Window {
+    border-radius: 12px;
+}
+
+/* 根背景层（Window 的直接子级 BlurLabel）：更深的模糊半径 */
+Window > BlurLabel {
+    qproperty-blur_radius: 100.0;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.1  Window Action Buttons  ·  窗口动作按钮（XS · 24px）
+ * --------------------------------------------------------------------------- */
+
+.CloseButton,
+.MinimizeButton,
+.MaximizeButton {
+    min-width:  24px;  max-width:  24px;
+    min-height: 24px;  max-height: 24px;
+
+    padding: 0;
+    border: none;
+    border-radius: 12px;                       /* 24 / 2 = 12 → 正圆 */
+
+    font-size: 1em;
+    color: transparent;                        /* 默认隐藏符号，hover 时浮出 */
+    background-color: #C8C8CC;
+}
+
+/* —— 关闭：macOS 红 —— */
+.CloseButton {
+    background-color: #FF5F57;
+}
+.CloseButton:hover {
+    background-color: #FF7B74;
+    color: #7A1310;
+}
+.CloseButton:pressed {
+    background-color: #DC443C;
+    color: #5C0E0B;
+}
+
+/* —— 最小化：macOS 黄 —— */
+.MinimizeButton {
+    background-color: #FEBC2E;
+}
+.MinimizeButton:hover {
+    background-color: #FFCB57;
+    color: #7A5606;
+}
+.MinimizeButton:pressed {
+    background-color: #D89E1C;
+    color: #5C4004;
+}
+
+/* —— 最大化：macOS 绿 —— */
+.MaximizeButton {
+    background-color: #28C840;
+}
+.MaximizeButton:hover {
+    background-color: #4ED65F;
+    color: #0A5A17;
+}
+.MaximizeButton:pressed {
+    background-color: #1EA532;
+    color: #07420F;
+}
+
+/* —— 键盘焦点：统一外发光 —— */
+.CloseButton:focus,
+.MinimizeButton:focus,
+.MaximizeButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.2  Window Menu  ·  窗口菜单
+ * --------------------------------------------------------------------------- */
+
+#WindowMenu {
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(128, 128, 128, 0.80),
+        stop:0.8  rgba(192, 192, 192, 0.50),
+        stop:1    rgba(255, 255, 255, 0.10)
+    );
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.2.1  Context Menu  ·  内容页右键菜单（移动到相册 / 从相册移除）
+ * ---------------------------------------------------------------------------
+ *  #ContentContextMenu       右键菜单根节点（子菜单用后代选择器命中）
+ *  #ContentContextMenuMoveMenu  「移动到指定相册」二级菜单
+ * --------------------------------------------------------------------------- */
+
+#ContentContextMenu,
+#ContentContextMenu QMenu {
+    background-color: rgba(40, 40, 40, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 6px;
+    color: rgba(240, 240, 240, 0.92);
+}
+
+#ContentContextMenu::item,
+#ContentContextMenu QMenu::item {
+    padding: 6px 24px 6px 12px;
+    border-radius: 6px;
+    background: transparent;
+}
+
+#ContentContextMenu::item:selected,
+#ContentContextMenu QMenu::item:selected {
+    background-color: rgba(0, 122, 255, 0.55);
+    color: #FFFFFF;
+}
+
+#ContentContextMenu::item:disabled,
+#ContentContextMenu QMenu::item:disabled {
+    color: rgba(160, 160, 160, 0.55);
+}
+
+#ContentContextMenu::separator,
+#ContentContextMenu QMenu::separator {
+    height: 1px;
+    margin: 4px 8px;
+    background: rgba(255, 255, 255, 0.10);
+}
+
+/* 二级菜单箭头：右边距留给 Qt 默认绘制的箭头 */
+#ContentContextMenu::right-arrow,
+#ContentContextMenu QMenu::right-arrow {
+    width: 10px;
+    height: 10px;
+    margin-right: 6px;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.3  TitleBar Labels  ·  标题栏文本与封面图标
+ * --------------------------------------------------------------------------- */
+
+/* 操作栏窗口标题：镜像 QWidget.windowTitle()，自绘边框下唯一的标题呈现。 */
+#TitleBarWindowTitle {
+    padding: 2px 12px;
+    font-size: 1em;
+    color: rgba(240, 240, 240, 0.92);
+    background: transparent;
+}
+
+#TitleBarTitleLabel {
+    font-size: 36px;
+    font-weight: bold;
+    color: rgba(255, 255, 255, 1);
+    background: transparent;
+}
+
+#TitleBarSubTitle {
+    font-size: 12px;
+    color: rgba(200, 200, 200, 0.85);
+    background: transparent;
+}
+
+#TitleBarIconLabel {
+    font-size: 3.5em;
+    min-width: 3.5em;
+    min-height: 3.5em;
+    border-radius: 1.75em;
+    background: transparent;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.4  TitleBar Tool Buttons  ·  标题栏工具按钮（L · 48px）
+ * --------------------------------------------------------------------------- */
+
+#TitleBarExtraButton::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+#TitleBarAlbumButton,
+#SearchPlaceholder,
+#TitleBarExtraButton {
+    min-width:  48px;  max-width:  48px;
+    min-height: 48px;  max-height: 48px;
+
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 24px;                       /* 48 / 2 = 24 → 正圆 */
+
+    background-color: rgba(96, 96, 96, 0.55);
+    color: rgba(240, 240, 240, 0.92);
+
+    font-size: 1em;
+    icon-size: 3em;
+}
+
+#TitleBarAlbumButton:hover,
+#SearchPlaceholder:hover,
+#TitleBarExtraButton:hover {
+    background-color: rgba(128, 128, 128, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.30);
+}
+
+#TitleBarAlbumButton:pressed,
+#SearchPlaceholder:pressed,
+#TitleBarExtraButton:pressed {
+    background-color: rgba(72, 72, 72, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+#TitleBarAlbumButton:focus,
+#SearchPlaceholder:focus,
+#TitleBarExtraButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.5  Floating Search Bar  ·  浮动搜索栏（L · 48px）
+ * --------------------------------------------------------------------------- */
+
+#FloatingSearchBarFloatingSearchBar {
+    min-height: 48px;
+    max-height: 48px;
+
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 24px;
+
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(128, 128, 128, 0.80),
+        stop:0.8  rgba(192, 192, 192, 0.50),
+        stop:1    rgba(255, 255, 255, 0.10)
+    );
+}
+
+#FloatingSearchBarFloatingSearchBar:hover {
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(144, 144, 144, 0.85),
+        stop:0.8  rgba(204, 204, 204, 0.55),
+        stop:1    rgba(255, 255, 255, 0.14)
+    );
+}
+
+#SearchLineEdit {
+    padding: 4px 12px;
+    border: none;
+    background: transparent;
+    color: rgba(240, 240, 240, 0.92);
+    font-size: 1em;
+}
+
+#SearchLineEdit:focus {
+    color: #FFFFFF;
+}
+
+#SearchOptionCombo {
+    min-width: 72px;
+    padding: 4px 12px;
+    border: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.18);
+    background-color: transparent;
+    color: rgba(200, 200, 200, 0.90);
+    font-size: 1em;
+}
+
+#SearchOptionCombo:hover {
+    color: #FFFFFF;
+}
+
+#SearchOptionCombo::drop-down {
+    border: none;
+    width: 20px;
+}
+
+#SearchOptionCombo QAbstractItemView {
+    background-color: rgba(60, 60, 60, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 12px;
+    outline: none;
+    selection-background-color: rgba(0, 122, 255, 0.55);
+    selection-color: #FFFFFF;
+}
+
+#SearchSearchBtn {
+    min-width:  48px;  max-width:  48px;
+    min-height: 48px;  max-height: 48px;
+
+    padding: 0;
+    border: none;
+    border-radius: 24px;
+
+    background: transparent;
+    color: rgba(240, 240, 240, 0.85);
+    font-size: 1em;
+}
+
+#SearchSearchBtn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+}
+
+#SearchSearchBtn:pressed {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+
+#SearchCloseBtn {
+    min-width:  48px;  max-width:  48px;
+    min-height: 48px;  max-height: 48px;
+
+    padding: 0;
+    border: none;
+    border-radius: 24px;
+
+    background: transparent;
+    color: rgba(200, 200, 200, 0.85);
+    font-size: 1em;
+}
+
+#SearchCloseBtn:hover {
+    background-color: rgba(255, 96, 96, 0.35);
+    color: #FFFFFF;
+}
+
+#SearchCloseBtn:pressed {
+    background-color: rgba(220, 68, 60, 0.55);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.6  Overlay  ·  覆盖层（相册）
+ * --------------------------------------------------------------------------- */
+
+/* —— 关闭按钮组（Album / IngestSource / Setting / Detail / IngestSourceDetail） —— */
+#AlbumCloseButton,
+#IngestSourceCloseButton,
+#SettingCloseButton,
+QPushButton#DetailCloseButton,
+#IngestSourceCloseDetailBtn {
+    min-width: 0;
+
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0 20px;
+
+    border: 2px solid rgba(130, 130, 130, 0.75);
+    border-radius: 18px;
+
+    background-color: rgba(96, 96, 96, 0.55);
+    color: rgba(224, 224, 224, 0.95);
+    font-weight: bold;
+
+    font-size: 1em;
+}
+
+#AlbumCloseButton:hover,
+#IngestSourceCloseButton:hover,
+#SettingCloseButton:hover,
+QPushButton#DetailCloseButton:hover,
+#IngestSourceCloseDetailBtn:hover {
+    background-color: rgba(255, 96, 96, 0.72);
+    border: 2px solid rgba(255, 120, 120, 0.90);
+    color: #FFFFFF;
+}
+
+#AlbumCloseButton:pressed,
+#IngestSourceCloseButton:pressed,
+#SettingCloseButton:pressed,
+QPushButton#DetailCloseButton:pressed,
+#IngestSourceCloseDetailBtn:pressed {
+    background-color: rgba(200, 64, 64, 0.92);
+    border: 2px solid rgba(180, 48, 48, 0.95);
+    color: #FFFFFF;
+}
+
+#AlbumCloseButton:focus,
+#IngestSourceCloseButton:focus,
+#SettingCloseButton:focus,
+QPushButton#DetailCloseButton:focus,
+#IngestSourceCloseDetailBtn:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.85);
+}
+
+/* —— 顶部：相册网格（#AlbumAlbumView · SquareGridView） —— */
+#AlbumAlbumView {
+    background-color: transparent;
+    border-top: 1px solid rgba(80, 80, 80, 0.70);
+    border-bottom-left-radius: 16px;
+    border-bottom-right-radius: 16px;
+}
+
+#AlbumAlbumView:hover {
+    border-top: 1px solid rgba(160, 160, 160, 0.85);
+}
+
+/* —— 底部：回收站（#AlbumTrashView · QListView，只有虚拟 Trash 相册） ——
+ *  单行列表：左图标（emoji）/ 中间弹簧 / 右边名称，行高由委托决定
+ *  （TrashAlbumDelegate.row_height，默认 40px）。 */
+#AlbumTrashView {
+    background-color: transparent;
+    border-top: 1px dashed rgba(80, 80, 80, 0.70);
+    padding-top: 4px;
+}
+
+#AlbumTrashView:hover {
+    border-top: 1px dashed rgba(160, 160, 160, 0.85);
+}
+
+/* —— 相册 / 回收站格子：选中态只描边，不铺底色 ——
+ *  相册格子没有文字行（标题画在封面的渐变上），默认的 item 高亮仍会
+ *  铺满整个格子，结果就是「封面下方多出一条半透明蓝边」。
+ *  这里把选中 / hover 的底色和边框全部压掉；选中视觉由委托自绘：
+ *    AlbumCoverDelegate._draw_selection → 贴着封面的圆角蓝色描边
+ *  （描边色见 _DEFAULT_SELECTION_COLOR，可 set_selection_color 覆盖）；
+ *    TrashAlbumDelegate._draw_background → 单行的圆角底色 + 左侧强调条。 */
+#AlbumAlbumView::item,
+#AlbumAlbumView::item:hover,
+#AlbumAlbumView::item:selected,
+#AlbumTrashView::item,
+#AlbumTrashView::item:hover,
+#AlbumTrashView::item:selected {
+    background: transparent;
+    border: none;
+}
+
+/* —— 相册工具按钮（#AlbumAddButton / #AlbumEditButton）  ↳ 由 1.3 提供 —— */
+/* —— 相册悬浮操作行（#AlbumHover · QFrame）              ↳ 透明，见 1.9 —— */
+
+
+/* ---------------------------------------------------------------------------
+ *  2.7  IngestSource  ·  采集源界面
+ * --------------------------------------------------------------------------- */
+
+/* —— 外层卡片 —— */
+#IngestSource {
+    background-color: rgba(96, 96, 96, 0.22);
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 16px;
+}
+
+/* —— 顶栏按钮  ↳ 由 1.3 提供 —— */
+/* —— 内部透明  ↳ 由 1.9 提供 —— */
+/* —— Splitter  ↳ 由 1.10 提供 —— */
+
+/* —— 左侧卡片列表：完全透明无边框（IngestSource 内部使用时） —— */
+#ColumnListView {
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+}
+
+#ColumnListView::item {
+    background: transparent;
+    border: none;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  2.8  IngestSource Detail  ·  采集源详情表单
+ * ---------------------------------------------------------------------------
+ *  命名空间约定（来自 auto_set_object_names）：
+ *      #IngestSourceDetailWidget                            -> 表单根 QFrame
+ *      #IngestSourceDetailWidgetGrpMeta                     -> 元信息分组
+ *      #IngestSourceDetailWidgetGrpSource                   -> 摄入源分组
+ *      #IngestSourceDetailWidgetGrpTriggers                 -> 触发器分组
+ *      #IngestSourceDetailWidgetGrpScheduled                -> 定时触发器子分组
+ *      #IngestSourceDetailWidgetGrpDeviceInsertionTrigger   -> 设备触发器子分组
+ * --------------------------------------------------------------------------- */
+
+/* —— 标签 —— */
+#IngestSourceDetailWidget QLabel {
+    background: transparent;
+    color: rgba(220, 220, 220, 0.92);
+    font-size: 1em;
+}
+
+/* —— GroupBox：胶囊分组卡片 —— */
+#IngestSourceDetailWidget QGroupBox {
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(110, 110, 110, 0.58),
+        stop:0.7  rgba(90,  90,  90, 0.52),
+        stop:1    rgba(70,  70,  70, 0.48)
+    );
+    border: 1px solid rgba(80, 80, 80, 0.65);
+    border-radius: 12px;
+    margin-top: 1.4em;
+    padding: 14px 12px 12px 12px;
+    font-weight: bold;
+    color: rgba(240, 240, 240, 0.92);
+}
+
+#IngestSourceDetailWidget QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 16px;
+    padding: 0 8px;
+    background: transparent;
+    color: rgba(240, 240, 240, 0.95);
+}
+
+/* 嵌套一层：定时触发器 / 设备插入触发器 */
+#IngestSourceDetailWidget QGroupBox QGroupBox {
+    background: rgba(20, 20, 20, 0.45);
+    border: 1px solid rgba(80, 80, 80, 0.45);
+    border-radius: 10px;
+}
+
+/* —— 表单内输入控件  ↳ 由 1.6 / 1.7 提供 —— */
+/* —— CheckBox / RadioButton  ↳ 由 1.12 提供 —— */
+
+/* —— 标签 / 文件类型小列表 —— */
+#IngestSourceDetailWidget QListView {
+    background-color: rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(80, 80, 80, 0.55);
+    border-radius: 10px;
+    padding: 2px 4px;
+    outline: none;
+}
+
+#IngestSourceDetailWidget QListView::item {
+    color: rgba(220, 220, 220, 0.92);
+    border: 1px solid rgba(120, 120, 120, 0.55);
+    border-radius: 8px;
+    padding: 2px 8px;
+    margin: 2px;
+    background-color: rgba(60, 60, 60, 0.55);
+}
+
+#IngestSourceDetailWidget QListView::item:hover {
+    background-color: rgba(96, 96, 96, 0.80);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+#IngestSourceDetailWidget QListView::item:selected {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.80);
+    color: #FFFFFF;
+}
+
+
+/* ============================================================================
+ *  3. SETTING  ·  设置界面
+ * ============================================================================ */
+
+/* ---------------------------------------------------------------------------
+ *  3.1  Setting Main Panel  ·  设置主面板
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting {
+    border: 1px solid rgba(80, 80, 80, 0.60);
+    border-radius: 16px;
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0    rgba(128, 128, 128, 0.85),
+        stop:0.8  rgba(160, 160, 160, 0.65),
+        stop:1    rgba(192, 192, 192, 0.45)
+    );
+}
+
+/* —— 页面内关闭按钮  ↳ 由 1.5 提供 —— */
+/* —— Splitter 分隔条  ↳ 由 1.10 提供 —— */
+/* —— 内部 ScrollArea 透明  ↳ 由 1.9 提供 —— */
+
+
+/* ---------------------------------------------------------------------------
+ *  3.2  Nav Jump Buttons  ·  左侧导航按钮（S · 32px）
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting QPushButton[objectName$="JumpButton"] {
+    min-width: 0;
+
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 14px;
+    margin: 2px 6px;
+
+    border: 1px solid transparent;
+    border-radius: 16px;
+
+    background: transparent;
+    color: rgba(240, 240, 240, 0.85);
+    font-size: 1em;
+    text-align: left;
+    icon-size: 16px;
+}
+
+#SettingSetting QPushButton[objectName$="JumpButton"]:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #FFFFFF;
+}
+
+#SettingSetting QPushButton[objectName$="JumpButton"]:pressed,
+#SettingSetting QPushButton[objectName$="JumpButton"]:checked {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.80);
+    color: #FFFFFF;
+}
+
+#SettingSetting QPushButton[objectName$="JumpButton"]:focus {
+    outline: none;
+    border: 1px solid rgba(0, 122, 255, 0.85);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  3.3  CollapsibleGroupBox（设置内）  ·  折叠分组
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting CollapsibleGroupBox {
+    background: rgba(96, 96, 96, 0.22);
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 16px;
+    margin-top: 1.6em;
+    font-weight: bold;
+    color: rgba(240, 240, 240, 0.90);
+}
+
+#SettingSetting CollapsibleGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+    background: rgba(40, 40, 40, 0.0);
+    color: rgba(240, 240, 240, 0.95);
+}
+
+#SettingSetting CollapsibleGroupBox[collapsed="true"] {
+    background: transparent;
+    border: none;
+    border-top: 1px solid rgba(80, 80, 80, 0.70);
+    margin-left: 16px;
+    margin-right: 16px;
+    border-radius: 0;
+}
+
+/* 键盘焦点：标题行可获得焦点，Enter / Space 展开 / 折叠 */
+#SettingSetting CollapsibleGroupBox:focus {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    background: rgba(0, 122, 255, 0.10);
+}
+
+#SettingSetting CollapsibleGroupBox[collapsed="true"]:focus {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    border-radius: 8px;
+    background: rgba(0, 122, 255, 0.08);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  3.4  Setting Header  ·  设置页头部（标题 / 概览 / 写回状态）
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting #SettingHeader {
+    background: transparent;
+}
+
+#SettingSetting #SettingHeaderTitle {
+    font-size: 1.35em;
+    font-weight: bold;
+    color: rgba(255, 255, 255, 0.96);
+}
+
+#SettingSetting #SettingHeaderSummary {
+    font-weight: normal;
+    font-size: 0.86em;
+    color: rgba(190, 190, 190, 0.82);
+}
+
+#SettingSetting #SettingHeaderStatus {
+    font-weight: normal;
+    font-size: 0.86em;
+    color: rgba(120, 220, 160, 0.95);
+}
+
+#SettingSetting #SettingReloadButton {
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+    max-height: 28px;
+
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 14px;
+    background-color: rgba(96, 96, 96, 0.35);
+    color: rgba(230, 230, 230, 0.90);
+    font-size: 1em;
+}
+
+#SettingSetting #SettingReloadButton:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    color: #FFFFFF;
+}
+
+#SettingSetting #SettingReloadButton:pressed {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.80);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  3.5  Setting Rows  ·  一个设置项一行（标签 + 编辑器 + 状态）
+ * --------------------------------------------------------------------------- */
+
+/* 分组框本身是 bold，叶子标签落回常规字重 */
+#SettingSetting #SettingRowLabel {
+    font-weight: normal;
+    color: rgba(240, 240, 240, 0.95);
+}
+
+#SettingSetting #SettingRowDescription {
+    font-weight: normal;
+    font-size: 0.84em;
+    color: rgba(170, 170, 170, 0.85);
+}
+
+#SettingSetting #SettingRowHint {
+    font-weight: normal;
+    font-size: 0.8em;
+    color: rgba(0, 170, 255, 0.90);
+}
+
+#SettingSetting #SettingRowStatus {
+    font-weight: normal;
+    font-size: 0.9em;
+    color: rgba(120, 220, 160, 0.95);
+}
+
+#SettingSetting #SettingRowError {
+    font-weight: normal;
+    font-size: 0.84em;
+    color: rgba(255, 140, 140, 0.95);
+}
+
+#SettingSetting #SettingGroupDescription {
+    font-weight: normal;
+    font-size: 0.88em;
+    color: rgba(180, 180, 180, 0.85);
+}
+
+#SettingSetting #SettingRowResetButton {
+    min-width: 22px;
+    max-width: 22px;
+    min-height: 22px;
+    max-height: 22px;
+    border: none;
+    border-radius: 11px;
+    background: transparent;
+    color: rgba(190, 190, 190, 0.70);
+    font-weight: normal;
+}
+
+#SettingSetting #SettingRowResetButton:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #FFFFFF;
+}
+
+#SettingSetting #SettingRowResetButton:pressed {
+    background-color: rgba(0, 122, 255, 0.55);
+    color: #FFFFFF;
+}
+
+/* —— 非配置行的动作按钮（#SettingRowActionButton） ——
+ *    Base / Hover 边框由 1.6 提供，这里只补 padding 与差异化态。
+ */
+#SettingSetting #SettingRowActionButton {
+    padding: 0 16px;
+}
+
+#SettingSetting #SettingRowActionButton:hover {
+    background-color: rgba(40, 40, 40, 0.80);
+}
+
+#SettingSetting #SettingRowActionButton:pressed {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    background-color: rgba(0, 122, 255, 0.55);
+    color: #FFFFFF;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  3.5b  Setting Keymap  ·  「按键映射」页（按键 → 一个或多个操作）
+ * ---------------------------------------------------------------------------
+ *  · #SettingKeymapPage            页面说明 / 搜索 / 总开关
+ *  · #SettingKeymapAdd             新增绑定表单（按键 + 操作 + 参数 + Add）
+ *  · #SettingKeymapRow             一个按键：QKeySequenceEdit + 操作列表 + ↺
+ *  · #SettingKeymapEntry           一个操作：序号 + 动作 + 参数 + ×
+ *  · #SettingKeymapEntryOrder      执行顺序序号（登记顺序）
+ *  · #SettingKeymapBadge           `default` 徽标（来自代码里的默认键位）
+ *  · #SettingKeymapId              动作 id / 组件路径（小号灰字）
+ *  · #SettingKeymapArgLabel        参数名
+ *  · #SettingKeymapArgEditor       参数输入框 / 下拉框
+ *  · #SettingKeymapPicker*         动作选择器（组件树 + 搜索 + 预览）
+ *  行内标签 / 说明 / 错误沿用 3.5 的 #SettingRowLabel 等通用选择器；
+ *  QKeySequenceEdit 内部的 QLineEdit 按行选择器补一套输入胶囊样式。
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting #SettingKeymapId {
+    font-weight: normal;
+    font-size: 0.78em;
+    color: rgba(150, 150, 150, 0.75);
+}
+
+#SettingSetting #SettingKeymapSearch,
+#SettingSetting #SettingKeymapRow QLineEdit {
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 12px;
+
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 13px;
+
+    background-color: rgba(20, 20, 20, 0.75);
+    color: rgba(240, 240, 240, 0.95);
+    font-size: 1em;
+}
+
+#SettingSetting #SettingKeymapSearch:hover,
+#SettingSetting #SettingKeymapRow QLineEdit:hover {
+    border: 1px solid rgba(160, 160, 160, 0.85);
+}
+
+#SettingSetting #SettingKeymapSearch:focus,
+#SettingSetting #SettingKeymapRow QLineEdit:focus {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    background-color: rgba(30, 30, 30, 0.78);
+}
+
+#SettingSetting #SettingKeymapRow QLineEdit:disabled {
+    color: rgba(160, 160, 160, 0.55);
+    background-color: rgba(30, 30, 30, 0.30);
+    border: 1px solid rgba(80, 80, 80, 0.40);
+}
+
+#SettingSetting #SettingKeymapPage QCheckBox {
+    background: transparent;
+    color: rgba(220, 220, 220, 0.92);
+    spacing: 8px;
+    font-size: 1em;
+    font-weight: normal;
+}
+
+#SettingSetting #SettingKeymapPage QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid rgba(160, 160, 160, 0.75);
+    border-radius: 4px;
+    background-color: rgba(30, 30, 30, 0.55);
+}
+
+#SettingSetting #SettingKeymapPage QCheckBox::indicator:hover {
+    border: 1px solid rgba(220, 220, 220, 0.95);
+}
+
+#SettingSetting #SettingKeymapPage QCheckBox::indicator:checked {
+    background-color: rgba(0, 122, 255, 0.95);
+    border: 1px solid rgba(0, 122, 255, 1.0);
+}
+
+/* 新增绑定表单：一整块略亮的卡片，和下面的按键行区分开 */
+#SettingSetting #SettingKeymapAdd {
+    border: 1px solid rgba(90, 90, 90, 0.60);
+    border-radius: 10px;
+    background-color: rgba(28, 28, 28, 0.55);
+}
+
+/* 一个按键一段：底部细分割线 */
+#SettingSetting #SettingKeymapRow {
+    border-bottom: 1px solid rgba(90, 90, 90, 0.25);
+}
+
+/* 一个操作：左侧细竖条 + 序号 */
+#SettingSetting #SettingKeymapEntry {
+    border-left: 2px solid rgba(0, 122, 255, 0.35);
+    padding-left: 8px;
+}
+
+#SettingSetting #SettingKeymapEntryOrder {
+    font-weight: normal;
+    font-size: 0.78em;
+    color: rgba(0, 122, 255, 0.85);
+    min-width: 1.4em;
+}
+
+#SettingSetting #SettingKeymapBadge {
+    font-weight: normal;
+    font-size: 0.72em;
+    color: rgba(220, 220, 220, 0.75);
+    border: 1px solid rgba(140, 140, 140, 0.55);
+    border-radius: 6px;
+    padding: 0 6px;
+}
+
+#SettingSetting #SettingKeymapArgLabel {
+    font-weight: normal;
+    font-size: 0.82em;
+    color: rgba(190, 190, 190, 0.90);
+}
+
+#SettingSetting #SettingKeymapArgEditor {
+    min-height: 24px;
+    padding: 0 10px;
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 12px;
+    background-color: rgba(20, 20, 20, 0.75);
+    color: rgba(240, 240, 240, 0.95);
+}
+
+#SettingSetting #SettingKeymapArgEditor:focus,
+#SettingSetting #SettingKeymapArgEditor:hover {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+}
+
+/* 动作选择器 */
+#SettingSetting #SettingKeymapPickerTree {
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 10px;
+    background-color: rgba(20, 20, 20, 0.80);
+    color: rgba(235, 235, 235, 0.95);
+}
+
+#SettingSetting #SettingKeymapPickerTree::item:selected {
+    background-color: rgba(0, 122, 255, 0.45);
+}
+
+#SettingSetting #SettingKeymapPickerTree::item:hover {
+    background-color: rgba(70, 70, 70, 0.55);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  3.6  Setting Editors  ·  文本 / 数字 / 下拉 / 勾选（多行除外）
+ * ---------------------------------------------------------------------------
+ *  · #SettingRow QLineEdit / QSpinBox / QDoubleSpinBox / QComboBox
+ *  · 子控件箭头与弹出列表
+ *  · #SettingRow QCheckBox
+ *  以上 ↳ 由 1.6 / 1.7 / 1.12 提供
+ * --------------------------------------------------------------------------- */
+
+/* 多行（JSON / 长文本）—— 独立的圆角 12px 与内边距，不并入 1.6 */
+#SettingSetting #SettingRow QPlainTextEdit {
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 12px;
+    padding: 4px 10px;
+
+    background-color: rgba(20, 20, 20, 0.75);
+    color: rgba(240, 240, 240, 0.95);
+    font-weight: normal;
+    font-size: 1em;
+}
+
+#SettingSetting #SettingRow QPlainTextEdit:focus {
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    background-color: rgba(30, 30, 30, 0.78);
+}
+
+/* 路径行的浏览按钮 */
+#SettingSetting #SettingRowBrowseButton {
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 26px;
+    max-height: 26px;
+
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 13px;
+    background-color: rgba(96, 96, 96, 0.45);
+    color: rgba(230, 230, 230, 0.92);
+    font-weight: normal;
+}
+
+#SettingSetting #SettingRowBrowseButton:hover {
+    background-color: rgba(160, 160, 160, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    color: #FFFFFF;
+}
+
+#SettingSetting #SettingRowBrowseButton:pressed {
+    background-color: rgba(0, 122, 255, 0.60);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  3.7  Setting About / 自定义页  ·  关于页与注册页
+ * --------------------------------------------------------------------------- */
+
+#SettingSetting #SettingAboutText,
+#SettingSetting #SettingDiagnosticsLine {
+    font-weight: normal;
+    color: rgba(225, 225, 225, 0.90);
+}
+
+#SettingSetting #SettingAboutKey {
+    font-weight: normal;
+    color: rgba(170, 170, 170, 0.85);
+}
+
+#SettingSetting #SettingAboutValue {
+    font-weight: normal;
+    color: rgba(245, 245, 245, 0.95);
+}
+
+
+/* ============================================================================
+ *  4. DETAIL  ·  详情页
+ * ============================================================================ */
+
+/* ---------------------------------------------------------------------------
+ *  4.1  Detail Root  ·  详情页根节点  ↳ transparent 由 1.9 提供
+ * --------------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------------
+ *  4.2  Detail Information Panel  ·  信息面板（全屏覆盖层）
+ * ---------------------------------------------------------------------------
+ *  布局：顶部弹簧 → 关闭横条 → 内容视图
+ *  - 面板本身不绘制任何东西；
+ *  - 背景层负责压暗 + 模糊；
+ *  - 关闭横条为整宽胶囊（S · 32px）；
+ *  - 内容视图透明承载 QFormLayout。
+ * --------------------------------------------------------------------------- */
+
+/* —— 背景：BlurLabel 覆盖整页，加深压暗 —— */
+#DetailInformationBackground {
+    background-color: rgba(32, 32, 32, 0.72);
+    border: none;
+    qproperty-blur_radius: 1.0;
+}
+
+/* —— 键值区容器  ↳ 由 1.11 提供 —— */
+
+
+/* ---------------------------------------------------------------------------
+ *  4.3  Detail Information Close Button  ·  关闭横条（整宽 · S · 32px）
+ * --------------------------------------------------------------------------- */
+
+#DetailInformationCloseButton {
+    min-width: 0;
+
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 16px;
+
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 16px;
+
+    background-color: rgba(96, 96, 96, 0.55);
+    color: rgba(240, 240, 240, 0.92);
+    font-weight: bold;
+    font-size: 1em;
+}
+
+#DetailInformationCloseButton:hover {
+    background-color: rgba(255, 96, 96, 0.72);
+    border: 1px solid rgba(255, 120, 120, 0.90);
+    color: #FFFFFF;
+}
+
+#DetailInformationCloseButton:pressed {
+    background-color: rgba(200, 64, 64, 0.92);
+    border: 1px solid rgba(180, 48, 48, 0.95);
+    color: #FFFFFF;
+}
+
+#DetailInformationCloseButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.85);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  4.4  Detail Information View  ·  键值区
+ * ---------------------------------------------------------------------------
+ *  说明：键 / 值是 MetadataDelegate 自绘的文本，不是独立 QLabel —— 颜色与
+ *  字重写在 delegate 里（见 ui/delegate/metadata_delegate.py），这里只
+ *  管容器（§1.11）。
+ * --------------------------------------------------------------------------- */
+
+
+/* ---------------------------------------------------------------------------
+ *  4.5  Detail Overlay Buttons  ·  详情页悬浮操作按钮（L · 48px）
+ * ---------------------------------------------------------------------------
+ *  五个按钮共用同一套「玻璃圆」底：
+ *    常态  —— 半透明灰底 + 细白描边
+ *    悬停  —— 底色提亮 + 描边加强
+ *    按下  —— 底色压暗
+ *  五个按钮都用**文字**：「Favorite」这类长词在 48px 圆里放不下，所以单独
+ *  压小字号（见下方 #DetailFavouriteButton）。主题里的 favorite_icon（心形）
+ *  是网格缩略图的收藏角标，不当按钮图标用。
+ *  语义着色（在共用规则之上覆盖）：
+ *    Trash      —— 悬停泛红，给出危险暗示
+ *    Favourite  —— :checked 实心粉红
+ *    其余       —— :checked 走 Apple Blue
+ * --------------------------------------------------------------------------- */
+
+#DetailMultipleChoiceButton,
+#DetailTrashButton,
+#DetailFavouriteButton,
+#DetailInformationButton,
+#DetailEditButton {
+    min-width:  48px;  max-width:  48px;
+    min-height: 48px;  max-height: 48px;
+
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 24px;
+
+    background-color: rgba(96, 96, 96, 0.55);
+    color: rgba(240, 240, 240, 0.92);
+
+    font-size: 1em;
+    icon-size: 1.5em;
+}
+
+/* 「Favorite」比另外四个标签长，字号压一点才不会被 48px 圆卡成省略号 */
+#DetailFavouriteButton {
+    font-size: 0.8em;
+}
+
+#DetailMultipleChoiceButton:hover,
+#DetailTrashButton:hover,
+#DetailFavouriteButton:hover,
+#DetailInformationButton:hover,
+#DetailEditButton:hover {
+    background-color: rgba(128, 128, 128, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    color: #FFFFFF;
+}
+
+#DetailMultipleChoiceButton:pressed,
+#DetailTrashButton:pressed,
+#DetailFavouriteButton:pressed,
+#DetailInformationButton:pressed,
+#DetailEditButton:pressed {
+    background-color: rgba(72, 72, 72, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+#DetailMultipleChoiceButton:focus,
+#DetailTrashButton:focus,
+#DetailFavouriteButton:focus,
+#DetailInformationButton:focus,
+#DetailEditButton:focus {
+    outline: none;
+    border: 2px solid rgba(0, 122, 255, 0.65);
+}
+
+/* —— 删除：悬停 / 按下泛红 —— */
+#DetailTrashButton:hover {
+    background-color: rgba(255, 96, 96, 0.72);
+    border: 1px solid rgba(255, 120, 120, 0.90);
+}
+#DetailTrashButton:pressed {
+    background-color: rgba(200, 64, 64, 0.92);
+    border: 1px solid rgba(180, 48, 48, 0.95);
+}
+
+/* —— 收藏：选中即实心粉红 —— */
+#DetailFavouriteButton:checked {
+    background-color: rgba(255, 64, 129, 0.85);
+    border: 1px solid rgba(255, 120, 168, 0.95);
+    color: #FFFFFF;
+}
+#DetailFavouriteButton:checked:hover {
+    background-color: rgba(255, 96, 152, 0.92);
+}
+#DetailFavouriteButton:checked:pressed {
+    background-color: rgba(214, 40, 100, 0.95);
+}
+
+/* —— 多选 / 信息 / 编辑：选中态走 Apple Blue —— */
+#DetailMultipleChoiceButton:checked,
+#DetailInformationButton:checked,
+#DetailEditButton:checked {
+    background-color: rgba(0, 122, 255, 0.75);
+    border: 1px solid rgba(64, 156, 255, 0.90);
+    color: #FFFFFF;
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  4.6  Detail Item Line Viewer  ·  缩略图导航条
+ * ---------------------------------------------------------------------------
+ *  容器 / viewport ↳ 由 1.11 提供；滚动条 ↳ 由 1.8 提供
+ *  本段只保留 item 专属样式。
+ * --------------------------------------------------------------------------- */
+
+#DetailItemLineViewer::item {
+    background-color: rgba(96, 96, 96, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    margin: 2px 4px;
+    padding: 2px;
+    color: rgba(224, 224, 224, 0.90);
+}
+
+#DetailItemLineViewer::item:hover {
+    background-color: rgba(128, 128, 128, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    color: #FFFFFF;
+}
+
+#DetailItemLineViewer::item:selected {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    color: #FFFFFF;
+}
+
+#DetailItemLineViewer::item:selected:hover {
+    background-color: rgba(0, 122, 255, 0.68);
+}
+
+#DetailItemLineViewer::item:disabled {
+    color: rgba(160, 160, 160, 0.50);
+    background-color: rgba(30, 30, 30, 0.30);
+    border: 1px solid rgba(80, 80, 80, 0.35);
+}
+
+
+/* ============================================================================
+ *  5. TAGBAR  ·  标签栏
+ * ============================================================================ */
+
+/* ---------------------------------------------------------------------------
+ *  5.1  TagBar Root  ·  根容器  ↳ transparent 由 1.9 提供
+ * --------------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------------
+ *  5.2  TagBar Tags View  ·  标签列表
+ * ---------------------------------------------------------------------------
+ *  容器 / viewport / 滚动条 ↳ 由 1.11 / 1.8 提供
+ *  本段只保留 item 专属样式。
+ * --------------------------------------------------------------------------- */
+
+#TagBarTagsView::item {
+    background-color: rgba(96, 96, 96, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 12px;
+    margin: 3px 4px;
+    padding: 4px 12px;
+    color: rgba(224, 224, 224, 0.92);
+}
+
+#TagBarTagsView::item:hover {
+    background-color: rgba(128, 128, 128, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    color: #FFFFFF;
+}
+
+#TagBarTagsView::item:selected {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.85);
+    color: #FFFFFF;
+}
+
+#TagBarTagsView::item:selected:hover {
+    background-color: rgba(0, 122, 255, 0.68);
+}
+
+
+/* ---------------------------------------------------------------------------
+ *  5.3  TagBar Add Row  ·  添加标签输入行
+ * ---------------------------------------------------------------------------
+ *  #TagBarTagLineEdit   ↳ 由 1.6 提供
+ *  #TagBarTagApplyButton ↳ 由 1.4 提供
+ * --------------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------------
+ *  5.4  TagBar 交互按钮  ·  图层树入口 / 折叠切换
+ * ---------------------------------------------------------------------------
+ *  #TagBarLayerTreeButton      ↳ 由 1.3 提供
+ *  #TagBarCollapseToggleButton ↳ 由 1.5 提供
+ * --------------------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------------------
+ *  5.5  Layer Tree Popup  ·  图层树弹出面板
+ * --------------------------------------------------------------------------- */
+
+LayerTreePopup {
+    background-color: rgba(40, 40, 40, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 16px;
+}
+
+#LayerTreePopupTreeView {
+    background: transparent;
+    border: none;
+    outline: none;
+    padding: 6px;
+    color: rgba(240, 240, 240, 0.92);
+    font-size: 1em;
+}
+
+#LayerTreePopupTreeView::item {
+    min-height: 24px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    color: rgba(224, 224, 224, 0.92);
+}
+
+#LayerTreePopupTreeView::item:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    color: #FFFFFF;
+}
+
+#LayerTreePopupTreeView::item:selected {
+    background-color: rgba(0, 122, 255, 0.55);
+    color
+}
+
+
+/* ==========================================================================
+ * 设置页（#SettingSetting）——补充规则
+ * --------------------------------------------------------------------------
+ * 这些规则原先写在 ``ui/setting/view.py`` 的 ``_EXTRA_QSS`` 里（页面自己
+ * setStyleSheet）。现在统一收口到主题文件：设置页与其它页面一样，只依赖
+ * 应用级 QSS，``#Setting*`` 的样式只有一个来源。
+ * ========================================================================== */
+
+#SettingSetting QLabel#SettingRowDirtyBadge {
+    color: rgba(0, 170, 255, 0.95);
+    font-size: 0.8em;
+}
+#SettingSetting QLabel#SettingRowAdvancedBadge,
+#SettingSetting QLabel#SettingRowDefaultBadge {
+    font-weight: normal;
+    font-size: 0.72em;
+    color: rgba(210, 210, 210, 0.75);
+    border: 1px solid rgba(140, 140, 140, 0.55);
+    border-radius: 7px;
+    padding: 0 6px;
+}
+#SettingSetting QLabel#SettingRowDefaultBadge {
+    color: rgba(160, 160, 160, 0.75);
+    border-style: dashed;
+}
+#SettingSetting QLabel#SettingRowLockIcon {
+    color: rgba(190, 190, 190, 0.55);
+    font-size: 0.8em;
+}
+#SettingSetting QLabel#SettingRowErrorIcon {
+    color: rgba(255, 120, 120, 0.95);
+    font-weight: bold;
+}
+#SettingSetting QLabel#SettingRowLabel[usingDefault="true"] {
+    color: rgba(185, 185, 185, 0.72);
+}
+#SettingSetting QWidget#SettingRow[hasError="true"] {
+    background-color: rgba(255, 80, 80, 0.07);
+    border-radius: 8px;
+}
+#SettingSetting QPushButton[groupAnchor="true"] {
+    font-weight: bold;
+}
+#SettingSetting QPushButton[leafAnchor="true"] {
+    font-weight: normal;
+    color: rgba(215, 215, 215, 0.82);
+}
+#SettingSetting QWidget#SettingFooter {
+    background: transparent;
+}
+#SettingSetting QLabel#SettingFooterStatus[level="error"] {
+    color: rgba(255, 140, 140, 0.95);
+}
+#SettingSetting QLabel#SettingFooterStatus[level="warning"] {
+    color: rgba(255, 205, 120, 0.95);
+}
+#SettingSetting QLabel#SettingFooterStatus[level="success"] {
+    color: rgba(120, 220, 160, 0.95);
+}
+#SettingSetting QLabel#SettingFooterStatus[level="info"] {
+    color: rgba(160, 200, 255, 0.95);
+}
+#SettingSetting QLabel#SettingHeaderStatus[level="error"] {
+    color: rgba(255, 140, 140, 0.95);
+}
+#SettingSetting QLabel#SettingHeaderStatus[level="warning"] {
+    color: rgba(255, 205, 120, 0.95);
+}
+#SettingSetting QPushButton#SettingPreviewButton,
+#SettingSetting QPushButton#SettingSaveButton,
+#SettingSetting QPushButton#SettingDraftButton,
+#SettingSetting QPushButton#SettingRetryButton,
+#SettingSetting QPushButton#SettingAddComponentButton {
+    min-height: 30px;
+    max-height: 30px;
+    padding: 0 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 15px;
+    background-color: rgba(96, 96, 96, 0.35);
+    color: rgba(230, 230, 230, 0.92);
+    font-weight: normal;
+}
+#SettingSetting QPushButton#SettingSaveButton {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.80);
+    color: #FFFFFF;
+}
+#SettingSetting QPushButton#SettingPreviewButton:hover,
+#SettingSetting QPushButton#SettingSaveButton:hover,
+#SettingSetting QPushButton#SettingDraftButton:hover,
+#SettingSetting QPushButton#SettingRetryButton:hover,
+#SettingSetting QPushButton#SettingAddComponentButton:hover {
+    background-color: rgba(160, 160, 160, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    color: #FFFFFF;
+}
+#SettingSetting QPushButton#SettingSaveButton:hover {
+    background-color: rgba(0, 122, 255, 0.75);
+}
+#SettingSetting QLabel#SettingEmptyHint,
+#SettingSetting QLabel#SettingFooterHint {
+    color: rgba(185, 185, 185, 0.80);
+    font-weight: normal;
+}
+#SettingSetting QComboBox#SettingScopeCombo {
+    min-height: 30px;
+    max-height: 30px;
+    padding: 0 12px;
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 15px;
+    background-color: rgba(20, 20, 20, 0.75);
+    color: rgba(240, 240, 240, 0.95);
+}
+#SettingSetting CollapsibleGroupBox[nestingLevel="1"] {
+    margin-left: 12px;
+}
+#SettingSetting CollapsibleGroupBox[nestingLevel="2"] {
+    margin-left: 24px;
+}
+#SettingSetting QLabel#SettingUncoveredPath {
+    font-weight: normal;
+    color: rgba(235, 235, 235, 0.92);
+}
+#SettingSetting QLabel#SettingUncoveredMeta {
+    font-weight: normal;
+    font-size: 0.82em;
+    color: rgba(175, 175, 175, 0.85);
+}
+#SettingSetting QPushButton#SettingAddComponentButton {
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 12px;
+    border-radius: 13px;
+}
+#SettingSetting QLabel#SettingAboutText {
+    font-weight: normal;
+    color: rgba(225, 225, 225, 0.92);
+    padding: 4px 8px;
+}
+
+
+/* --------------------------------------------------------------------------
+ * 设置页 · dry-run 变更预览对话框（#SettingPreviewDialog）
+ * ------------------------------------------------------------------------ */
+#SettingPreviewDialog {
+    background-color: #232323;
+}
+
+#SettingPreviewDialog QLabel {
+    color: rgba(240, 240, 240, 0.95);
+}
+
+#SettingPreviewDialog QTableWidget {
+    background-color: rgba(20, 20, 20, 0.90);
+    color: rgba(240, 240, 240, 0.95);
+    gridline-color: rgba(90, 90, 90, 0.50);
+}
+
+#SettingPreviewDialog QHeaderView::section {
+    background-color: rgba(60, 60, 60, 0.90);
+    color: rgba(240, 240, 240, 0.95);
+    border: none;
+    padding: 4px;
+}
+
+#SettingPreviewDialog QPushButton {
+    min-height: 28px;
+    padding: 0 16px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 14px;
+    background-color: rgba(96, 96, 96, 0.35);
+    color: rgba(235, 235, 235, 0.92);
+}
+
+#SettingPreviewDialog QPushButton:hover {
+    background-color: rgba(150, 150, 150, 0.55);
+}

@@ -91,7 +91,7 @@ def test_r4_the_scan_actually_reaches_every_module() -> None:
     relative = {p.relative_to(PACKAGE_DIR).as_posix() for p in _python_files()}
 
     assert "registry.py" in relative
-    assert "bootstrap.py" in relative
+    assert "stages.py" in relative
     assert "coercion/primitives.py" in relative
     assert "coercion/containers.py" in relative
     assert "utils/annotation.py" in relative
