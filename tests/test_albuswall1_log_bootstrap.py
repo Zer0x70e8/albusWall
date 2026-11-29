@@ -20,7 +20,7 @@ from typing import Any, Iterator
 import pytest
 
 from albuswall1.configue import Configue
-from albuswall1.configue import bootstrap as cfg_bootstrap
+from albuswall1.configue import stages as cfg_bootstrap
 from albuswall1.configue.registry import _CLASSES, _FILES
 from albuswall1.core import Container
 from albuswall1.log import bootstrap as log_bootstrap

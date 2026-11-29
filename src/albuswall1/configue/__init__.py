@@ -87,7 +87,7 @@ from .coercion import IniValueCodec
 from .strictness import DEFAULT_STRICTNESS, Strictness
 from .configue import Configue
 from .serializer import DefaultSerializer
-from .bootstrap import (
+from .stages import (
     CONFIG_SPEC_KEY,
     ConfigAssembler,
     ConfigSpec,

@@ -27,7 +27,7 @@ from albuswall1.configue import (
     Configue,
     default_registry,
 )
-from albuswall1.configue.bootstrap import (
+from albuswall1.configue.stages import (
     CONFIG_DIR_KEY,
     CONFIG_FILE_NAME_KEY,
     CONFIG_REGISTRY_KEY,
