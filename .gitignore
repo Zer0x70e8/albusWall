@@ -30,6 +30,9 @@ eggs/
 tmp_probe.py
 .tmpdict/
 
+# 本机开发用的符号链接（指向仓库外的 configue 源码树），不进仓库
+src/configue.ln
+
 # local audit artifacts: 复跑用的审计脚本 / 运行日志 / PR 前的手工 issue 草稿。
 # 只存在于开发机上（见 .audit/），不进发布内容。
 .audit/
