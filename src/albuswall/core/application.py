@@ -38,10 +38,10 @@ def _to_exit_code(code: int) -> ExitCode:
 class CoreApplication:
     _hooks_registered = False
 
-    # 配置器不挂在这里：``Configue`` 的四个协作者（声明表 / 后端注册表 /
-    # 序列化器 / 文本存储）全部由 ``configue.bootstrap.registry_config``
-    # 选好放进容器，再由 ``setup_config(container)`` 显式构造并组装。
-    # 取用方式：``container.require("config")`` / ``container.require("configue")``。
+    # 配置器不挂在这里：``configue.bootstrap.registry_config(container)`` 决定环境
+    # 并登记声明，``setup_config(container)`` 造 ``Configue`` 门面、读出所有登记的
+    # 文件并放进容器。取用方式：``container.require("config")``（也可写
+    # ``container.require("configue")``）。
 
     def __init__(self, main_loop: MainLoop | None = None) -> None:
         if not CoreApplication._hooks_registered:

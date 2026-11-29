@@ -1,13 +1,7 @@
 #
-"""命令适配层装配入口（最小实现）。
+"""命令适配层装配入口。
 
-原包的 ``MODULES`` 里排了一长串业务域 handler；这里只留两个：
-
-* ``builtin`` —— 诊断 / 自省命令（``ping`` / ``version`` / ``parse`` /
-  ``help``），不依赖任何业务 service；
-* ``config``  —— 配置自省命令（``config.registry`` / ``config.info`` /
-  ``config.keys`` / ``config.get``，外加裸 ``config`` 入口），只看
-  ``config_registry`` / ``config`` 两个容器键。
+``MODULES`` 是**固定名单**：每个模块提供一个 ``setup(registry, container)``。
 
 新增域时在 ``MODULES`` 里加一行，**不要**用目录扫描自动发现：注册顺序和
 失败点都会变得不可预测。
@@ -18,10 +12,10 @@ from __future__ import annotations
 from albuswall.command import CommandRegistry
 from albuswall.core import Container
 
-from . import builtin, config
+from . import builtin
 from ._protocol import HandlerModule
 
-MODULES: tuple[HandlerModule, ...] = (builtin, config)
+MODULES: tuple[HandlerModule, ...] = (builtin,)
 
 
 def setup(registry: CommandRegistry, container: Container) -> None:
