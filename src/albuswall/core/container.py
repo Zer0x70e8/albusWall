@@ -20,32 +20,6 @@ logger = logging.getLogger(__package__)
 _UNSET: Any = object()
 
 
-def _wants_container(factory: Callable[..., Any]) -> bool:
-    """判断工厂是否要注入 container。
-
-    * ``type``（类）：永远零参构造，不注入。
-    * 其他 callable：只要存在必填位置参数，就注入 ``container``。
-    """
-    if isinstance(factory, type):
-        return False
-    try:
-        sig = inspect.signature(factory)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            return True
-        if (
-                param.kind in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
-                and param.default is inspect.Parameter.empty
-        ):
-            return True
-    return False
-
-
 class Container:
     """轻量依赖注入容器。
 
@@ -99,6 +73,33 @@ class Container:
         self._singleton_cache: dict[str, Any] = {}
         self._returns: dict[str, Any] = {}  # 返回类型/元数据（仅调试用）
         self._lock = threading.RLock()
+
+    # ---------------- 工具 ----------------
+    @staticmethod
+    def _wants_container(factory: Callable[..., Any]) -> bool:
+        """判断工厂是否要注入 container（容器特有策略，故为 staticmethod）。
+
+        * ``type``（类）：永远零参构造，不注入。
+        * 其他 callable：只要存在必填位置参数，就注入 ``container``。
+        """
+        if isinstance(factory, type):
+            return False
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                return True
+            if (
+                    param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+                    and param.default is inspect.Parameter.empty
+            ):
+                return True
+        return False
 
     # ---------------- 注册 ----------------
     def register(
@@ -197,7 +198,7 @@ class Container:
     # ---------------- 获取 ----------------
     def _invoke(self, factory: Callable[..., Any]) -> Any:
         """调用工厂：按签名决定是否注入 ``container``。"""
-        if _wants_container(factory):
+        if self._wants_container(factory):
             return factory(self)
         return factory()
 

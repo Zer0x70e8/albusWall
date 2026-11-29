@@ -1,10 +1,9 @@
 #
 """INI codec：文本 ⇄ 结构树，逐行编辑保留注释。
 
-三块内容，都是**拷贝**（``configue`` 侧的旧文件一个字符不动，它继续给旧
-调用方用）：
+三块内容，都是**拷贝**（旧 INI 解析器的逻辑一字不改，本包不依赖它）：
 
-1. 解析（源自 ``configue/utils/ini_parser.py``）：``RawINIParser`` 的「无节头
+1. 解析（源自旧 INI 解析器）：``RawINIParser`` 的「无节头
    自动补 ``__default__``」、``optionxform = str``（键名大小写原样保留）。
    **不**拷贝 ``_convert`` / ``_deconvert``——那是类型语义，属于
    ``Serializer``，codec 只认文本。

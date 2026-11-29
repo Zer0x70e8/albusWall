@@ -25,7 +25,13 @@ from ._errors import (
     IpcError, IpcProtocolError, IpcUnavailable, IpcTimeout,
     IpcRemoteError, InstanceAlreadyRunning,
 )
-from ._endpoints import get_endpoint, get_authkey
+from ._endpoints import (
+    authkey_path,
+    endpoint_info,
+    get_endpoint,
+    get_authkey,
+    runtime_dir,
+)
 from ._constants import APP_NAME, PROTOCOL_VERSION, MAX_FRAME
 
 # 容器接入层
@@ -36,7 +42,7 @@ __all__ = [
     "APP_NAME", "PROTOCOL_VERSION", "MAX_FRAME",
     "IpcError", "IpcProtocolError", "IpcUnavailable", "IpcTimeout",
     "IpcRemoteError", "InstanceAlreadyRunning",
-    "get_endpoint", "get_authkey",
+    "get_endpoint", "get_authkey", "endpoint_info", "authkey_path", "runtime_dir",
     "EndpointService", "IpcClient",
     "probe_instance", "InstanceKind", "classify_instance",
     "IpcManager", "register_ipc",

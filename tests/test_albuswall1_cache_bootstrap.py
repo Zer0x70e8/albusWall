@@ -20,12 +20,12 @@ from pathlib import Path
 
 import pytest
 
-from albuswall1 import main as app_main
-from albuswall1 import resources
-from albuswall1.configue import Configue, current_config, default_registry
-from albuswall1.core import Application, Container
-from albuswall1.infrastructure import cache as cache_mod
-from albuswall1.log import bootstrap as log_bootstrap
+from albuswall import main as app_main
+from albuswall import resources
+from albuswall.configue import Configue, current_config, default_registry
+from albuswall.core import Application, Container
+from albuswall.infrastructure import cache as cache_mod
+from albuswall.log import bootstrap as log_bootstrap
 
 
 # ---------------------------------------------------------------------------

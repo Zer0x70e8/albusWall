@@ -14,7 +14,7 @@ __author__ = "Zer0x70e8"
 __license__ = "MIT"
 __version__ = "1.1.1"
 try:
-    __version__ = version("albuswall")
+    __version__ = version("albuswall1")
 except PackageNotFoundError:
     # noinspection broad-exception
     try:

@@ -1,5 +1,5 @@
 #
-"""python -m albuswall.infrastructure.ipc —— IPC 自诊断入口。
+"""python -m albuswall1.infrastructure.ipc —— IPC 自诊断入口。
 
 不做这些：
   - 不 bind 端点、不启动服务
@@ -20,7 +20,7 @@ import sys
 
 from ._client import IpcClient
 from ._constants import PROTOCOL_VERSION
-from ._endpoints import get_endpoint, get_authkey, _runtime_dir
+from ._endpoints import authkey_path, get_authkey, get_endpoint, runtime_dir
 from ._errors import (
     IpcTimeout, IpcUnavailable, IpcRemoteError, IpcProtocolError,
 )
@@ -101,8 +101,9 @@ def _cmd_call(args) -> int:
 
 def _cmd_endpoints(args) -> int:
     print(f"endpoint = {get_endpoint()}")
-    print(f"runtime  = {_runtime_dir()}")
-    print(f"authkey  = {'present' if get_authkey(create=False) else 'absent'}")
+    print(f"runtime  = {runtime_dir()}")
+    print(f"authkey  = {authkey_path()} "
+          f"({'present' if get_authkey(create=False) else 'absent'})")
     print(f"protocol = {PROTOCOL_VERSION}")
     return 0
 
@@ -111,7 +112,7 @@ def _cmd_endpoints(args) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="python -m albuswall.infrastructure.ipc",
+        prog="python -m albuswall1.infrastructure.ipc",
         description="AlbusWall IPC 自诊断（不启动服务、不注册业务命令）。",
     )
     p.add_argument("--timeout", type=float, default=1.5,

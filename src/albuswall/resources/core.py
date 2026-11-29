@@ -16,6 +16,8 @@ PATH_ALIASES = {
     "shortcuts": "config/shortcuts.ini",            # 文件：默认快捷键绑定表
     "default_config": "config/conf.ini",            # 文件：随包默认主配置（首次启动复制）
     "default_log_config": "config/log_config.ini",  # 文件：随包默认日志配置
+    "cache": "cache",                               # 文件夹：cache 目录的随包模板
+    "cache_mate": "cache/cache_mate.ini",           # 文件：cache 元信息模板（空文件）
     # 可继续添加任意文件或文件夹
 }
 

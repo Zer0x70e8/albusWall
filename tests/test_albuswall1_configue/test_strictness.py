@@ -21,7 +21,7 @@ from typing import Optional, Union
 
 import pytest
 
-from albuswall1.configue import (
+from albuswall.configue import (
     ConfigAssembler,
     ConfigError,
     ConfigFile,
@@ -33,10 +33,10 @@ from albuswall1.configue import (
     registry_config,
     setup_config,
 )
-from albuswall1.configue.stages import DEFAULT_FORMATS, default_assembler
-from albuswall1.configue.serializer import DefaultSerializer
-from albuswall1.configue.strictness import DEFAULT_STRICTNESS, SPEC_STRICTNESS
-from albuswall1.core import Container
+from albuswall.configue.stages import DEFAULT_FORMATS, default_assembler
+from albuswall.configue.serializer import DefaultSerializer
+from albuswall.configue.strictness import DEFAULT_STRICTNESS, SPEC_STRICTNESS
+from albuswall.core import Container
 
 from ._fakes import FakeSerializer, MissingTextStore
 
@@ -185,8 +185,8 @@ def test_spec_rejects_a_non_member_level(tmp_path: Path) -> None:
 
 
 def _backends():
-    from albuswall1.infrastructure.config import IniBackend
-    from albuswall1.configue.ports import BackendRegistry
+    from albuswall.infrastructure.config import IniBackend
+    from albuswall.configue.ports import BackendRegistry
 
     registry = BackendRegistry()
     registry.register(IniBackend())
@@ -225,7 +225,7 @@ def test_strict_load_raises_with_value_error_cause(tmp_path: Path) -> None:
 
 
 def test_legacy_load_keeps_the_old_none_behaviour(tmp_path: Path) -> None:
-    from albuswall1.configue.registry import use_config
+    from albuswall.configue.registry import use_config
 
     container, Conf = _boot(tmp_path, Strictness.LEGACY)
     config = setup_config(container)
@@ -235,7 +235,7 @@ def test_legacy_load_keeps_the_old_none_behaviour(tmp_path: Path) -> None:
 
 
 def test_tolerant_load_also_yields_none_for_optional(tmp_path: Path) -> None:
-    from albuswall1.configue.registry import use_config
+    from albuswall.configue.registry import use_config
 
     container, Conf = _boot(tmp_path, Strictness.TOLERANT)
     config = setup_config(container)
@@ -247,7 +247,7 @@ def test_tolerant_load_also_yields_none_for_optional(tmp_path: Path) -> None:
 
 def test_registry_config_defaults_to_strict(tmp_path: Path) -> None:
     """``registry_config(container, dir, file)`` 不传级别时是 STRICT（不是 LEGACY）。"""
-    from albuswall1.configue.stages import CONFIG_SPEC_KEY
+    from albuswall.configue.stages import CONFIG_SPEC_KEY
 
     container = Container()
     registry_config(container, tmp_path, "config.ini")
@@ -276,7 +276,7 @@ def test_main_boot_declares_strict_explicitly() -> None:
     """
     import inspect
 
-    from albuswall1 import main as app_main
+    from albuswall import main as app_main
 
     source = inspect.getsource(app_main._assemble_config)
     assert source.count("strictness=Strictness.STRICT") == 2

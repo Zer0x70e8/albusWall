@@ -1,35 +1,31 @@
 #
-"""错误类与加载报告。
+"""配置器的异常词汇（声明层）。
 
-分两类：
+只保留**注册表与注册接口**会用到的那些：
 
-- **异常**：``ConfigError`` / ``ConfigFileNotFound`` / ``AmbiguousConfigFile`` /
-  ``ConfigMissingError`` / ``ConfigClassNotRegistered`` /
-  ``ConfigDeclarationConflict`` / ``ConfigValidationError``——调用方需要
-  ``except`` 的那些。
-- **值对象**：``LoadError`` / ``LoadReport``——``check()`` / ``load()`` 的返回值，
-  「一部分文件成功、一部分失败」是正常结果，不该用异常表达。
+* ``ConfigError``                —— 基类；
+* ``ConfigFileNotFound``         —— ``reg(exists_check=True)`` 文件不存在；
+* ``ConfigClassNotRegistered``   —— ``@configclass`` 类不在登记表里；
+* ``ConfigDeclarationConflict``  —— 同一 ``NodeKey``（``(file,) + field_path``）的两份声明不一致；
+* ``ConfigMissingError``         —— 读取期无值可读；
+* ``ConfigValidationError``      —— ``field(validators=[...])`` 的语义校验失败。
 
-``ConfigError`` 与 ``ConfigFileNotFound`` 定义在本模块，``registry`` 只是
-re-export（它们既属于声明层，也属于访问层，放这里避免两边各定义一份导致
-``except`` 抓不住）。
+加载层（``check()`` / ``load()`` 的报告值对象）不在本最小实现里，所以
+``LoadError`` / ``LoadReport`` / ``AmbiguousConfigFile`` 随运行期一起删掉了。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Callable
 
 __all__ = [
     "ConfigError",
     "ConfigFileNotFound",
-    "AmbiguousConfigFile",
     "ConfigClassNotRegistered",
     "ConfigDeclarationConflict",
     "ConfigMissingError",
     "ConfigValidationError",
-    "LoadError",
-    "LoadReport",
+    "ConfigAmbiguousKey",
 ]
 
 
@@ -38,11 +34,7 @@ class ConfigError(Exception):
 
 
 class ConfigFileNotFound(ConfigError):
-    """reg(exists_check=True) 或 load() 时文件不存在。"""
-
-
-class AmbiguousConfigFile(ConfigError):
-    """load() 时多个候选文件同时存在（无法自动选择）。"""
+    """``reg(exists_check=True)`` 时文件不存在。"""
 
 
 class ConfigValidationError(ConfigError):
@@ -54,9 +46,8 @@ class ConfigValidationError(ConfigError):
     * ``ConfigValidationError`` = 类型对了，但**语义**不合法
       （``port = 99999``、路径不存在……）。
 
-    上层（设置 GUI / CLI）据此给不同提示：前者是「输入格式错」，后者是
-    「值不合法」。消息文案可以是 ``str``，也可以是 ``Callable[[], str]``
-    （翻译延迟到抛出时求值，与 ``label`` / ``description`` 的约定一致）。
+    消息文案可以是 ``str``，也可以是 ``Callable[[], str]``（翻译延迟到抛出时
+    求值），与声明层 ``label`` / ``description`` 的约定一致。
     """
 
     def __init__(
@@ -80,7 +71,7 @@ def _message_text(message: str | Callable[[], str]) -> str:
 
 
 class ConfigMissingError(AttributeError, ConfigError):
-    """无值可读：未 load / 无默认且文件未写。
+    """无值可读：未声明默认值、也没有运行期配置对象。
 
     继承 ``AttributeError`` 是为了兼容 ``getattr(obj, "x", default)`` 语义：
     ``getattr`` 只吞 ``AttributeError``，不吞普通异常。
@@ -101,55 +92,13 @@ class ConfigMissingError(AttributeError, ConfigError):
         super().__init__(message)
 
 
-# ---------------------------------------------------------------------------
-# 加载报告
-# ---------------------------------------------------------------------------
-
-# noinspection SpellCheckingInspection
-LoadErrorKind = Literal[
-    "unregistered_file",
-    "file_not_found",
-    "ambiguous_file",
-    "read_failed",
-    "hook_failed",
-    "type_check_failed",
-]
-
-
-@dataclass(frozen=True)
-class LoadError:
-    """一条加载错误（值对象，不是异常）。"""
-
-    kind: LoadErrorKind
-    file: str | None = None
-    path: tuple[str, ...] | None = None
-    message: str = ""
-
-
-@dataclass(frozen=True)
-class LoadReport:
-    """``check()`` / ``load()`` 的结构化结果。
-
-    ``ok`` 只看 ``errors``：``warnings`` 不影响成败。
-    """
-
-    loaded_files: tuple[str, ...] = ()
-    skipped_files: tuple[str, ...] = ()
-    errors: tuple[LoadError, ...] = ()
-    warnings: tuple[str, ...] = ()
-
-    @property
-    def ok(self) -> bool:
-        return not self.errors
-
-
 class ConfigDeclarationConflict(ConfigError):
-    """同一个 ``(section, key)`` 被多处 ``@configclass`` 声明，且**声明不一致**。
+    """同一个 ``NodeKey`` 被多处 ``@configclass`` 声明，且**声明不一致**。
 
     同名共享是允许的（多个类读同一个配置项），但前提是声明完全等价：类型一致、
-    默认值一致。不一致就说明「同一个格子有两种解释」，此时无论采用哪一份都会
-    让另一份的作者拿到意料之外的值，所以**装饰期当场报错**，而不是让后写者
-    静默覆盖前者。
+    默认值一致、校验器一致。不一致就说明「同一个格子有两种解释」，此时无论采用
+    哪一份都会让另一份的作者拿到意料之外的值，所以**装饰期当场报错**，而不是
+    让后写者静默覆盖前者。
 
     继承 ``ConfigError`` 而不是 ``RuntimeError``：这条错误只会出现在导入 /
     装配期（``import`` 时炸），不会发生在运行期读取路径上，上层不需要为它
@@ -157,20 +106,34 @@ class ConfigDeclarationConflict(ConfigError):
     """
 
 
+class ConfigAmbiguousKey(ConfigError):
+    """人写的键匹配到多个节点（省略文件名时同名 ``field_path`` 不唯一）。
+
+    ``candidates`` 是全部候选 ``NodeKey``，错误文案里逐个列出——调用方要
+    么补全文件名，要么改名；**不猜**。
+
+    ``path`` 是用户给的键被拆成的 ``tuple``，便于上层重试 / 汇总。
+    """
+
+    def __init__(
+            self,
+            message: str,
+            *,
+            path: tuple[str, ...] | None = None,
+            candidates: tuple[tuple[str, ...], ...] = (),
+    ) -> None:
+        self.path = path
+        self.candidates = candidates
+        super().__init__(message)
+
+
 class ConfigClassNotRegistered(RuntimeError, ConfigError):
     """``@configclass`` 类不在登记表里（从未声明，或 ``_CLASSES`` 被清空）。
 
-    为什么继承两个基类：
-
-    * ``RuntimeError`` —— 这是它的**历史类型**。``registry._ConfigSlot`` 过去
-      直接抛裸 ``RuntimeError``，既有 ``except RuntimeError`` 与测试都不用改；
-    * ``ConfigError`` —— 让上层"配置系统不可用 → 退回默认值"的分支只需要
-      ``except ConfigError`` 一棵树，不必再兜一次宽 ``RuntimeError``
-      （那会把调用方真正的编程错误也吞掉）。
+    ``RuntimeError`` 是它的历史类型（``registry._ConfigSlot`` 过去直接抛裸
+    ``RuntimeError``），同时继承 ``ConfigError`` 让上层「配置系统不可用 →
+    退回默认值」只需要 ``except ConfigError`` 一棵树。
 
     典型触发：某处借用了别的类的描述符（``class Stranger: x = Core.x``）、
     测试里清空了 ``_CLASSES``，随后仍然 ``Config()`` 读字段。
-
-    注意：**同名 section 的多个 ``@configclass`` 不再互相顶出登记表**——声明
-    一致时它们共存并共享取值（见 ``ConfigDeclarationConflict``）。
     """

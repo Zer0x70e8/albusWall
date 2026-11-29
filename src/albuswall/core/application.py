@@ -38,9 +38,9 @@ def _to_exit_code(code: int) -> ExitCode:
 class CoreApplication:
     _hooks_registered = False
 
-    # 配置单例不再挂在这里：旧包的 ``configure = Lazy(Configue)`` 是无参构造，
-    # 新包 ``Configue(base_dir)`` 必须显式给根目录，于是由
-    # ``configue.bootstrap.setup_config(container)`` 装配后注册进容器。
+    # 配置器不挂在这里：``Configue`` 的四个协作者（声明表 / 后端注册表 /
+    # 序列化器 / 文本存储）全部由 ``configue.bootstrap.registry_config``
+    # 选好放进容器，再由 ``setup_config(container)`` 显式构造并组装。
     # 取用方式：``container.require("config")`` / ``container.require("configue")``。
 
     def __init__(self, main_loop: MainLoop | None = None) -> None:
@@ -227,7 +227,7 @@ class Application:
         return cls._instance.plugins
 
     @classmethod
-    def load_plugins(cls, *, group: str = "albuswall.plugins") -> PluginManager:
+    def load_plugins(cls, *, group: str = "albuswall1.plugins") -> PluginManager:
         """加载第三方 ``entry_points`` 声明的插件，返回管理器。"""
         manager = cls.plugins()
         manager.load_entry_points(group=group)

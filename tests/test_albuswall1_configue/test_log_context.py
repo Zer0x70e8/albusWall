@@ -21,16 +21,16 @@ from typing import Any
 
 import pytest
 
-from albuswall1.configue import (
+from albuswall.configue import (
     ConfigFile,
     DeclarationRegistry,
     current_config,
     registry_config,
     setup_config,
 )
-from albuswall1.core import Container
-from albuswall1.log import bootstrap as log_bootstrap
-from albuswall1.log.bootstrap import LOG_SECTION
+from albuswall.core import Container
+from albuswall.log import bootstrap as log_bootstrap
+from albuswall.log.bootstrap import LOG_SECTION
 
 
 class LogConf:
@@ -103,7 +103,7 @@ def test_convenience_overload_requires_an_active_scope(tmp_path: Path) -> None:
 
 def test_convenience_overload_works_inside_use_config(tmp_path: Path) -> None:
     """后台任务自己进入作用域后，省略 ``config`` 也能读。"""
-    from albuswall1.configue import use_config
+    from albuswall.configue import use_config
 
     _container, config = _boot(tmp_path)
     seen: dict[str, Any] = {}

@@ -52,12 +52,14 @@ def setup(registry: CommandRegistry, container: Container) -> None:
     )
     def help_cmd(args: list, kwargs: dict, *, subject=frozenset()) -> Any:
         reg = registry
-        include_hidden = bool(kwargs.get("all")) or ("--all" in args)
-        as_json = bool(kwargs.get("json")) or ("--json" in args)
-        targets = [
-            a for a in args
-            if not (isinstance(a, str) and a.startswith("-"))
-        ]
+        # 开关只认 ``kwargs``：``--all`` / ``--json`` 由入口
+        # （``albuswall1.command.argv``，CLI 与 GUI 共用同一份标准）解析成
+        # kwargs，handler 不再从 ``args`` 里扫字面量。``args`` 因此只剩位置
+        # 参数（要查看的命令名），``help -- --json`` 这类写法也不会再被误判
+        # 成开关。
+        include_hidden = bool(kwargs.get("all", False))
+        as_json = bool(kwargs.get("json", False))
+        targets = list(args)
 
         if as_json:
             if not targets:
@@ -105,7 +107,7 @@ def _param_usage(p: Param) -> str:
 
 
 def _usage_line(cmd: Command) -> str:
-    parts = ["albuswall", cmd.path]
+    parts = ["albuswall1", cmd.path]
     if cmd.pass_raw:
         parts += ["[args...]", "[--key=value ...]"]
     else:

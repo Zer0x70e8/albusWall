@@ -3,10 +3,10 @@
 
 历史说明：本包曾同时承载 ``declaration`` / ``manager`` 两个 UI 子插件模块，
 它们在 ``wip/configue1-refactor`` 分支的重构里随 UI 子系统一起下线。新的插件
-系统在 :mod:`albuswall.core.plugins`（``@plugin`` / ``PluginManager``），
+系统在 :mod:`albuswall1.core.plugins`（``@plugin`` / ``PluginManager``），
 本包只保留「发现」这一步：
 
-- :func:`discover_package` —— 第一方插件包（默认 ``albuswall.plugins``）；
+- :func:`discover_package` —— 第一方插件包（默认 ``albuswall1.plugins``）；
 - :func:`discover_entry_points` —— 第三方 ``entry_points`` 声明；
 - :func:`discover_directory` —— 用户脚本目录；
 - :func:`discover_all` —— 以上三者的便捷组合（**不推荐**，优先用

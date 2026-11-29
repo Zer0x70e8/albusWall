@@ -13,8 +13,8 @@ from typing import Iterator
 
 import pytest
 
-from albuswall1.configue import Configue
-from albuswall1.configue.registry import current_config, default_registry
+from albuswall.configue import Configue
+from albuswall.configue.registry import current_config, default_registry
 
 
 @pytest.fixture(autouse=True)
