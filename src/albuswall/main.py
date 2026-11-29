@@ -1,66 +1,54 @@
 #! /usr/bin/python3
-# -*- coding: utf-8 -*-
-"""albuswall1 —— 最小 IPC 实现的主程序入口。
+"""albuswall 的主程序入口。
 
-这个包是 ``albuswall`` 的「按需裁剪副本」，只保留能**正常使用 IPC** 的
-最小闭环::
+装配的模块::
 
     core（应用/容器/主循环）
       + log（日志）
-      + infrastructure.ipc / config / platform / fs
-      + configue（注册表 + 注册接口 + 协议 + 类型转换 + 序列化器 + 运行期
-        + 装配层；运行期依赖全部由装配层注入）
+      + infrastructure.ipc / platform / fs
+      + configue（声明表 + 加载器 + 解析器 + 写回 + 容器装配两阶段）
       + command + service.command（命令注册表、分派、IPC 适配器）
       + handlers/builtin.py（ping / version / parse / help 四条诊断命令）
-      + handlers/config.py（config.registry / info / keys / get 四条配置自省命令）
 
-启动顺序与主程序一致，只是去掉了插件系统、数据库、任务与全部业务服务：
+启动顺序：
 
-1. ``prepare cache`` + ``config assembly``：先 ``infrastructure.cache
-   .ensure_cache_files()`` 把 cache 目录缺的随包模板补齐（只补缺失、不覆盖），
-   再由 ``configue.multi.register_all()`` / ``setup_all()`` 装配 **main +
-   cache 两个配置实例**（各自一组容器键，只有 main 抢当前作用域）；
-   ``log.bootstrap.registry_log()`` 同阶段把 logger 名 / 格式 / 输出流 /
-   启动期缓冲登记进容器。主类本体不出现在本文件；
-2. ``plugins``：只解析默认的 PluginManager 槽位（本包不加载任何插件）；
+1. ``config assembly`` + ``log registry``：两阶段配置装配全在
+   ``configue.bootstrap`` 里——``registry_config(container)`` 决定环境（应用身份
+   取自 ``platform.app.APP``、主配置文件名取自 ``__about__``）并登记声明，
+   ``setup_config(container)`` 播种 cache 目录、把 **default + cache + state**
+   三个命名空间装进 ``Configue`` 门面、读出所有显式登记的文件，并把门面写进
+   容器的 ``config`` / ``configue``。``log.bootstrap.registry_log()`` 同阶段把
+   logger 名 / 格式 / 输出流 / 启动期缓冲登记进容器。主类本体不出现在本文件；
+2. ``plugins``：解析 PluginManager 槽位；
 3. ``setup log``：``log.bootstrap.setup_log()`` 从配置读 ``[log] config`` /
    ``[log] level``（与 ``albuswall`` 同一套语义），按 ``log_config.ini`` 装配
    结构、缺文件时退回 stderr，并重放启动期缓冲；
 4. ``main_loop``：headless 主循环（阻塞、0 CPU、响应 SIGINT/SIGTERM）；
 5. ``command_registry`` / ``ipc`` / ``service``：注册命令注册表、IPC 端点与
    命令服务；
-6. ``on_loop``：装配 ``handlers``（``builtin`` + ``config``）→ ``freeze()`` →
-   挂上 IPC handler。
+6. ``on_loop``：装配 ``handlers``（``builtin``）→ ``freeze()`` → 挂上 IPC
+   handler。
 
-IPC 端点与主程序**不同**（``albuswall1`` 而不是 ``albuswall``），所以两者可以
-同时运行，互不干扰。
+退出时写回被调用方改过的配置行（``Configue.flush``）：没人改过就一个字节都不
+动，``load`` 写进去的行是干净的。
 """
 
 from __future__ import annotations
 
 import gc
 import logging
-from pathlib import Path
 
-from albuswall.utils.aop import advice
 from albuswall.command import registry_command_registry
-from albuswall.configue.bootstrap import assemble as assemble_config
-from albuswall.configue.multi import close_all
-from albuswall.configue.strictness import Strictness
+from albuswall.configue.bootstrap import registry_config, setup_config
 from albuswall.core import Application, Container, ExitCode, Runtime
 from albuswall.infrastructure import registry_infrastructure
-from albuswall.infrastructure.platform.paths import CACHE as _CACHE_DIR
-from albuswall.infrastructure.platform.paths import CONFIG as _CONFIG_DIR
 from albuswall.log import getLogger
 from albuswall.log.bootstrap import registry_log, setup_log
 from albuswall.log.handlers import MemoryCacheHandler
 from albuswall.service import register_service
+from albuswall.utils.aop import advice
 
 _logger = getLogger(__package__)
-
-CONFIG_DIR = Path(_CONFIG_DIR)
-CONFIG_FILE_NAME = "config.ini"
-CACHE_DIR = Path(_CACHE_DIR)
 
 
 def _boot(app: Application) -> None:
@@ -69,12 +57,15 @@ def _boot(app: Application) -> None:
     app.on_init(lambda: _logger.debug("Program bootstrap completed."))
 
     # phase 1: config assembly + log registry
-    #   配置装配（slot 结构 / cache 播种 / fork / bind）全部下沉到
-    #   configue.bootstrap.assemble；入口只表达「用默认环境、严格读」。
-    configs = assemble_config(container, strictness=Strictness.STRICT)
+    #   两阶段装配全部下沉到 configue.bootstrap：registry_config() 决定环境并登记
+    #   声明，setup_config() 造门面 / load / 写容器；入口不碰 slot 结构、cache
+    #   播种、目录与文件名。
+    registry_config(container)
+    facade = setup_config(container)
     registry_log(container)
     app.resolve_slot("config")
-    app.on_exit(lambda: close_all(configs))
+    # 只写回被调用方改过的行；没人改就一个字节都不动（load 写的是干净的）。
+    app.on_exit(facade.flush)
 
     # phase 2: plugins（本包不加载任何插件，仅解析槽位）
     app.resolve_slot("plugins")

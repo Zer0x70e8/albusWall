@@ -37,8 +37,13 @@ logger 钉死，用户改 ``log_config.ini`` 就再也看不到效果。所以�
 只有一处答案。
 
 **路径基准**：``[log] config`` 的相对路径、以及缺省路径
-``<base_dir>/log_config.ini``，都以本次装配的配置目录（``Configue.base_dir``）
-为准——不用进程 cwd，也不另算一份用户目录。
+``<base_dir>/log_config.ini``，都以声明所在命名空间的 base dir
+（``configue.loader.base_dir_of``，也就是配置目录）为准——不用进程 cwd，也不另算
+一份用户目录。
+
+**配置从哪来**：``[log]`` 是声明式配置项（``LogConf``），值经
+``configue.registry.get_value`` 读——插值、按声明类型转换都由配置器做，本模块不
+知道 INI 语法，也不知道值存在哪个文件里。
 """
 
 from __future__ import annotations
@@ -50,7 +55,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import albuswall
-from albuswall.configue import configclass
+from albuswall.__about__ import __config_file_name__
+from albuswall.configue import (
+    DEFAULT_NAMESPACE_NAME,
+    MISSING,
+    DefaultNamespace,
+    Namespace,
+    configclass,
+    get_value,
+)
+from albuswall.configue.loader import base_dir_of
 
 from .common import to_levelno
 from .handlers import MemoryCacheHandler
@@ -87,8 +101,12 @@ LOG_SECTION: Final[str] = "log"
 LOG_CONFIG_KEY: Final[str] = "config"
 LOG_LEVEL_KEY: Final[str] = "level"
 
-#: 主配置在 ``configue`` 里的注册名（``registry_config`` 的 ``name``）。
-_CONFIG_FILE_NAME: Final[str] = "main"
+#: 主配置在 ``configue`` 里的文件键：``__about__`` 定死的那一个，与
+#: ``configue.bootstrap`` 注册的文件是同一个名字。
+_CONFIG_FILE_NAME: Final[str] = __config_file_name__
+
+#: 声明绑定的命名空间：``[log]`` 段登记在默认命名空间的主配置文件上。
+_NAMESPACE = DefaultNamespace
 
 #: 两份来源都没有时的级别（见模块 docstring 的「唯一行为差异」）。
 _DEFAULT_LOG_LEVEL: Final[str] = "INFO"
@@ -130,22 +148,24 @@ _fallback_handler: logging.Handler | None = None
 
 
 # noinspection bad-assignment
-@configclass((LOG_SECTION,), _CONFIG_FILE_NAME)
+@configclass(_CONFIG_FILE_NAME, (LOG_SECTION,), namespace=_NAMESPACE)
 class LogConf:
     """``[log]`` 段的声明视图（类型 / 默认值与 ``albuswall`` 一致）。
 
     - ``config``：日志配置文件路径。相对路径按配置目录解析；留空则退回
       ``<配置目录>/log_config.ini``。
-    - ``level``：``albuswall1`` logger 的**显式**级别覆盖（``TRACE`` /
+    - ``level``：``albuswall`` logger 的**显式**级别覆盖（``TRACE`` /
       ``DEBUG`` / ``INFO`` / ``WARNING`` / ``ERROR`` / ``CRITICAL`` 或数字，
       大小写不敏感）。**留空 = 不干预**，级别交给 ``log_config.ini``。
 
-    声明在这里而不是业务模块里：``config.registry`` 自省命令要能看到
-    「``[log]`` 段是哪些字段、默认值是什么」，那是这份声明的职责。
+    声明在这里而不是业务模块里：「``[log]`` 段是哪些字段、默认值是什么」是这份
+    声明的职责，读值一律走 ``configue.registry.get_value``。
     """
 
     config: str | None = None
-    level: int | str | None = None
+    #: 名字或数字都按 str 声明：INI 里的值本来就是文本，归一化在
+    #: :func:`_normalize_level` 里做，声明层不做第二套解析。
+    level: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -156,50 +176,42 @@ def _app_logger() -> logging.Logger:
     return logging.getLogger(LOGGER_NAME)
 
 
-def _config_node(key: str) -> tuple[str, str, str]:
-    return (_CONFIG_FILE_NAME, LOG_SECTION, key)
+def _path(key: str) -> tuple[str, str]:
+    return (LOG_SECTION, key)
 
 
-def _current_config() -> Any:
-    """当前**作用域**里的 ``Configue``（``setup_config`` / ``use_config`` 之后才有）。
+def _namespace_of(namespace: Any = None) -> Any:
+    """读 ``[log]`` 用的命名空间。
 
-    走 ``configue.registry.current_config()``（ContextVar），不读
-    ``Configue._instance``：「当前配置器」是上下文的事实，不是一个进程级
-    最后写者。
+    三条入口，边界写清楚（改前先读）：
 
-    调用栈与本函数的边界（改前先读）：
-
-    * **装配路径不经过这里**：``setup_log(container)`` 用
-      ``container.require("config")`` 拿到实例（第 414 行），再显式传给
-      ``log_config_file(config)`` / ``apply_log_level(config=...)``。
-      所以 ``main.py`` 的装配在任何线程 / 任务里都能跑。
-    * 只有**便捷重载**用三件事的「省略 config」形态：
-      ``log_config_file()`` / ``_read(key)`` / ``apply_log_level()``。它们要求
-      调用方已经在活动作用域里（``setup_config`` 之后、同上下文），与
-      ``@configclass`` 描述符完全同一条规则——**跨线程 / 跨任务不会继承**。
-    * 后台线程 / 协程里要读配置，**传 ``config=``**（production 代码一律如此），
-      或者自己 ``with use_config(cfg):`` 进入作用域。不要指望这里回落全局单例：
-      那会让「作用域」和「进程最后写者」两套语义同时存在。
-
-    TODO(如果将来真的需要跨线程读)：在装载/启动处把 ``container.require("config")``
-    传给需要它的线程，而不是给本函数加 ``_instance`` 兜底。
+    * **装配路径**：``setup_log(container)`` 用 ``container.require("config")``
+      拿到 ``Configue`` 门面，再取它的 ``"default"`` 命名空间 —— 挂在哪里由装配
+      层决定，本模块不假设某个模块级单例。
+    * **便捷重载**：``log_config_file()`` / ``_read(key)`` /
+      ``apply_log_level()`` 省略参数时用 :data:`_NAMESPACE`（``LogConf`` 声明时
+      绑定的那个命名空间）。
+    * 后台线程 / 协程要读配置，**传 ``namespace=``**（production 代码一律如此），
+      或者显式取一次带来带去；配置器不用 ContextVar，「当前配置器」不是上下文
+      的事实。
     """
-    from albuswall.configue.registry import current_config  # noqa: PLC0415
-
-    config = current_config()
-    if config is None:
-        raise RuntimeError(
-            "no Configue in this context; call configue.bootstrap.setup_config() "
-            "first, wrap the scope in use_config(cfg), or pass config= explicitly "
-            "(log_config_file(config) / apply_log_level(config=...))"
-        )
-    return config
+    if namespace is None:
+        return _NAMESPACE
+    if isinstance(namespace, Namespace):
+        return namespace
+    return namespace.get_namespace(DEFAULT_NAMESPACE_NAME)
 
 
-def _read(key: str, config: Any = None) -> Any:
-    """读 ``[log] <key>``；没有这个键就是 ``None``（不算错误）。"""
-    config = config if config is not None else _current_config()
-    return config.get(_config_node(key), None)
+def _read(key: str, namespace: Any = None) -> Any:
+    """读 ``[log] <key>``；没有这个键就是 ``None``（不算错误）。
+
+    走 ``get_value``：插值与按声明类型转换都由配置器完成，本模块拿到的是
+    ``LogConf`` 声明过的类型。
+    """
+    value = get_value(
+        _namespace_of(namespace), _CONFIG_FILE_NAME, _path(key),
+    )
+    return None if value is MISSING else value
 
 
 def _is_blank(value: Any) -> bool:
@@ -207,17 +219,17 @@ def _is_blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-def log_config_file(config: Any = None) -> Path:
+def log_config_file(namespace: Any = None) -> Path:
     """``[log] config`` → 绝对路径。
 
-    基准是配置目录（``Configue.base_dir``）：相对路径按它解析，缺省值也在
-    它下面。这样 ``portable`` / 自定义目录时日志配置跟着走，而不是读到一个
+    基准是配置目录（``loader.base_dir_of(命名空间)``）：相对路径按它解析，缺省值
+    也在它下面。这样 ``portable`` / 自定义目录时日志配置跟着走，而不是读到一个
     进程 cwd 里的文件。
     """
-    config = config if config is not None else _current_config()
-    base = Path(config.base_dir) if config.base_dir is not None else Path.cwd()
+    resolved = _namespace_of(namespace)
+    base = base_dir_of(resolved) or Path.cwd()
 
-    raw = _read(LOG_CONFIG_KEY, config)
+    raw = _read(LOG_CONFIG_KEY, resolved)
     if _is_blank(raw):
         return base / LOG_CONFIG_FILE_NAME
     path = Path(str(raw).strip()).expanduser()
@@ -332,14 +344,15 @@ _UNSET: Final = object()
 def apply_log_level(
         level: Any = _UNSET,
         *,
-        config: Any = None,
+        namespace: Any = None,
         default: int | str | None = None,
 ) -> bool:
     """把 ``[log] level`` 应用到根 logger，返回是否真的改动了。
 
     Args:
         level: 省略时从配置读；显式传入便于测试与运行期复用。
-        config: 读配置用的 ``Configue``（省略时取当前实例）。
+        namespace: 读配置用的命名空间或 ``Configue`` 门面（省略时取声明所在的
+            那个，见 :func:`_namespace_of`）。
         default: 两份来源都为空时的落点（只在兜底路径上传，
             见模块 docstring 的「唯一行为差异」）。
 
@@ -354,7 +367,7 @@ def apply_log_level(
     """
     global _explicit_level, _level_before_override
     logger = _app_logger()
-    raw = _read(LOG_LEVEL_KEY, config) if level is _UNSET else level
+    raw = _read(LOG_LEVEL_KEY, namespace) if level is _UNSET else level
 
     if _is_blank(raw):
         if default is None:
@@ -381,7 +394,7 @@ def apply_log_level(
 # 阶段 1：登记（registry）——只注册不依赖配置的原料
 # ===========================================================================
 
-def registry_log(container: "Container") -> None:
+def registry_log(container: Container) -> None:
     """登记引导期默认依赖（**不做任何 handler 变更**）。
 
     1. 找启动期缓冲：根 logger 上已挂的 ``MemoryCacheHandler``（没挂就是
@@ -389,7 +402,7 @@ def registry_log(container: "Container") -> None:
     2. 把 logger 名 / 格式 / 时间格式 / 输出流 / 缓冲放进容器。
 
     **不登记级别**：级别属于配置（``[log] level`` / ``log_config.ini``），
-    而阶段 1 跑在 ``setup_config`` 之前，读不到它。
+    而阶段 1 跑在 ``configue.bootstrap.setup_config`` 之前，读不到它。
     """
     root_logger = logging.getLogger(LOGGER_NAME)
 
@@ -415,11 +428,12 @@ def registry_log(container: "Container") -> None:
 # 阶段 2：组装（setup）——从这里才开始装 handler、定级别
 # ===========================================================================
 
-def setup_log(container: "Container") -> None:
+def setup_log(container: Container) -> None:
     """装配日志：结构（fileConfig）→ 覆盖（``[log] level``）→ 重放缓冲。
 
-    顺序契约：日志级别/路径来自 ``config`` 单例，所以本函数必须在
-    ``setup_config`` 之后调用；容器原料缺失（没先调 ``registry_log``）时抛
+    顺序契约：日志级别/路径来自配置器，所以本函数必须在
+    ``configue.bootstrap.setup_config`` 之后调用（它把 ``Configue`` 门面写进容器
+    的 ``config``）；容器原料缺失（没先调 ``registry_log``）时抛
     ``MissingDependencyError``——顺序错就报错，不猜默认值。
 
     可重复调用：每次都会重新读取 ``log_config.ini`` 并重新应用级别（先撤掉
@@ -430,7 +444,8 @@ def setup_log(container: "Container") -> None:
     datefmt = container.require(LOG_DATEFMT_KEY)
     stream = container.require(LOG_STREAM_KEY)
     buffer_handler: MemoryCacheHandler | None = container.get(LOG_BUFFER_KEY)
-    config = container.require("config")
+    # 门面只用来取命名空间：`[log]` 段读哪个文件在声明时就定了。
+    namespace = _namespace_of(container.require("config"))
 
     root_logger = logging.getLogger(logger_name)
 
@@ -442,11 +457,11 @@ def setup_log(container: "Container") -> None:
     # 这一次读到的 log_config.ini 之上，重复装配就会漂移。
     _drop_override(root_logger)
     from_file = _apply_log_file(
-        log_config_file(config), root_logger,
+        log_config_file(namespace), root_logger,
         fmt=fmt, datefmt=datefmt, stream=stream,
     )
     apply_log_level(
-        config=config,
+        namespace=namespace,
         default=None if from_file else _DEFAULT_LOG_LEVEL,
     )
 

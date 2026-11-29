@@ -13,8 +13,15 @@ __title__ = "AlbusWall"
 __author__ = "Zer0x70e8"
 __license__ = "MIT"
 __version__ = "1.1.1"
+
+#: 主配置文件名：**唯一**定义点。
+#:
+#: 配置器（``configue.bootstrap``）注册的就是它，``[log]`` / 服务段的声明也以它
+#: 为 ``file`` 键；写死在别处就会出现「声明登记 A 文件、装配读 B 文件」。
+__config_file_name__ = "config.ini"
+
 try:
-    __version__ = version("albuswall1")
+    __version__ = version("albuswall")
 except PackageNotFoundError:
     # noinspection broad-exception
     try:

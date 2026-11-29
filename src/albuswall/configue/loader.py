@@ -1,0 +1,509 @@
+# loader: readers -> transforms -> registry.
+
+"""Two entry points, one implementation: :func:`load` is the guard (a file read
+already is left alone), :func:`reload` is the same read entered past it, and
+``_apply_load`` is what "loading a file" *is*. Formats are pluggable through
+:func:`register_reader`.
+
+A format is a :class:`FormatSpec`: a reader plus the three facts the loader cannot
+infer — the annotation an auto-registered row gets, and which shape-dependent
+passes the reader's output needs. That is how format knowledge stays in the
+format's row instead of becoming an ``if fmt == ...`` in the pipeline.
+"""
+
+from __future__ import annotations
+
+import logging
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, Iterator, NamedTuple, Optional
+
+from ._path import _base_of, _full_path, as_base_dir
+from ._reader.events import Include, Raw
+from ._reader.ini import read_ini_events
+from ._reader.json_ import read_json_events
+from ._reader.transform import collect, expand, flatten
+from .models import ConfigItem, DEFAULTS, Namespace
+from .registry import (
+    _leaf_test,
+    _write_loaded,
+    get_item,
+    is_file_loaded,
+    mark_file_loaded,
+    register_file,
+    register_item,
+)
+from .types import (
+    _MISSING,
+    _NOT_GIVEN,
+    ROOT,
+    ROOT_NAME,
+    ConfigFile,
+    LeafPredicate,
+    NodeKey,
+    Source,
+    fold_root,
+)
+
+__all__ = [
+    "as_base_dir",
+    "base_dir_of",
+    "load",
+    "load_ini",
+    "load_json",
+    "register_reader",
+    "reload",
+    "reload_ini",
+    "reload_json",
+    "resolve_path",
+    "resolve_source",
+    "set_base_dir",
+]
+
+#: Reported, never raised: a file left alone is worth one line.
+_log = logging.getLogger(__name__)
+
+#: A format reader: ``reader(source, root=ROOT)`` -> stream of protocol events.
+#: ``Include`` is part of the contract, not an INI detail: any format with a
+#: reference construct may emit it (see :attr:`FormatSpec.references`).
+Reader = Callable[..., Iterator[Raw | Include]]
+
+#: How a format folds a node path into the one spelling the tables hold.
+PathNormalizer = Callable[[NodeKey], NodeKey]
+
+
+def _identity_path(path: NodeKey) -> NodeKey:
+    """The default :data:`PathNormalizer`: nothing to fold."""
+    return path
+
+
+class FormatSpec(NamedTuple):
+    """One format: its reader and the facts the loader cannot infer.
+
+    :annotation: annotation an **auto-registered** row of this format gets — what
+        the reader writes: ``str`` for INI, ``object`` (nothing to convert) for
+        JSON. Resolving a value on read is the resolver's job, so this is the only
+        typing fact a format has.
+    :references: the reader may emit ``Include``; when False the reference pass
+        (:func:`albuswall.configue._reader.transform.expand`) is skipped.
+    :flat: the reader emits one value per entry, which may therefore sit *under* a
+        declared leaf; when True the gather pass
+        (:func:`albuswall.configue._reader.transform.collect`) may rebuild a dict
+        there. A format that hands over a tree sets this False.
+    :suffixes: file suffixes that select this format; feeding the index below.
+    :normalize_path: the format's spelling rule, applied to the paths of its
+        *items* so one node has one key in the tables. INI sets it to
+        :func:`albuswall.configue.types.fold_root`; everything else keeps the
+        identity.
+    """
+    reader: Reader
+    annotation: Any = object
+    references: bool = True
+    flat: bool = True
+    suffixes: tuple[str, ...] = ()
+    normalize_path: PathNormalizer = _identity_path
+
+
+#: format name -> spec. Plugins add or replace rows through register_reader.
+READERS: dict[str, FormatSpec] = {
+    "ini": FormatSpec(
+        reader=partial(read_ini_events, key_sep="."),   # dotted keys unfold too
+        annotation=str,                                 # the reader writes text
+        references=True,                                # @include
+        flat=True,                                      # one Raw per key
+        suffixes=(".ini", ".cfg", ".conf"),
+        normalize_path=partial(fold_root, root_name=ROOT_NAME),
+    ),
+    "json": FormatSpec(
+        reader=read_json_events,
+        annotation=object,                              # native values already
+        references=False,                               # no reference construct
+        flat=False,                                     # one Raw for the whole tree
+    ),
+}
+
+#: suffix -> format name, consulted when ``format`` is not given. Derived from
+#: the specs (:func:`_reindex_suffixes`), never edited by hand: the spec is the
+#: declaration, this is the lookup.
+SUFFIXES: dict[str, str] = {}
+
+
+def _reindex_suffixes() -> None:
+    """Rebuild :data:`SUFFIXES` from the suffixes the specs declare.
+
+    Called after any change to :data:`READERS`, so re-registering a format also
+    replaces its suffixes and a later registration still wins for a suffix it
+    names.
+    """
+    SUFFIXES.clear()
+    for name, spec in READERS.items():
+        for suffix in spec.suffixes:
+            SUFFIXES[suffix.lower()] = name
+
+
+_reindex_suffixes()
+
+#: Format assumed for sources without a known suffix.
+DEFAULT_FORMAT = "json"
+
+
+def base_dir_of(namespace: Namespace) -> Optional[Path]:
+    """Base dir of ``namespace``: its own one first, else the process-wide default.
+
+    The ranking lives in :func:`albuswall.configue._path._base_of`, which
+    :func:`resolve_path` uses too — one order, no second opinion.
+    """
+    return _base_of(namespace, DEFAULTS.base_dir)
+
+
+def set_base_dir(base_dir: Any) -> Optional[Path]:
+    """Set the process-wide default base dir; returns it in coerced form.
+
+    :func:`albuswall.configue.bootstrap.declare_config` calls this. ``None`` and a
+    blank string both clear the default.
+    """
+    DEFAULTS.base_dir = as_base_dir(base_dir)
+    return DEFAULTS.base_dir
+
+
+def resolve_path(
+    source: ConfigFile,
+    namespace: Optional[Namespace] = None,
+    default_base: Any = _NOT_GIVEN,
+) -> Path:
+    """Full path of one config file spelling — the public face of the resolver.
+
+    The **only** way a path is produced in this package: a table key, a ``load``, a
+    ``reload`` and a ``flush`` all end up here (through :func:`resolve_source`), so
+    they cannot disagree about which file they mean.
+
+    The three arguments are the three truths of a base dir, in priority order:
+    ``source`` (the spelling), then ``namespace.base_dir`` (a base only), then
+    ``default_base`` — omitted means :attr:`albuswall.configue.models.DEFAULTS.base_dir`,
+    ``None`` explicitly means "no default base".
+
+    With no usable base, a relative spelling stays relative: nothing is invented
+    here, and the caller's ``open`` reports its own error.
+
+    :raises ValueError: the source is blank. On POSIX ``""`` is the cwd, so
+        resolving it would mean "the base dir itself" — never a config file.
+    :raises TypeError: the source is not a path; use :func:`resolve_source` for
+        the non-path sources (an open file, an iterable of lines).
+    """
+    if isinstance(source, str) and not source.strip():
+        raise ValueError(
+            "blank path is not a config file: on POSIX '' means the cwd"
+        )
+    if default_base is _NOT_GIVEN:
+        default_base = DEFAULTS.base_dir
+    return _full_path(source, namespace, default_base)
+
+
+def resolve_source(namespace: Namespace, source: Source) -> Source:
+    """Bind a path source to its full path; every other source passes through.
+
+    The ``Source``-shaped wrapper around :func:`resolve_path`: an already-bound
+    source (open file / iterable) and a blank string stay as they are.
+    """
+    if not isinstance(source, (str, Path)):
+        return source
+    if isinstance(source, str) and not source.strip():    # "" is the cwd on POSIX
+        return source
+    return resolve_path(source, namespace)
+
+
+def register_reader(
+    name: str,
+    reader: Reader,
+    *,
+    suffixes: tuple[str, ...] = (),
+    annotation: Any = object,
+    references: bool = True,
+    flat: bool = True,
+    normalize_path: PathNormalizer = _identity_path,
+) -> None:
+    """Add or replace a format; ``suffixes`` also feed format detection.
+
+    A plugin reader only parses: it yields ``Raw`` entries — or ``Include`` ones
+    when the format describes a *reference* between parts of the source. Inclusion,
+    registration and value writing stay in :func:`load`::
+
+        def read_kv(source, *, root=ROOT):
+            for line in source:
+                k, _, v = line.partition("=")
+                yield Raw(root + (k.strip(),), v.strip(), Origin("<kv>"))
+
+        register_reader("kv", read_kv, suffixes=(".kv",))
+        load(ns, "app.kv")                    # picked up by suffix
+        load(ns, ["a=1"], format="kv")        # or explicitly
+
+    The keyword capabilities are the format's own answers (see
+    :class:`FormatSpec`) and only ever *remove* work. The defaults are the
+    permissive ones because a reference-bearing reader registered with
+    ``references=False`` has its Includes dropped instead of resolved.
+
+    ``normalize_path`` is for a format that lets the same node be *spelled* two
+    ways (INI's ``[DEFAULT]`` vs no header), so a declaration and a load cannot
+    become two rows.
+    """
+    fmt = name.lower()
+    READERS[fmt] = FormatSpec(
+        reader=reader,
+        annotation=annotation,
+        references=references,
+        flat=flat,
+        suffixes=tuple(suffixes),
+        normalize_path=normalize_path,
+    )
+    _reindex_suffixes()
+
+
+def _detect_format(source: Source) -> str:
+    """Format from the suffix; non-path sources fall back to the default."""
+    if isinstance(source, (str, Path)):
+        return SUFFIXES.get(Path(source).suffix.lower(), DEFAULT_FORMAT)
+    return DEFAULT_FORMAT
+
+
+def _item_path_normalizer(
+    file: ConfigFile,
+) -> PathNormalizer:
+    """The spelling rule of one file's format: ``NodeKey`` -> the table's key.
+
+    The registry applies it so the item table has one spelling per node. The file
+    is looked up by suffix, the way a writer is chosen, so the two never disagree
+    about what a file is; an unknown suffix falls back to the identity.
+    """
+    return _spec_of(_detect_format(file)).normalize_path
+
+
+def _leaf_boundary(
+    declared: Optional[LeafPredicate],
+    is_leaf: Optional[LeafPredicate],
+) -> Optional[LeafPredicate]:
+    """Where the events of one file stop expanding into rows.
+
+    The **item table** is the authority (:func:`albuswall.configue.registry._leaf_test`);
+    ``is_leaf`` may add boundaries of its own but never removes one. ``None`` means
+    "no boundary at all", and the passes below are then not built.
+    """
+    if is_leaf is None:
+        return declared
+    if declared is None:
+        return is_leaf
+    return lambda path: declared(path) or is_leaf(path)
+
+
+def _spec_of(fmt: str) -> FormatSpec:
+    """The spec of ``fmt``; an unknown format is the caller's mistake, not a file's."""
+    try:
+        return READERS[fmt]
+    except KeyError:
+        raise ValueError(f"unsupported config format: {fmt!r}") from None
+
+
+def _events(
+    spec: FormatSpec,
+    source: Source,
+    stop: Optional[LeafPredicate],
+) -> Iterator[Raw | Include]:
+    """Event stream of one format: its reader, then exactly the passes it needs.
+
+    The only place a format is wired to the transform layer, and the passes are
+    chosen from what the format *declares*: ``expand`` for ``spec.references``,
+    ``collect`` for ``spec.flat`` and only when a boundary exists at all.
+    ``flatten`` stays in :func:`_apply_load`'s loop — every format's value may be a
+    tree the boundary has to cut.
+    """
+    events: Iterator[Raw | Include] = spec.reader(source, root=ROOT)
+    if spec.references:
+        events = expand(events)
+    if spec.flat and stop is not None:
+        events = collect(events, stop)
+    return events
+
+
+def _file_of(source: Source, file: Optional[str]) -> str:
+    """Files-table key of this call: the caller's spelling, or the source's.
+
+    The guard asks the tables, not the disk, so it needs this before the file is
+    touched; the read needs the same string. Both go through here so they cannot
+    drift.
+    """
+    return file if file is not None else str(source)
+
+
+def load(
+    namespace: Namespace,
+    source: Source,
+    *,
+    format: Optional[str] = None,
+    file: Optional[str] = None,
+    annotation: Any = None,
+    default: Any = _MISSING,
+    auto_register: bool = True,
+    force_file: bool = True,
+    is_leaf: Optional[LeafPredicate] = None,
+) -> int:
+    """Read one config file into ``namespace``; returns applied leaf count.
+
+    The **guard**: a file already read into this namespace is left alone — 0
+    leaves, one INFO line — so calling this twice cannot double-apply a file. The
+    check runs before the source is even resolved, so a file deleted after it was
+    loaded does not turn a repeated call into an error either. ``force_file`` has
+    nothing to do with this: it decides whether the *files-table row* may be
+    re-registered, and it defaults to ``True`` because a file read by a loader is
+    normally one the caller (or ``declare_config``) registered first. Reading again
+    on purpose is :func:`reload`'s job.
+
+    What a read guarantees about spelling, and what it does not:
+
+    - one node, one path: a declaration may use either spelling of the root
+      (``("DEFAULT", "x")`` and ``("x",)`` are one row, see
+      :func:`albuswall.configue.types.fold_root`);
+    - **not** which of two duplicate entries survives. The value that wins is
+      whatever the reader did with the duplicates (INI keeps the last one it met);
+      that is the reader's leniency, not a contract. A config that depends on
+      repeating a key is out of scope — spell distinct paths instead.
+    """
+    key = _file_of(source, file)
+    if is_file_loaded(namespace, key):
+        _log.info(
+            "%s: already loaded into namespace %r; left alone (use reload() to "
+            "read it again)",
+            key, namespace.id,
+        )
+        return 0
+    return _apply_load(
+        namespace,
+        source,
+        format=format,
+        file=file,
+        annotation=annotation,
+        default=default,
+        auto_register=auto_register,
+        force_file=force_file,
+        is_leaf=is_leaf,
+    )
+
+
+def reload(
+    namespace: Namespace,
+    source: Source,
+    *,
+    format: Optional[str] = None,
+    file: Optional[str] = None,
+    annotation: Any = None,
+    default: Any = _MISSING,
+    auto_register: bool = True,
+    force_file: bool = True,
+    is_leaf: Optional[LeafPredicate] = None,
+) -> int:
+    """Read one config file *again*, overwriting what the tables hold.
+
+    :func:`_apply_load` entered **past** the guard, so a file that changed on disk
+    (or grew new declarations) is picked up; a file never loaded is simply loaded.
+    Rows end ``loaded=True, dirty=False``, like any read, and the spelling rules
+    and their limits are :func:`load`'s.
+
+    A re-read applies only the file's own content: a row that vanished from the
+    file keeps its old value and its ``loaded`` flag. Nothing guesses "this key was
+    removed".
+    """
+    return _apply_load(
+        namespace,
+        source,
+        format=format,
+        file=file,
+        annotation=annotation,
+        default=default,
+        auto_register=auto_register,
+        force_file=force_file,
+        is_leaf=is_leaf,
+    )
+
+
+def _apply_load(
+    namespace: Namespace,
+    source: Source,
+    *,
+    format: Optional[str] = None,
+    file: Optional[str] = None,
+    annotation: Any = None,
+    default: Any = _MISSING,
+    auto_register: bool = True,
+    force_file: bool = True,
+    is_leaf: Optional[LeafPredicate] = None,
+) -> int:
+    """The read itself, without the already-loaded guard.
+
+    Values are written verbatim — INI yields str, JSON native types — and
+    resolution happens on *read* (:func:`albuswall.configue.registry.get_value`),
+    so a loader never has to know the declared type. ``Include`` events are
+    resolved by the expander before anything is written.
+
+    Expansion stops at the **declared leaves** of the file: a path the item table
+    holds as one value gets the whole subtree, so ``db: dict`` turns a JSON object
+    or an INI section into one dict row. Only the *structure* is unified — what is
+    stored is exactly what the reader wrote.
+
+    A path source becomes its full path through :func:`resolve_path`; the file
+    *key* stays ``file or str(source)`` untouched, and is base-free on purpose, so
+    this call recomputes the path from the two bases instead of trusting a frozen
+    one.
+
+    Every leaf is written through ``registry._write_loaded``, i.e. the row ends
+    clean. The file itself is marked loaded at the very end — after the leaves, so a
+    read that failed halfway is not remembered as done, and even a read that applied
+    nothing is recorded.
+    """
+    resolved = resolve_source(namespace, source)
+    fmt = (format or _detect_format(resolved)).lower()
+    spec = _spec_of(fmt)
+    file_path = _file_of(source, file)
+    ann = annotation if annotation is not None else spec.annotation
+
+    # Taken *before* the first write: the rows this load registers must not move
+    # the boundary they are read through.
+    stop = _leaf_boundary(_leaf_test(namespace, file_path), is_leaf)
+    events = _events(spec, resolved, stop)
+    frow = register_file(namespace, file_path, force=force_file)
+
+    applied = 0
+    for event in events:
+        if not isinstance(event, Raw):        # collected before it is delivered
+            continue
+        for path, value in flatten(event.path, event.value, stop):
+            # The row stands for the file from here on: same key, no re-spelling.
+            if get_item(namespace, frow, path) is None:
+                if not auto_register:
+                    continue
+                register_item(
+                    namespace,
+                    ConfigItem(path=path, file=frow.path, annotation=ann, default=default),
+                )
+            _write_loaded(namespace, frow, path, value)
+            applied += 1
+
+    mark_file_loaded(namespace, frow)               # the reading happened
+    return applied
+
+
+def load_ini(namespace: Namespace, source: Source, **kwargs: Any) -> int:
+    kwargs["format"] = "ini"
+    return load(namespace, source, **kwargs)
+
+
+def load_json(namespace: Namespace, source: Source, **kwargs: Any) -> int:
+    kwargs["format"] = "json"
+    return load(namespace, source, **kwargs)
+
+
+def reload_ini(namespace: Namespace, source: Source, **kwargs: Any) -> int:
+    kwargs["format"] = "ini"
+    return reload(namespace, source, **kwargs)
+
+
+def reload_json(namespace: Namespace, source: Source, **kwargs: Any) -> int:
+    kwargs["format"] = "json"
+    return reload(namespace, source, **kwargs)

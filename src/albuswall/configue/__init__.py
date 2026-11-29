@@ -1,162 +1,462 @@
-#
-"""``configue`` —— 配置器（全部依赖注入的装配方式）。
+# configue: declarative config registry plus loaders.
 
-本包的组成：
+"""``import albuswall.configue`` imports no submodule; it only builds a name table
+(``_TABLE``) and resolves names lazily through PEP 562 ``__getattr__``.
 
-* ``registry``    —— 注册表：``ConfigFile`` / ``FileInfo`` / ``FieldInfo`` /
-  ``ClassInfo`` 这些数据结构、``NodeKey`` 寻址、全局表，以及 ``_ConfigSlot``
-  描述符；「当前配置器」通过 ``set_config_provider`` 注入，不 import 运行期；
-* 注册接口        —— ``reg()``（登记配置文件）、``@configclass``（登记配置类）、
-  ``field()``（字段元数据），外加只读的 ``classes_in`` / ``declarations`` /
-  ``registered_files`` 三个内省函数；字段的展示元数据（``label`` /
-  ``description`` / ``group`` / ``visibility`` / ``order``）只在声明层搬运，
-  渲染与 widget 推断归 presenter（``Visibility`` 是 ``visibility`` 的取值域）；
-* ``ports``       —— 协议层，只描述契约、不含实现：``ParserBackend``（格式
-  codec）、``ValueCodec``（文本 ⇄ typed 值）、``Serializer``（typed ⇄ 结构树）、
-  ``BackendRegistry``、``TextStore``（文件文本读写）、``DeclarationSource``
-  （声明表只读视图），外加 ``DELETE`` 与树类型别名；
-* ``coercion``    —— **包**：``IniValueCodec``（``ValueCodec`` 的默认实现）是
-  唯一对外名字，内部按层拆成 ``scalars`` / ``containers`` / ``unions`` /
-  ``json_io`` / ``text_safety`` / ``primitives`` / ``codec``（见该包 docstring）。
-  它取代了已删除的 ``utils/ini_parser.py``，且**只**经协议注入；
-* ``serializer``  —— ``DefaultSerializer``：typed 树 ⇄ 结构树的默认实现，
-  ``codec`` 由构造参数注入；
-* ``configue``    —— 运行期 ``Configue``：四个协作者（声明表 / 后端注册表 /
-  序列化器 / 文本存储）全部由构造参数注入，做「多文件按 order 合并 + 按声明
-  类型/默认值定型 + 键查询 + 脏标记落盘」，键空间是
-  ``NodeKey = (file,) + field_path``；
-* ``bootstrap``   —— **唯一装配点**，两阶段：``registry_config()`` 选默认实现
-  （INI/JSON codec、``IniValueCodec``、``DefaultSerializer``、``TextFileStore``）
-  并登记配置文件，``setup_config()`` 从容器取原料显式构造 ``Configue`` →
-  ``load()`` → ``bind()`` → 写 ``config`` / ``configue`` 两个容器键。
+That laziness is an **internal optimization, not a contract**: it keeps a bare
+import cheap, and the test suite pins its current shape, but no caller may depend
+on "no submodule is imported". Every package-wide sentinel lives in ``types``, and
+the lazy cache uses its own ``_resolved`` flag, so nothing needs importing up front
+today.
 
-**没有的**：``tree`` 三层视图、``schema`` 内省面、``unload()`` / ``reset()``、
-文件级 autosave 调度（``flush()`` 由调用方显式触发）。
+The value is fetched by ``_LazyExport``, a real descriptor, so it also works as a
+lazy class attribute::
+
+    class App:
+        DB = _LazyExport("albuswall.configue.registry", "DefaultNamespace")
+
+Module objects do not follow the descriptor protocol, so module-level names go
+through ``__getattr__``.
+
+Convention: adding or renaming a public name means touching ``_TABLE`` and
+``__all__`` (and ``_stub.pyi``, which the tests keep in sync).
 """
 
 from __future__ import annotations
 
-from .errors import (
-    ConfigAmbiguousKey,
-    ConfigClassNotRegistered,
-    ConfigDeclarationConflict,
-    ConfigError,
-    ConfigFileNotFound,
-    ConfigMissingError,
-    ConfigValidationError,
-)
-from .ports import (
-    DELETE,
-    BackendRegistry,
-    ConfigTree,
-    DeclarationSource,
-    DeleteType,
-    EditTree,
-    ParserBackend,
-    Schema,
-    Serializer,
-    TextStore,
-    ValueCodec,
-)
-from .registry import (
-    MISSING,
-    ROOT,
-    AutosavePolicy,
-    ClassInfo,
-    ConfigFile,
-    DeclarationRegistry,
-    Declarations,
-    FieldInfo,
-    FileInfo,
-    NodeKey,
-    Validator,
-    Visibility,
-    classes_in,
-    configclass,
-    current_config,
-    use_config,
-    declarations,
-    default_registry,
-    field,
-    fork_registry,
-    reg,
-    registered_files,
-    set_config_provider,
-)
-from .coercion import IniValueCodec
-from .strictness import DEFAULT_STRICTNESS, Strictness
-from .configue import Configue
-from .serializer import DefaultSerializer
-from .stages import (
-    CONFIG_SPEC_KEY,
-    ConfigAssembler,
-    ConfigSpec,
-    default_assembler,
-    registry_config,
-    setup_config,
-)
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:                        # static view only; never executed
+    from ._stub import (
+        DEFAULT_NAMESPACE_NAME,
+        MAIN_FILE,
+        NAMESPACE_MODIFIER_PREFIX,
+        MISSING,
+        ROOT,
+        CACHE_NAMESPACE_NAME,
+        CONFIG_FILE_NAME,
+        CONFIG_KEY,
+        CONFIG_SPEC_KEY,
+        CONFIGUE_KEY,
+        CircularReferenceError,
+        ConfigFile,
+        ConfigItem,
+        ConfigSpec,
+        Configue,
+        ConfigueError,
+        ConversionError,
+        DeclarationError,
+        DefaultNamespace,
+        FactoryError,
+        FileWriteError,
+        FieldSpec,
+        FormatNotWritableError,
+        FileAlreadyRegisteredError,
+        FileHasDependentItemsError,
+        FileNotRegisteredError,
+        FileRecord,
+        Include,
+        IniParseError,
+        InterpolationError,
+        ItemAlreadyRegisteredError,
+        ItemHasDependentItemsError,
+        ItemHasNoValueError,
+        ItemKey,
+        ItemNotRegisteredError,
+        ItemState,
+        LeafPredicate,
+        LoadErrorReporter,
+        Namespace,
+        Origin,
+        Raw,
+        ReaderError,
+        RedeclarationError,
+        ReferenceNotFoundError,
+        RegistryError,
+        ResolutionError,
+        Source,
+        NodeKey,
+        clear_dirty,
+        configclass,
+        convert,
+        current_nw_id,
+        field,
+        declare_config,
+        declared_leaves,
+        flush,
+        get_file,
+        get_item,
+        get_raw,
+        get_value,
+        interpolate,
+        is_dirty,
+        is_file_loaded,
+        is_loaded,
+        items_of,
+        iter_all,
+        iter_dirty,
+        iter_lines,
+        iter_unloaded,
+        known_paths,
+        load,
+        load_ini,
+        load_json,
+        mark_file_loaded,
+        new_namespace,
+        node_key,
+        read_text,
+        register_converter,
+        register_factory,
+        register_file,
+        register_item,
+        register_reader,
+        register_writer,
+        registry_config,
+        reload,
+        reload_ini,
+        reload_json,
+        resolve_path,
+        require_item,
+        require_value,
+        set_value,
+        setup_config,
+        state_namespace,
+        unregister_file,
+        unregister_item,
+        APP_AUTHOR,
+        APP_NAME,
+        BUILTIN_CONVERTERS,
+        PATH_BUILDERS,
+        STATE_NAMESPACE_NAME,
+        Writer,
+        WriterError,
+        as_base_dir,
+        base_dir_of,
+        resolve_source,
+        set_base_dir,
+    )
 
 __all__ = [
-    # 注册接口
-    "reg",
-    # 装配两阶段（registry → setup）+ 规格 / 装配器
+    # facade
+    "Configue",
+    "DEFAULT_NAMESPACE_NAME",
+    "NAMESPACE_MODIFIER_PREFIX",
+    "LoadErrorReporter",
+    # bootstrap: the application's own declarations
+    "declare_config",
+    "state_namespace",
+    "APP_NAME",
+    "APP_AUTHOR",
+    "CONFIG_FILE_NAME",
+    "PATH_BUILDERS",
+    "STATE_NAMESPACE_NAME",
+    "CACHE_NAMESPACE_NAME",
+    # bootstrap: the container wiring (two boot phases)
     "registry_config",
     "setup_config",
     "ConfigSpec",
-    "ConfigAssembler",
-    "default_assembler",
+    "CONFIG_KEY",
+    "CONFIGUE_KEY",
     "CONFIG_SPEC_KEY",
+    # decorator / field declaration
     "configclass",
     "field",
-    # 内省（只读）
-    "classes_in",
-    "declarations",
-    "registered_files",
-    # 声明表：默认实例 / 隔离副本 / 冻结快照
-    "DeclarationRegistry",
-    "Declarations",
-    "default_registry",
-    "fork_registry",
-    # 当前 Resolver 的显式绑定入口（装配层用；测试可嵌套自己的实例）
-    "use_config",
-    "set_config_provider",
-    "current_config",
-    # 运行期（四个协作者全部由 registry_config 注入容器后装配）
-    "Configue",
-    # 数据结构 / 类型
-    "NodeKey",
+    "FieldSpec",
+    # namespaces and table rows
+    "Namespace",
+    "DefaultNamespace",
+    "new_namespace",
+    "current_nw_id",
+    "ConfigItem",
+    "FileRecord",
+    "ItemState",
+    # files table
+    "register_file",
+    "unregister_file",
+    "get_file",
+    # items table
+    "register_item",
+    "get_item",
+    "unregister_item",
+    "require_item",
+    "items_of",
+    # runtime value / load flag / write-back change set
+    "get_value",
+    "get_raw",
+    "require_value",
+    "set_value",
+    "is_file_loaded",
+    "is_loaded",
+    "is_dirty",
+    "mark_file_loaded",
+    "iter_dirty",
+    "clear_dirty",
+    # bulk reads / leaf test
+    "iter_all",
+    "iter_unloaded",
+    "known_paths",
+    "declared_leaves",
+    # loaders
+    "load",
+    "load_ini",
+    "load_json",
+    "register_reader",
+    # writers: the change set back to the file
+    "flush",
+    "register_writer",
+    "Writer",
+    "reload",
+    "reload_ini",
+    "reload_json",
+    # the one path resolver: key -> full path (three base truths)
+    "resolve_path",
+    "resolve_source",
+    # the base dir every relative source is read through
+    "as_base_dir",
+    "base_dir_of",
+    "set_base_dir",
+    # value resolution: interpolate, then convert
+    "interpolate",
+    "convert",
+    "register_converter",
+    "register_factory",
+    "BUILTIN_CONVERTERS",
+    # reader protocol, for plugin readers
+    "Raw",
+    "Include",
+    "Origin",
+    "read_text",
+    "iter_lines",
+    "node_key",
+    # errors
+    "ConfigueError",
+    "DeclarationError",
+    "RedeclarationError",
+    "RegistryError",
+    "ReaderError",
+    "IniParseError",
+    "ItemNotRegisteredError",
+    "FileNotRegisteredError",
+    "FileAlreadyRegisteredError",
+    "ItemAlreadyRegisteredError",
+    "FileHasDependentItemsError",
+    "ItemHasDependentItemsError",
+    "ItemHasNoValueError",
+    "ResolutionError",
+    "InterpolationError",
+    "ReferenceNotFoundError",
+    "CircularReferenceError",
+    "ConversionError",
+    "FactoryError",
+    "WriterError",
+    "FileWriteError",
+    "FormatNotWritableError",
+    # types and sentinel
     "ConfigFile",
-    "AutosavePolicy",
-    "Visibility",
-    "Validator",
-    "FileInfo",
-    "FieldInfo",
-    "ClassInfo",
+    "NodeKey",
+    "ItemKey",
+    "Source",
+    "LeafPredicate",
     "ROOT",
+    "MAIN_FILE",
     "MISSING",
-    # 协议（后端 / 类型转换 / 序列化 / 文本存储 / 声明表）
-    "BackendRegistry",
-    "ParserBackend",
-    "ValueCodec",
-    "Serializer",
-    "TextStore",
-    "DeclarationSource",
-    "ConfigTree",
-    "EditTree",
-    "Schema",
-    "DELETE",
-    "DeleteType",
-    "DefaultSerializer",
-    "IniValueCodec",
-    # 读方向的容错策略（Step 4）
-    "Strictness",
-    "DEFAULT_STRICTNESS",
-    # 异常
-    "ConfigError",
-    "ConfigFileNotFound",
-    "ConfigClassNotRegistered",
-    "ConfigDeclarationConflict",
-    "ConfigMissingError",
-    "ConfigValidationError",
-    "ConfigAmbiguousKey",
 ]
+
+#: public name -> (submodule, attribute); attribute None means the submodule itself.
+_TABLE: dict[str, tuple[str, str | None]] = {
+    # ── submodules, lazily exposed so ``albuswall.configue.xxx`` keeps working ──
+    "types": ("types", None),
+    "models": ("models", None),
+    "registry": ("registry", None),      # tables: the module that owns them
+    "loader": ("loader", None),
+    "writer": ("writer", None),
+    "decorator": ("decorator", None),
+    "resolver": ("resolver", None),
+    "exceptions": ("exceptions", None),
+    "configue": ("configue", None),
+    "bootstrap": ("bootstrap", None),
+    # ── types ──
+    "ConfigFile": ("types", "ConfigFile"),
+    "NodeKey": ("types", "NodeKey"),
+    "ItemKey": ("types", "ItemKey"),
+    "Source": ("types", "Source"),
+    "LeafPredicate": ("types", "LeafPredicate"),
+    "ROOT": ("types", "ROOT"),
+    "MAIN_FILE": ("types", "MAIN_FILE"),
+    "MISSING": ("types", "MISSING"),
+    "node_key": ("types", "node_key"),
+    # ── plugin reader protocol and helpers ──
+    "Raw": ("_reader.events", "Raw"),
+    "Include": ("_reader.events", "Include"),
+    "Origin": ("_reader.events", "Origin"),
+    "read_text": ("_reader.source", "read_text"),
+    "iter_lines": ("_reader.source", "iter_lines"),
+    # ── exceptions ──
+    "ConfigueError": ("exceptions", "ConfigueError"),
+    "DeclarationError": ("exceptions", "DeclarationError"),
+    "RedeclarationError": ("exceptions", "RedeclarationError"),
+    "RegistryError": ("exceptions", "RegistryError"),
+    "ReaderError": ("exceptions", "ReaderError"),
+    "IniParseError": ("exceptions", "IniParseError"),
+    "ItemNotRegisteredError": ("exceptions", "ItemNotRegisteredError"),
+    "FileNotRegisteredError": ("exceptions", "FileNotRegisteredError"),
+    "FileAlreadyRegisteredError": ("exceptions", "FileAlreadyRegisteredError"),
+    "ItemAlreadyRegisteredError": ("exceptions", "ItemAlreadyRegisteredError"),
+    "FileHasDependentItemsError": ("exceptions", "FileHasDependentItemsError"),
+    "ItemHasDependentItemsError": ("exceptions", "ItemHasDependentItemsError"),
+    "ItemHasNoValueError": ("exceptions", "ItemHasNoValueError"),
+    "ResolutionError": ("exceptions", "ResolutionError"),
+    "InterpolationError": ("exceptions", "InterpolationError"),
+    "ReferenceNotFoundError": ("exceptions", "ReferenceNotFoundError"),
+    "CircularReferenceError": ("exceptions", "CircularReferenceError"),
+    "ConversionError": ("exceptions", "ConversionError"),
+    "FactoryError": ("exceptions", "FactoryError"),
+    "WriterError": ("exceptions", "WriterError"),
+    "FileWriteError": ("exceptions", "FileWriteError"),
+    "FormatNotWritableError": ("exceptions", "FormatNotWritableError"),
+    # ── models ──
+    "ConfigItem": ("models", "ConfigItem"),
+    "FileRecord": ("models", "FileRecord"),
+    "ItemState": ("models", "ItemState"),
+    "FieldSpec": ("models", "FieldSpec"),
+    "Namespace": ("models", "Namespace"),
+    "field": ("models", "field"),
+    # ── decorator ──
+    "configclass": ("decorator", "configclass"),
+    # ── registry: namespaces ──
+    "DefaultNamespace": ("registry", "DefaultNamespace"),
+    "new_namespace": ("registry", "new_namespace"),
+    "current_nw_id": ("registry", "current_nw_id"),
+    # ── registry: files table ──
+    "register_file": ("registry", "register_file"),
+    "unregister_file": ("registry", "unregister_file"),
+    "get_file": ("registry", "get_file"),
+    # ── registry: items table ──
+    "register_item": ("registry", "register_item"),
+    "get_item": ("registry", "get_item"),
+    "unregister_item": ("registry", "unregister_item"),
+    "require_item": ("registry", "require_item"),
+    "items_of": ("registry", "items_of"),
+    # ── registry: runtime value / state ──
+    "get_value": ("registry", "get_value"),
+    "get_raw": ("registry", "get_raw"),
+    "require_value": ("registry", "require_value"),
+    "set_value": ("registry", "set_value"),
+    "is_file_loaded": ("registry", "is_file_loaded"),
+    "is_loaded": ("registry", "is_loaded"),
+    "is_dirty": ("registry", "is_dirty"),
+    "mark_file_loaded": ("registry", "mark_file_loaded"),
+    "iter_dirty": ("registry", "iter_dirty"),
+    "clear_dirty": ("registry", "clear_dirty"),
+    # ── registry: bulk reads / leaf test ──
+    "iter_all": ("registry", "iter_all"),
+    "iter_unloaded": ("registry", "iter_unloaded"),
+    "known_paths": ("registry", "known_paths"),
+    "declared_leaves": ("registry", "declared_leaves"),
+    # ── loader ──
+    "load": ("loader", "load"),
+    "load_ini": ("loader", "load_ini"),
+    "load_json": ("loader", "load_json"),
+    "register_reader": ("loader", "register_reader"),
+    # ── writer ──
+    "flush": ("writer", "flush"),
+    "register_writer": ("writer", "register_writer"),
+    "Writer": ("writer", "Writer"),
+    "reload": ("loader", "reload"),
+    "reload_ini": ("loader", "reload_ini"),
+    "reload_json": ("loader", "reload_json"),
+    "resolve_path": ("loader", "resolve_path"),
+    "resolve_source": ("loader", "resolve_source"),
+    # ── loader: the base dir of every relative source ──
+    "as_base_dir": ("loader", "as_base_dir"),
+    "base_dir_of": ("loader", "base_dir_of"),
+    "set_base_dir": ("loader", "set_base_dir"),
+    # ── facade ──
+    "Configue": ("configue", "Configue"),
+    "DEFAULT_NAMESPACE_NAME": ("configue", "DEFAULT_NAMESPACE_NAME"),
+    "NAMESPACE_MODIFIER_PREFIX": ("configue", "NAMESPACE_MODIFIER_PREFIX"),
+    "LoadErrorReporter": ("configue", "LoadErrorReporter"),
+    # ── bootstrap: the application's own declarations ──
+    "declare_config": ("bootstrap", "declare_config"),
+    "state_namespace": ("bootstrap", "state_namespace"),
+    "APP_NAME": ("bootstrap", "APP_NAME"),
+    "APP_AUTHOR": ("bootstrap", "APP_AUTHOR"),
+    "CONFIG_FILE_NAME": ("bootstrap", "CONFIG_FILE_NAME"),
+    "PATH_BUILDERS": ("bootstrap", "PATH_BUILDERS"),
+    "STATE_NAMESPACE_NAME": ("bootstrap", "STATE_NAMESPACE_NAME"),
+    "CACHE_NAMESPACE_NAME": ("bootstrap", "CACHE_NAMESPACE_NAME"),
+    # ── bootstrap: the container wiring (two boot phases) ──
+    "registry_config": ("bootstrap", "registry_config"),
+    "setup_config": ("bootstrap", "setup_config"),
+    "ConfigSpec": ("bootstrap", "ConfigSpec"),
+    "CONFIG_KEY": ("bootstrap", "CONFIG_KEY"),
+    "CONFIGUE_KEY": ("bootstrap", "CONFIGUE_KEY"),
+    "CONFIG_SPEC_KEY": ("bootstrap", "CONFIG_SPEC_KEY"),
+    # ── resolver: interpolate, then convert ──
+    "interpolate": ("resolver", "interpolate"),
+    "convert": ("resolver", "convert"),
+    "register_converter": ("resolver", "register_converter"),
+    "register_factory": ("resolver", "register_factory"),
+    "BUILTIN_CONVERTERS": ("resolver", "BUILTIN_CONVERTERS"),
+}
+
+
+class _LazyExport:
+    """Lazy export: import on first ``__get__`` / :meth:`resolve`, then cache.
+
+    Module access goes through PEP 562 ``__getattr__`` (modules are not
+    descriptors); ``__get__`` keeps it usable inside a class body::
+
+        class App:
+            DB = _LazyExport("albuswall.configue.registry", "DefaultNamespace")
+    """
+
+    __slots__ = ("_module", "_attr", "_value", "_resolved")
+
+    def __init__(self, module: str, attr: str | None = None) -> None:
+        self._module = module
+        self._attr = attr
+        # The ``_resolved`` flag *is* the "unresolved" marker, so ``_value`` is
+        # never read before it flips and no shared sentinel is needed — a sentinel
+        # would live in ``types``, i.e. it would import a submodule up front.
+        self._value: Any = None
+        self._resolved = False
+
+    def resolve(self) -> Any:
+        """Target object; the import happens once."""
+        if not self._resolved:
+            module = importlib.import_module(self._module)
+            self._value = module if self._attr is None else getattr(module, self._attr)
+            self._resolved = True
+        return self._value
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Any:
+        return self.resolve()
+
+    def __repr__(self) -> str:
+        target = self._module if self._attr is None else f"{self._module}.{self._attr}"
+        return f"<lazy export {target!r}>"
+
+
+#: name -> lazy export; building this table imports nothing.
+_LAZY: dict[str, _LazyExport] = {
+    name: _LazyExport(f"{__name__}.{module}", attr)
+    for name, (module, attr) in _TABLE.items()
+}
+
+
+def __getattr__(name: str) -> Any:
+    """PEP 562 fallback: resolve a name, then cache it in globals()."""
+    try:
+        lazy = _LAZY[name]
+    except KeyError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    value = lazy.resolve()
+    globals()[name] = value          # cached: later access skips __getattr__
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_TABLE))
+

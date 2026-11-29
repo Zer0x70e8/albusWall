@@ -89,7 +89,19 @@ include = [
 
 # tool
 [tool.pytest.ini_options]
+# Two orthogonal test dimensions (see the root conftest.py):
+#   scope: project level `tests/` vs subpackage level `tests/<pkg>/`
+#   layer: bootstrap (facade smoke) vs full (everything)
+#   pytest                             -> project smoke (tests/ top level only)
+#   pytest -m bootstrap                -> whole-project smoke, subpackages too
+#   pytest -m full                     -> everything, subpackages included
+#   pytest tests/test_configue -m full -> subpackage, everything
 testpaths = ["tests"]
+python_files = ["test_*.py"]
+markers = [
+    "bootstrap: facade smoke layer: setup_config + the main configclass flow (the default)",
+    "full: the complete suite; bootstrap tests carry this marker too",
+]
 
 [tool.pyright]
 typeCheckingMode = "strict"
