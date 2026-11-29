@@ -133,7 +133,13 @@ class JsonBackend:
     def parse_text(self, text: str) -> dict[str, Any]:
         return parse_text(text)
 
-    def render_text(self, tree: Mapping[str, Any]) -> str:
+    def render_text(
+            self,
+            tree: Mapping[str, Any],
+            *,
+            original: str | None = None,
+    ) -> str:
+        """``original`` 被接受但忽略：JSON 没有注释 / 排版可保留。"""
         return render_text(tree)
 
     def resolve(self, base: Path) -> Path:

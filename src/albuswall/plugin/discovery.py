@@ -3,7 +3,7 @@
 
 三个来源都只做一件事：**把模块 import 进来**。真正的注册动作是 import 的
 副作用——模块顶层的 ``@plugin`` 装饰器会把插件对象塞进
-:data:`albuswall.core.plugins._pending`。因此本模块不返回插件列表，收集结果
+:data:`albuswall1.core.plugins._pending`。因此本模块不返回插件列表，收集结果
 走 ``PluginManager.load_pending()``（或 ``load_builtin`` / ``load_entry_points``
 / ``load_directory`` 这些发现入口）。
 
@@ -34,7 +34,7 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 #: ``pyproject.toml`` 里第三方插件使用的 entry point 组名。
-ENTRY_POINT_GROUP = "albuswall.plugins"
+ENTRY_POINT_GROUP = "albuswall1.plugins"
 
 
 def discover_package(package: str) -> None:
@@ -65,8 +65,8 @@ def discover_entry_points(group: str = ENTRY_POINT_GROUP) -> None:
 
     在 ``pyproject.toml`` 里这样声明::
 
-        [project.entry-points."albuswall.plugins"]
-        foo = "albuswall_foo"
+        [project.entry-points."albuswall1.plugins"]
+        foo = "albuswall1_foo"
 
     target 可以是模块（import 即触发模块内的 ``@plugin``），也可以是 callable
     （显式调用一次，由它自己完成声明）。
@@ -104,7 +104,7 @@ def discover_entry_points(group: str = ENTRY_POINT_GROUP) -> None:
 
 def discover_directory(
         path: Path | None,
-        prefix: str = "_albuswall_user_plugin",
+        prefix: str = "_albuswall1_user_plugin",
 ) -> None:
     """用户脚本：扫描目录下的 ``.py`` 并 import。
 

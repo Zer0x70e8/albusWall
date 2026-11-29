@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from albuswall.infrastructure.platform import system
 from albuswall.log import getLogger
 
 _logger = getLogger(__name__)
@@ -94,11 +95,20 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_dir(path: Path) -> None:
-    """把目录项刷到盘上，best-effort：不支持就当作成功。"""
+    """把目录项刷到盘上，best-effort：不支持就当作成功。
+
+    Windows 上目录根本打不开（``os.open`` 对目录报 ``EACCES``），所以先按
+    平台判定直接跳过——不去制造一个「打开失败再吞掉」的异常。判定统一走
+    ``infrastructure.platform.system``，不在这里另写一份 ``sys.platform``。
+    """
+    if not system.is_posix():
+        _logger.debug("skip directory fsync for %s: unsupported on %s",
+                      path, system.current())
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         fd = os.open(path, flags)
-    except OSError as exc:  # Windows 不支持打开目录
+    except OSError as exc:  # 权限 / 不支持 O_DIRECTORY 的旧内核
         _logger.debug("skip directory fsync for %s: %s", path, exc)
         return
     try:

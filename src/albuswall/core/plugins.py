@@ -23,11 +23,11 @@
   个插件的 setup 耗时，超过 ``setup_slow_threshold_ms`` 打 warning。
 * **工厂签名统一**为 ``Callable[[Container], Any]``：永远收容器，不看
   ``_wants_container`` 的形参判断。所以 ``@plugin`` 工厂的形参名无所谓。
-* **容器 last-wins**（后注册覆盖先注册）由 :class:`~albuswall.core.container.
+* **容器 last-wins**（后注册覆盖先注册）由 :class:`~albuswall1.core.container.
   Container` 自己的语义决定，本模块不引入 ``override`` 之类的新参数。
 
-顶层 import 限制：不允许 import ``albuswall.core.application``（运行期会成环）、
-``albuswall.log.bootstrap`` / ``albuswall.configue``（会拉入 configue + core）。
+顶层 import 限制：不允许 import ``albuswall1.core.application``（运行期会成环）、
+``albuswall1.log`` / ``albuswall1.configue``（会拉入 configue + core）。
 发现层在方法体里延迟 import，避免 import 期副作用。
 """
 
@@ -70,14 +70,14 @@ __all__ = [
 logger = logging.getLogger(__package__)
 
 #: 第三方插件在 ``pyproject.toml`` 里声明的 entry point 组名。
-ENTRY_POINT_GROUP = "albuswall.plugins"
+ENTRY_POINT_GROUP = "albuswall1.plugins"
 
 #: ``@plugin`` 工厂：永远接收依赖容器。
 PluginFactory = Callable[[Container], Any]
 
-#: 插件 logger 的命名空间前缀：``albuswall.plugins.<插件名>``。
+#: 插件 logger 的命名空间前缀：``albuswall1.plugins.<插件名>``。
 _PLUGIN_LOGGER_ROOT = (
-    f"{(__package__ or 'albuswall.core').rsplit('.', 1)[0]}.plugins"
+    f"{(__package__ or 'albuswall1.core').rsplit('.', 1)[0]}.plugins"
 )
 
 
@@ -411,7 +411,7 @@ class PluginContext:
 
     @property
     def log(self) -> logging.Logger:
-        """本插件的 logger（命名空间 ``albuswall.plugins.<name>``）。"""
+        """本插件的 logger（命名空间 ``albuswall1.plugins.<name>``）。"""
         return logging.getLogger(f"{_PLUGIN_LOGGER_ROOT}.{self.name}")
 
     # ---------------- 回滚 ----------------
@@ -479,7 +479,7 @@ def _wrap_hook(event: str, fn: SimpleHook) -> Callable[..., Any]:
 
 
 def _as_hook_name(event: str) -> HookNames:
-    """把 ``str`` 收窄成 :data:`~albuswall.core.types.HookNames`。
+    """把 ``str`` 收窄成 :data:`~albuswall1.core.types.HookNames`。
 
     不做白名单校验：``hooks_map`` 是 dict，未知事件名会以 ``KeyError`` 暴露，
     这比在这里维护第二份事件列表更不容易漂移。

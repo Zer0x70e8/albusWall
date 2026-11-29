@@ -11,25 +11,29 @@ argv into an IPC request, ships it, and renders the reply.
     argv ──► 硬编码: version / help / -h / --help
          ──► 解析:    method + args + kwargs  ──►  IPC  ──►  echo
 
-参数解析规则（客户端）：
-    value           -> args.append(typed(value))
-    --key=value     -> kwargs[key] = typed(value)
-    --key           -> kwargs[key] = True
+参数解析规则**只有一份**，在 :mod:`albuswall1.command.argv`（POSIX sh
+切词 + Python 字面量取值）：
+
+    value           -> args.append(literal(value))
+    --key=value     -> kwargs[key] = literal(value)
+    --key a b c     -> kwargs[key] = 0 个 → True / 1 个 → 该值 / 多个 → 列表
+    -x / -xyz       -> 同 --key（不做短选项聚合）
     --no-key        -> kwargs[key] = False
     --              -> 之后全部按位置参数处理
+    负数 -1 / -2.5  -> 位置参数（不当选项）
 
-typed() 优先 ast.literal_eval（支持 True/False/None/数字/容器），
-失败则保留原始字符串。业务命令注册表在服务端，客户端不做校验。
+literal() 是 ``ast.literal_eval``：True/False/None/数字/容器都能写，
+失败则保留原始字符串。业务命令注册表在服务端，客户端不做 schema 校验。
 """
 
 from __future__ import annotations
 
-import ast
 import json
 import sys
-from typing import Any
 
 import albuswall
+from albuswall.command.argv import ArgvError, parse_argv
+from albuswall.core.exit_codes import ExitCode
 from albuswall.infrastructure.ipc import (
     PROTOCOL_VERSION,
     IpcClient,
@@ -52,42 +56,15 @@ _DEFAULT_TIMEOUT = 3.0
 
 # ---- 参数解析 ----
 
-def _typed(raw: str) -> Any:
-    """把字符串还原成 Python 值；失败则保留原始字符串。"""
-    if raw == "":
-        return ""
-    try:
-        return ast.literal_eval(raw)
-    except (ValueError, SyntaxError):
-        return raw
-
-
 def parse_cli_args(tokens: list[str]) -> tuple[list, dict]:
-    """把 Unix 风格 token 解析为 (positional_args, keyword_args)。"""
-    args: list = []
-    kwargs: dict = {}
-    end_of_flags = False
+    """``argv``（不含命令名）→ ``(args, kwargs)``。
 
-    for tok in tokens:
-        if end_of_flags:
-            args.append(_typed(tok))
-            continue
-        if tok == "--":
-            end_of_flags = True
-            continue
-        if tok.startswith("--") and len(tok) > 2:
-            body = tok[2:]
-            if "=" in body:
-                key, _, raw = body.partition("=")
-                kwargs[key] = _typed(raw)
-            elif body.startswith("no-") and len(body) > 3:
-                kwargs[body[3:]] = False
-            else:
-                kwargs[body] = True
-        else:
-            args.append(_typed(tok))
-
-    return args, kwargs
+    :func:`albuswall1.command.argv.parse_argv` 的薄包装：命令名占位后再拆出
+    ``args/kwargs``，给「只要 params」的调用点用。规则本身不在本文件，
+    改标准请改 ``command/argv.py``。
+    """
+    parsed = parse_argv(["", *tokens])
+    return parsed.args, parsed.kwargs
 
 
 # ---- 入口 ----
@@ -96,9 +73,9 @@ def run_cli(argv: list[str]) -> int:
     """入口：version / help 特殊处理，其余 argv 解析后转发。"""
     # 必须在**这里**重新绑定 ``_log``，不能只靠模块级那一次 ``getLogger``：
     #
-    # * 走 ``python -m albuswall.cli`` 时本文件是以 ``__main__`` 执行的，
+    # * 走 ``python -m albuswall1.cli`` 时本文件是以 ``__main__`` 执行的，
     #   模块级 ``_log`` 的名字因此是 ``"__main__"``，而 ``setup_cli_logging()``
-    #   配置的是 ``"albuswall.cli"`` —— 不重绑，``_log.info`` 全被 root 的
+    #   配置的是 ``"albuswall1.cli"`` —— 不重绑，``_log.info`` 全被 root 的
     #   WARNING 挡掉，CLI 会「退出码 0 但一个字都不打印」。
     # * 走 ``albusctl`` 控制台脚本时名字才对得上，重绑也无害（幂等）。
     global _log
@@ -106,7 +83,7 @@ def run_cli(argv: list[str]) -> int:
 
     # ``--cli`` 是"强制走客户端"的开关（``entrypoint._CLIENT_FLAGS``）：它只
     # 影响 entrypoint 的分支判断，不该被当成命令名。剥掉它，否则
-    # ``albuswall --cli task stats`` 会去找一条叫 ``--cli`` 的命令。
+    # ``albuswall1 --cli task stats`` 会去找一条叫 ``--cli`` 的命令。
     argv = [tok for tok in argv if tok != "--cli"]
 
     if not argv or argv[0] in _HELP_FLAGS:
@@ -121,16 +98,26 @@ def run_cli(argv: list[str]) -> int:
         )
         return 0
 
-    args, kwargs = parse_cli_args(argv[1:])
-    return _run_call(argv[0], args, kwargs)
+    try:
+        parsed = parse_argv(argv)
+    except ArgvError as e:
+        _log.error("参数解析失败: %s", e)
+        return int(ExitCode.USAGE_ERROR)
+
+    assert parsed.cmd is not None  # argv 非空，parse_argv 必然给出 cmd
+    return _run_call(parsed.cmd, parsed.args, parsed.kwargs)
 
 
 # ---- 执行 ----
 
 def _run_help(rest: list[str]) -> int:
     """向主实例要命令列表；拿不到就退回基础用法。"""
-    args, kwargs = parse_cli_args(rest)
-    params = {"args": args, "kwargs": kwargs}
+    try:
+        parsed = parse_argv(["", *rest])  # 命令名占位，只要 params
+    except ArgvError as e:
+        _log.error("参数解析失败: %s", e)
+        return int(ExitCode.USAGE_ERROR)
+    params = parsed.params()
 
     try:
         with IpcClient(timeout=1.5) as c:
@@ -191,7 +178,7 @@ def _run_call(method: str, args: list, kwargs: dict) -> int:
 
 def _basic_help() -> str:
     return "\n".join([
-        "用法: albuswall <command> [args...] [--key=value ...]",
+        "用法: albuswall1 <command> [args...] [--key=value ...]",
         "",
         f"  {'version':<10} 协议版本",
         f"  {'ping':<10} 检查连接",

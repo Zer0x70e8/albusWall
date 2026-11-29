@@ -22,11 +22,19 @@
     两个 codec 的落盘形态不一样：INI 只认 ``str``，JSON 认原生类型。所以形态
     转换必须知道目标，构造函数里的 ``native`` 就是这件事：
 
-    * ``DefaultSerializer()`` → 文本叶子（INI）；
-    * ``DefaultSerializer(native=True)`` → ``bool`` / ``None`` / 数字 / 容器
-      原样保留（JSON）。
+    * ``DefaultSerializer(codec)`` → 文本叶子（INI）；
+    * ``DefaultSerializer(codec, native=True)`` → ``bool`` / ``None`` / 数字 /
+      容器原样保留（JSON）。
 
     两条路径共用同一套递归与错误处理，差别只在最后那一步标量转换。
+
+依赖注入
+========
+
+``codec``（``ports.ValueCodec``）是**构造参数**：本模块只按协议调用
+``to_typed`` / ``coerce_native`` / ``to_text``，不 import 任何具体转换实现
+（``configue.coercion`` 只是装配层选的那个默认实现）。测试 / 其它场景可以
+注入自己的 codec，序列化器行为随之改变，无需改动本文件。
 """
 
 from __future__ import annotations
@@ -35,10 +43,12 @@ from collections.abc import Mapping
 from copy import deepcopy
 from enum import Enum
 from pathlib import Path
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, get_args
 
 from .errors import ConfigError
-from .utils.ini_parser import _convert, _convert_dict_item, _deconvert
+
+if TYPE_CHECKING:  # 只做注解：codec 是注入进来的
+    from .ports import ValueCodec
 
 __all__ = ["DefaultSerializer"]
 
@@ -51,13 +61,30 @@ _CONTAINERS = (list, tuple, set, frozenset, dict)
 
 
 class DefaultSerializer:
-    """默认的类型 ⇄ 形态转换器（见模块 docstring）。"""
+    """默认的类型 ⇄ 形态转换器（见模块 docstring）。
 
-    __slots__ = ("_native",)
+    ``codec`` 必须由调用方注入（协议 ``ports.ValueCodec``）：本类不选实现、
+    不读全局表。装配点见 ``configue.bootstrap.registry_config()``。
+    """
 
-    def __init__(self, *, native: bool = False) -> None:
+    __slots__ = ("_codec", "_native")
+
+    def __init__(self, codec: "ValueCodec", *, native: bool = False) -> None:
+        if codec is None:
+            raise ValueError(
+                "DefaultSerializer requires an injected ValueCodec "
+                "(e.g. `DefaultSerializer(IniValueCodec())`); it does not "
+                "pick a conversion implementation on its own"
+            )
+        #: 注入的类型转换实现（``ports.ValueCodec``）
+        self._codec = codec
         #: True → 叶子保留 JSON 原生类型；False → 叶子降成文本
         self._native = bool(native)
+
+    @property
+    def codec(self) -> "ValueCodec":
+        """被注入的类型转换实现（只读访问，便于内省 / 测试）。"""
+        return self._codec
 
     @property
     def native(self) -> bool:
@@ -65,7 +92,9 @@ class DefaultSerializer:
         return self._native
 
     def __repr__(self) -> str:
-        return f"DefaultSerializer(native={self._native})"
+        return (
+            f"DefaultSerializer(codec={self._codec!r}, native={self._native})"
+        )
 
     # ------------------------------------------------------------------
     # 读：结构树 → typed 树
@@ -85,7 +114,9 @@ class DefaultSerializer:
         """
         base = deepcopy(dict(defaults)) if defaults else {}
         merged = _merge(base, str_tree or {})
-        return _coerce_tree(merged, schema, defaults or {}, ())
+        return _coerce_tree(
+            merged, schema, defaults or {}, (), self._codec,
+        )
 
     # ------------------------------------------------------------------
     # 写：typed 树 → codec 可渲染树
@@ -98,7 +129,9 @@ class DefaultSerializer:
             schema: Mapping[tuple[str, ...], type] | None = None,
     ) -> dict[str, Any]:
         """typed 树 → 编辑树（``DELETE`` 透传）。"""
-        return _render_tree(typed_tree or {}, schema, (), self._native)
+        return _render_tree(
+            typed_tree or {}, schema, (), self._native, self._codec,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +195,7 @@ def _coerce_tree(
         schema: Mapping[tuple[str, ...], type] | None,
         defaults: Mapping[str, Any],
         path: tuple[str, ...],
+        codec: "ValueCodec",
 ) -> dict[str, Any]:
     """逐叶子转换；容器递归（每一层都造新 dict）。"""
     out: dict[str, Any] = {}
@@ -175,9 +209,12 @@ def _coerce_tree(
                 schema,
                 nested if isinstance(nested, Mapping) else {},
                 here,
+                codec,
             )
             continue
-        out[key] = _coerce_leaf(value, _leaf_type(here, schema, defaults, key))
+        out[key] = _coerce_leaf(
+            value, _leaf_type(here, schema, defaults, key), codec,
+        )
     return out
 
 
@@ -211,7 +248,7 @@ def _schema_lookup(
     return schema.get(".".join(path))
 
 
-def _coerce_leaf(value: Any, declared: type | None) -> Any:
+def _coerce_leaf(value: Any, declared: type | None, codec: "ValueCodec") -> Any:
     """按声明类型收敛一个叶子；无声明则「原生非 ``str`` 透传 > 保持原样」。"""
     if value is None or is_delete(value):
         return value
@@ -224,11 +261,11 @@ def _coerce_leaf(value: Any, declared: type | None) -> Any:
         if _isinstance_of(value, declared):
             return value
         try:
-            return _convert_dict_item(value, declared, None)
+            return codec.coerce_native(value, declared)
         except Exception:  # noqa: BLE001  转换不了就保持原样，让下游自己报
             return value
     try:
-        return _convert(value, declared)
+        return codec.to_typed(value, declared)
     except Exception as exc:  # noqa: BLE001  统一成配置层错误，带上叶子位置
         raise ConfigError(
             f"failed to convert {value!r} to {declared!r}: {exc}"
@@ -256,6 +293,7 @@ def _render_tree(
         schema: Mapping[tuple[str, ...], type] | None,
         path: tuple[str, ...],
         native: bool,
+        codec: "ValueCodec",
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in tree.items():
@@ -265,14 +303,19 @@ def _render_tree(
             out[key] = value
             continue
         if isinstance(value, Mapping):
-            out[key] = _render_tree(value, schema, here, native)
+            out[key] = _render_tree(value, schema, here, native, codec)
             continue
         declared = _schema_lookup(schema, here) if schema else None
-        out[key] = _render_leaf(value, declared, native)
+        out[key] = _render_leaf(value, declared, native, codec)
     return out
 
 
-def _render_leaf(value: Any, declared: type | None, native: bool) -> Any:
+def _render_leaf(
+        value: Any,
+        declared: type | None,
+        native: bool,
+        codec: "ValueCodec",
+) -> Any:
     """typed 叶子 → codec 落盘形态（文本 or JSON 原生）。"""
     if isinstance(value, str) and declared is None:
         return value
@@ -293,18 +336,22 @@ def _render_leaf(value: Any, declared: type | None, native: bool) -> Any:
             )
 
     if native:
-        return _to_native(value, declared)
-    return _to_text(value, declared)
+        return _to_native(value, declared, codec)
+    return _to_text(value, declared, codec)
 
 
-def _to_text(value: Any, declared: type | None) -> str:
-    """typed → INI 文本（与 ``_convert`` 对称）。"""
+def _to_text(value: Any, declared: type | None, codec: "ValueCodec") -> str:
+    """typed → INI 文本（与 ``ValueCodec.to_typed`` 对称）。"""
     if value is None:
         return ""
-    return _deconvert(value, declared)
+    return codec.to_text(value, declared)
 
 
-def _to_native(value: Any, declared: type | None) -> Any:
+def _to_native(
+        value: Any,
+        declared: type | None,
+        codec: "ValueCodec",
+) -> Any:
     """typed → JSON 原生结构（``None`` 是 ``null``，不是空串）。"""
     if value is None:
         return None
@@ -313,7 +360,7 @@ def _to_native(value: Any, declared: type | None) -> Any:
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, Enum):
-        return _to_native(value.value, None)
+        return _to_native(value.value, None, codec)
     to_ini = getattr(value, "to_ini", None)
     if callable(to_ini):
         return str(to_ini())
@@ -321,13 +368,16 @@ def _to_native(value: Any, declared: type | None) -> Any:
         items = sorted(value, key=str) if isinstance(value, (set, frozenset)) else list(value)
         args = get_args(declared) if declared is not None else ()
         item_type = args[0] if args else None
-        return [_to_native(item, item_type) for item in items]
+        return [_to_native(item, item_type, codec) for item in items]
     if isinstance(value, Mapping):
         args = get_args(declared) if declared is not None else ()
         value_type = args[1] if len(args) == 2 else None
-        return {str(k): _to_native(v, value_type) for k, v in value.items()}
+        return {
+            str(k): _to_native(v, value_type, codec)
+            for k, v in value.items()
+        }
     if declared is not None:
-        return _to_text(value, declared)
+        return _to_text(value, declared, codec)
     raise ConfigError(
         f"cannot serialize {type(value).__name__} ({value!r}) to JSON; "
         "register a custom serializer or implement to_ini()"

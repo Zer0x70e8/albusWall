@@ -20,13 +20,20 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Final
+
+# 只在文件末尾的「快照常量」里用到：应用名 / 发行者取自 platform.app.APP。
+from .app import APP
 
 __all__ = [
     "get_user_config_dir",
     "get_user_data_dir",
     "get_cache_dir",
     "get_temp_dir",
+    "CONFIG",
+    "DATA",
+    "CACHE",
+    "TEMP",
 ]
 
 
@@ -108,3 +115,28 @@ def _fallback_cache_dir(app_name: str, app_author: Optional[str] = None) -> Path
     # Linux: 跟随 XDG_CACHE_HOME，默认 ~/.cache
     base = os.environ.get("XDG_CACHE_HOME") or str(home / ".cache")
     return Path(base) / app_name
+
+
+# ---------------------------------------------------------------------------
+# 快照常量
+# ---------------------------------------------------------------------------
+# 上面四个函数的计算只依赖「应用名 / 发行者 + 进程启动时的环境」，一个进程里
+# 不会变；每次调用都重算一遍 `~` 展开、`platformdirs` 导入、`tempfile` 缓存，
+# 调用点多起来就是白花钱。这里在 import 期算一次存下来，用 ``paths.CONFIG``
+# 之类的短名字直接取——``paths`` 这个模块名已经把「这是路径」说清楚了，常量
+# 名不必再带 ``_DIR`` 后缀。
+#
+# ``TEMP`` 与 :func:`get_temp_dir` 的唯一区别：**不建目录**。import 期就往
+# ``/tmp`` 里 mkdir 属于不必要的副作用；值完全一样，真要目录存在再调函数。
+#
+# 注意这是快照：进程启动后再改 ``XDG_CONFIG_HOME`` 之类不会反映到这里（那是
+# 测试才做的事，用函数版本）。应用名 / 发行者取自
+# ``platform.app.APP``，不在这里另拼一份。
+
+_APP_NAME = APP.name
+_APP_AUTHOR = APP.author
+
+CONFIG: Final[Path] = get_user_config_dir(_APP_NAME, _APP_AUTHOR)
+DATA: Final[Path] = get_user_data_dir(_APP_NAME, _APP_AUTHOR)
+CACHE: Final[Path] = get_cache_dir(_APP_NAME, _APP_AUTHOR)
+TEMP: Final[Path] = Path(tempfile.gettempdir()) / _APP_NAME

@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from albuswall1.configue import (
+from albuswall.configue import (
     ConfigDeclarationConflict,
     ConfigFile,
     Configue,
@@ -36,9 +36,9 @@ from albuswall1.configue import (
     reg,
     registered_files,
 )
-from albuswall1.configue.errors import ConfigClassNotRegistered
-from albuswall1.configue.ports import BackendRegistry, DeclarationSource
-from albuswall1.configue.registry import _ConfigSlot
+from albuswall.configue.errors import ConfigClassNotRegistered
+from albuswall.configue.ports import BackendRegistry, DeclarationSource
+from albuswall.configue.registry import _ConfigSlot
 
 from ._fakes import FakeBackend, FakeSerializer, MissingTextStore
 

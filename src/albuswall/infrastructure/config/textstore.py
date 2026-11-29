@@ -38,6 +38,7 @@ __all__ = [
     "ConfigDocumentError",
     "ConfigEncodingError",
     "StaleDocumentError",
+    "TextFileStore",
     "read_document",
     "write_document",
     "fingerprint_of",
@@ -190,3 +191,35 @@ def write_document(doc: Document, text: str, *, check_stale: bool = True) -> Doc
         mode=st.st_mode & 0o7777,
         fingerprint=(st.st_mtime_ns, st.st_size),
     )
+
+
+class TextFileStore:
+    """``configue.ports.TextStore`` 的默认实现：把本模块的原语包成对象。
+
+    ``Configue`` 只按协议（``exists`` / ``read_text`` / ``write_text``）读写
+    配置文件，于是「编码 / BOM / 换行 / 权限 / 原子写 / 陈旧检测」全部留在
+    这一层。**协议实现在上层**（``configue.ports``），本类不 import 它——两边
+    的契约是结构化的，装配层（``configue.bootstrap``）负责把两者接起来。
+
+    无状态：每次调用都是一次独立的读 / 写，不缓存 ``Document``。
+    """
+
+    __slots__ = ()
+
+    def exists(self, path: Path) -> bool:
+        """文件是否已经存在（``read_text`` 对缺文件返回空串，两者要能区分）。"""
+        try:
+            return Path(path).is_file()
+        except OSError:  # 权限 / 坏链接：当作不存在，让上层按 optional 处理
+            return False
+
+    def read_text(self, path: Path) -> str:
+        """读全文（缺文件 → 空串，非 UTF-8 → ``ConfigEncodingError``）。"""
+        return read_document(path).text
+
+    def write_text(self, path: Path, text: str) -> None:
+        """整篇写回：先读一份快照再做陈旧检测，然后原子写。"""
+        write_document(read_document(path), text)
+
+    def __repr__(self) -> str:
+        return "TextFileStore()"

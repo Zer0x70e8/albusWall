@@ -1,74 +1,73 @@
 #
 """端点定位与 authkey 管理。
 
-端点位置（按系统用户隔离）：
-- Unix:    $XDG_RUNTIME_DIR/albuswall/ipc.sock
-           （回退 ~/.cache/albuswall/run-<uid>/ipc.sock）
-- Windows: \\\\.\\pipe\\albuswall-<user>
-authkey:   同目录 authkey 文件，0600。
+**这里不再有任何平台判断**：端点在哪、authkey 放哪、权限怎么收，全部来自
+``albuswall1.infrastructure.platform``（:class:`~.platform.endpoints.RuntimeLayout`
+与 :mod:`~.platform.secure`）。
+
+改之前本模块自己干这些事：``sys.platform == "win32"`` 分支、拼
+``%LOCALAPPDATA%``、拼 ``XDG_RUNTIME_DIR``、``~/.cache/<app>/run-<uid>``、
+手工清洗用户名、手写 ``os.open(..., 0o600)`` + ``O_EXCL`` 建 authkey。现在
+只剩「取端点 / 取密钥」两个薄包装，改平台约定只需改
+``platform/endpoints.py``。
+
+端点形态（由 :meth:`RuntimeLayout.endpoint` 决定）：
+
+- POSIX:   ``$XDG_RUNTIME_DIR/albuswall1/ipc.sock``
+           （无可用 ``XDG_RUNTIME_DIR`` 时 ``<XDG 缓存>/albuswall1/run-<uid>/ipc.sock``；
+           路径超出 ``AF_UNIX`` 上限时自动退到系统临时目录下的短路径）
+- Windows: ``\\\\.\\pipe\\albuswall1-ipc-<user>``
+
+authkey:    运行时目录下的 ``authkey`` 文件，0600。
 """
 from __future__ import annotations
 
-import os
-import sys
-import getpass
-import secrets
-import tempfile
 from pathlib import Path
 
-from ._constants import APP_NAME
+from albuswall.infrastructure.platform import endpoints, secure
+
+__all__ = ["AUTHKEY_NAME", "authkey_path", "get_authkey", "get_endpoint", "runtime_dir"]
+
+#: authkey 文件名（位于 :func:`runtime_dir` 下）
+AUTHKEY_NAME = "authkey"
 
 
-def _runtime_dir() -> Path:
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-        return Path(base) / APP_NAME
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        return Path(xdg) / APP_NAME
-    uid = os.getuid() if hasattr(os, "getuid") else "u"
-    return Path.home() / ".cache" / APP_NAME / f"run-{uid}"
+def runtime_dir() -> Path:
+    """本应用运行时目录（放套接字与 authkey）。"""
+    return endpoints.runtime_dir()
+
+
+def endpoint_info() -> endpoints.Endpoint:
+    """端点对象：带 ``kind``（套接字 / 管道）与 ``address``。"""
+    return endpoints.endpoint()
 
 
 def get_endpoint() -> str:
-    if sys.platform == "win32":
-        user = "".join(c for c in getpass.getuser() if c.isalnum() or c in "-_")
-        return rf"\\.\pipe\{APP_NAME}-{user}"
-    return str(_runtime_dir() / "ipc.sock")
+    """端点地址：套接字路径或 Windows 管道名。
+
+    返回 ``str``（而不是 :class:`~.platform.endpoints.Endpoint`）是为了让调用
+    方能原样递给 ``multiprocessing.connection.Listener`` / ``Client``。
+    """
+    return endpoint_info().address
 
 
-def _authkey_path() -> Path:
-    return _runtime_dir() / "authkey"
+def authkey_path() -> Path:
+    """authkey 文件路径（``<runtime>/authkey``）。"""
+    return runtime_dir() / AUTHKEY_NAME
 
 
 def get_authkey(create: bool = False) -> bytes | None:
-    """create=False 时缺失返回 None（probe 用）；create=True 时确保存在。"""
-    path = _authkey_path()
-    if path.exists():
-        try:
-            data = path.read_bytes().strip()
-        except OSError:
-            data = b""
-        if data:
-            return data
-        if not create:
-            return None
-    if not create:
-        return None
+    """读 authkey；``create=True`` 时确保存在。
 
-    _runtime_dir().mkdir(parents=True, exist_ok=True)
-    key = secrets.token_bytes(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return get_authkey(create=False)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(key)
-    except OSError:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        raise
-    return key
+    Args:
+        create: ``False``（客户端 / 探活用）缺失时返回 ``None``；``True``
+            （服务端）缺失时生成 32 字节随机密钥并以 0600 落盘，并发安全
+            （``O_EXCL``，撞车就复用对端刚建好的那一份）。
+
+    Returns:
+        密钥字节；``create=False`` 且不存在（或内容损坏）时 ``None``。
+    """
+    path = authkey_path()
+    if not create:
+        return secure.read_secret(path)
+    return secure.create_secret(path)

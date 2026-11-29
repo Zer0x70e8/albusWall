@@ -63,10 +63,10 @@ class HandlerModule(Protocol):
        ``Param.type`` **不参与运行时转换**：``Dispatcher._bind`` 只校验
        ``choices``，值原样交给 handler。类型由入口保证——CLI 侧是
        ``ast.literal_eval``；GUI / IPC 直接构造请求的调用方需自行强转。
-       构造 ``Param`` 与收口入参一律走 ``handlers/_params.py``
-       （``pos`` / ``opt`` / ``flag`` / ``as_uuid`` / ``as_int`` /
-       ``as_choice`` …）：它把"可选位置参数必须给 default""flag 只能
-       ``type=bool``"这两个坑做成了构造期报错。
+       ``Param`` 构造期自带两条硬校验：可选位置参数必须给 ``default``
+       （否则 ``_bind`` 填 ``None``，把"缺参"变成 handler 里的
+       ``AttributeError`` → ``CommandFailed``）、``flag`` 只能用
+       ``type=bool``。
        **``Param.name`` 必须是合法 Python 标识符**（下划线风格，如
        ``asset_uuid`` / ``include_deleted``）：``Dispatcher`` 用
        ``**bound_kwargs`` 调 handler，带连字符的名字（``asset-uuid``）
@@ -79,10 +79,20 @@ class HandlerModule(Protocol):
        ``frozenset()`` 表示**匿名**（不是"跳过权限"）：任何非空的
        ``groups`` / ``acl`` 都不放行。
     7. **``pass_raw`` 不允许用于业务命令**。它是诊断 / 自省类命令的特权
-       （现唯一用例是 ``help``），把原始 ``(args, kwargs)`` 直接交给
-       handler，绕过 ``Param`` 绑定。业务命令一律用 ``Param`` schema——
-       否则 GUI 生成不出表单、CLI 提示不出用法、review 时直接拒绝。
-       代码层没有运行时拦截，靠 review 拦。
+       （本包用例是 ``help`` 与 ``config*``），把原始 ``(args, kwargs)``
+       直接交给 handler，绕过 ``Param`` 绑定。业务命令一律用 ``Param``
+       schema——否则 GUI 生成不出表单、CLI 提示不出用法、review 时直接
+       拒绝。代码层没有运行时拦截，靠 review 拦。
+       **入参切分只在入口做一次**：``args`` 只放位置参数，``kwargs`` 只放
+       开关 / 选项。切词与取值规则**只有一份**，在
+       :mod:`albuswall1.command.argv`（POSIX sh 切词 + Python 字面量
+       取值；``--name a b c`` 多值收成列表，``--no-name`` 取反，
+       ``--`` 之后全是位置参数）。入口按它切好后，handler **不要**再去
+       ``args`` 里扫 ``"--json"`` 这类字面量——那会把 ``--`` 之后的字面
+       位置参数误当开关，也会让同一份语义有两处实现、两套判定
+       （``config registry x`` 与 ``config.registry x`` 分叉）。
+       同理，多个入口指向同一实现时（命名空间转发），必须复用同一份
+       handler 与其校验，不要各写一遍。
     8. **handler 跑在 IPC 工作线程**（线程名 ``ipc-conn``），不是主循环
        线程。线程边界因此**不在 handler 里**：需要主线程属主状态的写操作由
        **服务的写入口**自己搬回主线程（``service/main_loop_service.py``，

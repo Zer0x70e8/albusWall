@@ -19,13 +19,13 @@ from typing import Any, Iterator
 
 import pytest
 
-from albuswall1.configue import Configue
-from albuswall1.configue import stages as cfg_bootstrap
-from albuswall1.configue.registry import _CLASSES, _FILES
-from albuswall1.core import Container
-from albuswall1.log import bootstrap as log_bootstrap
-from albuswall1.log.common import TRACE
-from albuswall1.log.handlers import MemoryCacheHandler
+from albuswall.configue import Configue
+from albuswall.configue import stages as cfg_bootstrap
+from albuswall.configue.registry import _CLASSES, _FILES
+from albuswall.core import Container
+from albuswall.log import bootstrap as log_bootstrap
+from albuswall.log.common import TRACE
+from albuswall.log.handlers import MemoryCacheHandler
 
 APP = "albuswall1"
 
@@ -139,7 +139,7 @@ def _boot(
         log_config_text: str | None = PLAIN_LOG_CONFIG,
 ) -> tuple[Container, Any]:
     # 本包的登记表被上面清空了，重放一次「导入期装饰」
-    from albuswall1.configue import configclass
+    from albuswall.configue import configclass
 
     configclass(("log",), "main")(log_bootstrap.LogConf)
 

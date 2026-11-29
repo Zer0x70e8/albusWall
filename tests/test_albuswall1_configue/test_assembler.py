@@ -37,7 +37,7 @@ from typing import Any
 
 import pytest
 
-from albuswall1.configue import (
+from albuswall.configue import (
     CONFIG_SPEC_KEY,
     ConfigAssembler,
     ConfigFile,
@@ -49,11 +49,11 @@ from albuswall1.configue import (
     registry_config,
     setup_config,
 )
-from albuswall1.configue.stages import CONFIG_REGISTRY_KEY, DEFAULT_FILE_ORDER
-from albuswall1.configue.registry import _current, current_config
-from albuswall1.core import Container
-from albuswall1.core.errors import MissingDependencyError
-from albuswall1.configue.ports import BackendRegistry
+from albuswall.configue.stages import CONFIG_REGISTRY_KEY, DEFAULT_FILE_ORDER
+from albuswall.configue.registry import _current, current_config
+from albuswall.core import Container
+from albuswall.core.errors import MissingDependencyError
+from albuswall.configue.ports import BackendRegistry
 
 from ._fakes import FakeBackend, FakeSerializer, MissingTextStore, StaticTextStore
 

@@ -35,7 +35,7 @@ class Runtime:
 
     不负责：
     * SIGINT/SIGTERM —— ``HeadlessMainLoop._install_signals``；
-    * ``sys.excepthook`` —— ``albuswall.core.application`` 导入期的
+    * ``sys.excepthook`` —— ``albuswall1.core.application`` 导入期的
       ``install_excepthook()``；
     * 主循环 —— ``Application._loop``。
 

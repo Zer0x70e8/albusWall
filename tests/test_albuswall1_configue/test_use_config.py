@@ -21,16 +21,16 @@ from typing import Any, Iterator
 
 import pytest
 
-from albuswall1.configue import (
+from albuswall.configue import (
     ConfigFile,
     Configue,
     DeclarationRegistry,
     current_config,
     use_config,
 )
-from albuswall1.configue.errors import ConfigMissingError
-from albuswall1.configue.ports import BackendRegistry
-from albuswall1.configue.registry import _current
+from albuswall.configue.errors import ConfigMissingError
+from albuswall.configue.ports import BackendRegistry
+from albuswall.configue.registry import _current
 
 from ._fakes import FakeBackend, FakeSerializer, MissingTextStore
 
@@ -232,7 +232,7 @@ def test_asyncio_tasks_are_isolated() -> None:
 
 def test_set_config_provider_shim_still_feeds_the_descriptor() -> None:
     """旧的注入调用方式仍然让描述符可用（只是它现在是「立刻求值」）。"""
-    from albuswall1.configue.registry import set_config_provider
+    from albuswall.configue.registry import set_config_provider
 
     registry = DeclarationRegistry()
     Conf = _make_conf(registry)

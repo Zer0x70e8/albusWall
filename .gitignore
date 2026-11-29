@@ -45,6 +45,8 @@ src/configue.ln
 
 # archive
 test/archive/
+# 本机打包出来的 7z 归档（代码/文档/脚本的离线备份），不进仓库
+.archive/
 
 # makepkg (packaging/aur)
 packaging/aur/src/

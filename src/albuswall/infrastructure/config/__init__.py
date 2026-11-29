@@ -10,11 +10,13 @@
     codec 各走各的，旧调用方不会因为新管道上线而看到别的后端。
 
 分层
-    本包**不 import** ``configue``（``tests/architecture/test_layering.py`` 会
-    盯着）。代价是注册表的「默认实例」只能是一个协议兼容的最小实现：真正的
-    类型 ``configue.ports.BackendRegistry`` 在**上层**，装配点
-    （``infrastructure/stages.py`` 之类，两侧都能看见的地方）想用就注入。
-    两边的契约是结构化的：``register`` / ``get`` / ``clear`` / ``names``。
+    本包**不 import** ``configue``。代价是注册表的「默认实例」只能是一个协议
+    兼容的最小实现：真正的类型 ``configue.ports.BackendRegistry`` 在**上层**，
+    装配点（``infrastructure/stages.py`` 之类，两侧都能看见的地方）想用就
+    注入。两边的契约是结构化的：``register`` / ``get`` / ``clear`` / ``names``。
+
+    **本最小实现**没有配置器后端层（``configue.ports`` 未随包分发），所以
+    类型标注处只留一个同契约的本地 ``Protocol`` 占位，运行期零依赖。
 """
 
 from __future__ import annotations
@@ -38,13 +40,29 @@ from .textstore import (
     ConfigEncodingError,
     Document,
     StaleDocumentError,
+    TextFileStore,
     fingerprint_of,
     read_document,
     write_document,
 )
 
 if TYPE_CHECKING:  # 仅类型检查：运行期**不** import 上层（分层约束）
-    from albuswall.configue.ports import BackendRegistry
+    from typing import Protocol
+
+    class BackendRegistry(Protocol):
+        """``configue.ports.BackendRegistry`` 的类型占位。
+
+        四个方法与合同名同义（``register`` / ``get`` / ``clear`` / ``names``）；
+        本最小实现没有配置器后端层，所以这里只按契约声明一次。
+        """
+
+        def register(self, backend: Any) -> None: ...
+
+        def get(self, name: str) -> Any: ...
+
+        def clear(self) -> None: ...
+
+        def names(self) -> tuple[str, ...]: ...
 
 __all__ = [
     "AmbiguousConfigFile",
@@ -56,6 +74,7 @@ __all__ = [
     "IniBackend",
     "JsonBackend",
     "StaleDocumentError",
+    "TextFileStore",
     "clear_config_backends",
     "default_config_backends",
     "fingerprint_of",
@@ -130,6 +149,9 @@ def default_config_backends() -> BackendRegistry | _FallbackRegistry:
     global _DEFAULT
     if _DEFAULT is None:
         _DEFAULT = _FallbackRegistry()
+    # 注意别写成 ``assert _DEFAULT``：空注册表 ``len() == 0`` 会被判为假，
+    # 于是「刚建好、还没 register」这一唯一合法的空状态反而会炸。
+    assert _DEFAULT is not None
     return _DEFAULT
 
 
