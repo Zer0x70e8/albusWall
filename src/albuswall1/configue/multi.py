@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from .bootstrap import (
+from .stages import (
     CONFIG_DIR_KEY,
     CONFIG_FILE_NAME_KEY,
     CONFIG_REGISTRY_KEY,
