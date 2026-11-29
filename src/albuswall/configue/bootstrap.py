@@ -354,6 +354,22 @@ _SEED_FILES: tuple[tuple[str, str | None], ...] = (
 )
 
 
+def _is_first_run(target_dir: Path, file_name: str) -> bool:
+    """这次是不是**真正的第一次**启动（主配置还不存在）。
+
+    ``seed_default_config`` 自己已经是「只补缺失文件、绝不覆盖」，但它的
+    「缺失」是**逐文件**判断的：只要 ``log_config.ini`` 没在，它每次启动都会
+    重新播种一遍。用户删掉/挪走日志配置（或编辑器原子保存的窗口期）时，
+    下一次启动就会被随包模板「悄悄装回去」——看起来就是「每次启动都覆盖我
+    的配置」。
+
+    所以播种的**触发条件**收在主配置文件上：``config.ini`` 不存在 = 首次启动，
+    才整套播种；``config.ini`` 一旦存在，日志配置/快捷键等附属文件就完全交给
+    用户，程序不再代劳（缺了就走各自的后退路径，例如日志退回 stderr）。
+    """
+    return not (Path(target_dir) / file_name).exists()
+
+
 def seed_default_config(
         target_dir: Path | str, file_name: str = "config.ini",
 ) -> list[Path]:
@@ -437,10 +453,12 @@ def setup_config(
             ``shortcuts.ini``，落在 ``base_dir`` 下（生产环境即
             ``~/.config/albuswall/shortcuts.ini``）。随包默认表由
             ``resources/config/shortcuts.ini`` 提供，**不受本参数影响**。
-        seed_defaults: 配置文件（及同目录的 ``log_config.ini``）不存在时，
-            先把随包默认配置复制过去再加载——首次启动即可得到一份可读可写的
-            完整配置。**已存在的文件绝不覆盖**；默认关闭，应用入口显式打开
-            （测试里通常自己写最小配置，不希望被默认值填满）。
+        seed_defaults: **只在首次启动**（目标 ``file_name`` 还不存在）时，把
+            随包默认配置（``conf.ini`` + 同目录的 ``log_config.ini``）复制过去
+            再加载——第一次跑就有一份可读可写的完整配置。``file_name`` 一旦
+            存在，本函数**一次都不写**：附属文件（如 ``log_config.ini``）缺失
+            时交给各自的退回路径（日志退回 stderr），不会每次启动又被模板塞
+            回去。默认关闭，应用入口显式打开（测试里通常自己写最小配置）。
 
     portable:
         ``False``（默认）：``[path]`` 的 ``config`` / ``data`` / ``cache`` /
@@ -492,7 +510,7 @@ def setup_config(
 
     _declare_app_sections(name)
 
-    if seed_defaults:
+    if seed_defaults and _is_first_run(target_dir, file_name):
         seed_default_config(target_dir, file_name)
 
     reg(

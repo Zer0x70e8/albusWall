@@ -76,3 +76,38 @@ def test_seed_disabled_still_raises_on_missing(tmp_path: Path) -> None:
             ignore_missing=False,
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_seed_only_happens_on_first_run(tmp_path: Path) -> None:
+    """主配置已存在 = 不是首次启动：附属文件绝不代劳补写。
+
+    否则用户删掉/挪走 ``log_config.ini`` 后，下一次启动又被随包模板塞回去——
+    表现就是「每次启动都覆盖我的配置文件」。
+    """
+    (tmp_path / "config.ini").write_text("[ui]\ntheme = custom\n", encoding="utf-8")
+
+    setup_config(
+        Container(),
+        base_dir=tmp_path,
+        file_name="config.ini",
+        seed_defaults=True,
+        ignore_missing=False,
+    )
+
+    assert not (tmp_path / "log_config.ini").exists()
+    assert (tmp_path / "config.ini").read_text(encoding="utf-8") == (
+        "[ui]\ntheme = custom\n"
+    )
+
+
+def test_seed_fills_everything_on_a_real_first_run(tmp_path: Path) -> None:
+    setup_config(
+        Container(),
+        base_dir=tmp_path,
+        file_name="config.ini",
+        seed_defaults=True,
+        ignore_missing=False,
+    )
+
+    assert (tmp_path / "config.ini").is_file()
+    assert (tmp_path / "log_config.ini").is_file()

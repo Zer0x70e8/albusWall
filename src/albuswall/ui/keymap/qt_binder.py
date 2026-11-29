@@ -31,7 +31,7 @@
 用法
 ====
 
-界面 boot（``ui/bootstrap.py`` 的 phase 5）在登记完槽之后调
+界面 boot（``ui/stages.py`` 的 phase 5）在登记完槽之后调
 :func:`install_shortcut_binder`；重复调用幂等（同一个 ``QApplication`` 只有
 一个 binder，owner / 注册表就地更新）。
 """
