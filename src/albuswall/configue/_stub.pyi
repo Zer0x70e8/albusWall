@@ -344,6 +344,14 @@ def declared_leaves(namespace: Namespace, file: ConfigFile) -> set[NodeKey]: ...
 # field reads like an ordinary attribute, so an unset field raises instead of
 # yielding None.
 #
+# Sharing: a field of a second declaration of the same (file, path) points at the
+# same ConfigItem — one row, one value — and adopts it: a default the row already
+# carries (frozen by the first declaration, or registered by a loader /
+# ``setup_config``) makes the field optional here too, and a slot that already
+# holds a value needs no argument at ``Cls()``. Required means *an empty slot*:
+# no default on the row and no value read into it. Annotation comparison tolerates
+# a string forward reference (``"Path"`` vs ``pathlib.Path``).
+#
 # The dunders behind that (__init__ / __repr__ / __eq__ / __hash__ /
 # __setattr__ / __getattribute__) follow one rule: each is injected only when
 # the class does not already define its own, so a hand-written one always wins

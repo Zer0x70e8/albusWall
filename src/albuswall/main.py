@@ -104,17 +104,17 @@ def _boot(app: Application) -> None:
     # phase 7: service
     register_service(container)
 
-    # phase 8: 声明并读取两个用户目录 —— 声明写在**使用方**，装配层不知道这些键
-    @configclass(CONFIG_FILE_NAME, ("path",))
-    class UserPaths:
-        """``[path]`` 段里用户可见的两个目录（默认配置里已给出）。"""
-
-        theme: str
-        icons: str
-
-    # 读用类级 ``current`` / ``require``；不要 ``UserPaths()``——它是**写**入口。
-    for name in ("theme", "icons"):
-        print(f"[path] {name} = {UserPaths.current(name)}")
+    # # 声明并读取两个用户目录 —— 声明写在**使用方**，装配层不知道这些键
+    # @configclass(CONFIG_FILE_NAME, ("path",))
+    # class UserPaths:
+    #     """``[path]`` 段里用户可见的两个目录（默认配置里已给出）。"""
+    #
+    #     theme: str
+    #     icons: str
+    #
+    # # 读用类级 ``current`` / ``require``；不要 ``UserPaths()``——它是**写**入口。
+    # for name in ("theme", "icons"):
+    #     print(f"[path] {name} = {getattr(UserPaths(), name)}")
 
     _logger.debug("Program boot registry finished.")
     app.on_exit(lambda: _logger.debug("Program stop."))

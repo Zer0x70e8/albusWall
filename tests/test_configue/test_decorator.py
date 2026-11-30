@@ -9,6 +9,7 @@ import pytest
 
 from albuswall.configue import (
     MISSING,
+    ConfigItem,
     DefaultNamespace,
     DeclarationError,
     ItemAlreadyRegisteredError,
@@ -22,6 +23,7 @@ from albuswall.configue import (
     get_value,
     new_namespace,
     register_file,
+    register_item,
     set_value,
 )
 
@@ -708,6 +710,95 @@ def test_a_compatible_redeclaration_reuses_the_runtime_state():
     assert len([k for k in DefaultNamespace.config_items if k[1] == ("p", "x")]) == 1
 
 
+def test_sharing_is_one_row_read_by_every_declaration():
+    """Sharing points at the same item: a write through one class is read by the other."""
+    @configclass(file="f", path="p")
+    class A:
+        x: int = 1
+
+    @configclass(file="f", path="p")
+    class B:
+        x: int = 1
+
+    rows = [k for k in DefaultNamespace.config_items if k[1] == ("p", "x")]
+    assert len(rows) == 1
+
+    A().x = 9                                  # write through A, read through B
+    assert B().x == 9
+    assert get_item(DefaultNamespace, "f", ("p", "x")).default == 1   # default frozen
+
+
+def test_a_shared_default_makes_the_field_optional_here():
+    """The shared row is the declaration of record: its default is adopted."""
+    @configclass(file="f", path="p")
+    class A:
+        x: int = 42
+
+    @configclass(file="f", path="p")
+    class B:                                   # no default restated
+        x: int
+
+    assert B.__config_specs__["x"].has_default
+    assert B().x == 42                         # no argument needed, no copy made
+    assert B(x=7).x == 7
+    assert get_item(DefaultNamespace, "f", ("p", "x")).default == 42
+
+
+def test_a_slot_holding_a_default_factory_adopted_by_a_later_declaration():
+    @configclass(file="f", path="p")
+    class A:
+        xs: list = field(default_factory=lambda: [1, 2])
+
+    @configclass(file="f", path="p")
+    class B:
+        xs: list
+
+    assert B().xs == [1, 2]
+
+
+def test_a_slot_that_already_holds_a_value_needs_no_init_argument():
+    """Required is a fact about the slot: an empty one is required, a filled one is not."""
+    @configclass(file="f", path="p")
+    class Cfg:
+        x: int
+
+    with pytest.raises(TypeError, match="missing required argument: 'x'"):
+        Cfg()
+
+    set_value(DefaultNamespace, "f", ("p", "x"), 5)          # a loader would do this
+    assert Cfg().x == 5
+    assert Cfg(x=6).x == 6
+
+
+def test_a_string_annotation_matches_the_type_a_slot_was_registered_with():
+    """A forward-ref string is compared by name, so a loader-registered row is shareable."""
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("p", "port"), file="f", annotation=int),
+    )
+
+    @configclass(file="f", path="p")
+    class Cfg:
+        port: "int"                            # what annotationlib hands back
+
+    assert Cfg.__config_specs__["port"].has_default is False
+    assert get_item(DefaultNamespace, "f", ("p", "port")).annotation is int
+    set_value(DefaultNamespace, "f", ("p", "port"), "8080")
+    assert Cfg().port == 8080                  # the row's own annotation converts
+
+
+def test_a_string_annotation_for_another_type_still_conflicts():
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("p", "x"), file="f", annotation=int),
+    )
+
+    with pytest.raises(RedeclarationError, match="conflicting annotation"):
+        @configclass(file="f", path="p")
+        class Cfg:
+            x: "str"
+
+
 def test_reset_runtime_routes_the_redeclaration_through_the_table_force():
     """``reset_runtime=True``: redeclaration takes the items-table force path."""
     @configclass(file="f", path="p")
@@ -815,3 +906,15 @@ def test_namespace_argument_isolates_declarations():
 
     assert get_item(other, "f", ("p", "x")).default == 1
     assert get_item(DefaultNamespace, "f", ("p", "x")).default == 2
+
+
+def test_parameterized_annotations_do_not_share_by_their_bare_name():
+    """``list[int]`` and ``list[str]`` both answer ``"list"``; they are not one type."""
+    @configclass(file="f", path="p")
+    class A:
+        xs: list[int] = field(default_factory=list)
+
+    with pytest.raises(RedeclarationError, match="conflicting annotation"):
+        @configclass(file="f", path="p")
+        class B:
+            xs: list[str]
