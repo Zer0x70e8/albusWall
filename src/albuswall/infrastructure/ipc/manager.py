@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 import threading
+from typing import Final
 
+from albuswall.__about__ import __config_file_name__
+from albuswall.configue import (
+    MISSING,
+    DefaultNamespace,
+    Namespace,
+    configclass,
+    get_value,
+)
 from albuswall.core import Container, Application
 
 from ._client import IpcClient
@@ -14,6 +23,42 @@ from ._errors import InstanceAlreadyRunning
 from albuswall.log import getLogger
 
 logger = getLogger(__package__)
+
+# ---------------------------------------------------------------------------
+# ``[ipc]``：端点开关（声明在这里，使用方只读值）
+# ---------------------------------------------------------------------------
+
+#: 配置段名：``[ipc]``。
+IPC_SECTION: Final[str] = "ipc"
+
+#: 开关字段名：``enabled``。
+IPC_ENABLED_KEY: Final[str] = "enabled"
+
+#: 声明绑定的配置文件：``albuswall.__about__`` 定死的主配置文件。
+_IPC_FILE: Final[str] = __config_file_name__
+
+
+# noinspection bad-assignment
+@configclass(_IPC_FILE, (IPC_SECTION,), namespace=DefaultNamespace)
+class IpcConf:
+    """``[ipc]`` 段的声明视图。
+
+    ``enabled``：是否启用本地 IPC 端点（单实例锁 + CLI 传输）。``false`` 时
+    启动不再 bind 端点——没有套接字 / 管道，也不去唤醒已有实例。
+    """
+
+    enabled: bool = True
+
+
+def ipc_enabled(namespace: Namespace | None = None) -> bool:
+    """``[ipc] enabled``：IPC 端点是否启用。
+
+    未声明（``configclass`` 没跑过）或没有值（配置文件没读、没有默认值）一律
+    按**启用**处理：默认行为不变，禁用必须由用户显式写出。
+    """
+    ns = DefaultNamespace if namespace is None else namespace
+    value = get_value(ns, _IPC_FILE, (IPC_SECTION, IPC_ENABLED_KEY))
+    return True if value is MISSING else bool(value)
 
 
 class IpcManager:
@@ -100,16 +145,28 @@ class IpcManager:
 def register_ipc(container: Container,
                  *,
                  endpoint: str | None = None,
+                 authkey: bytes | None = None,
                  meta: dict | None = None,
-                 slow_call_seconds: float = 0.2) -> IpcManager:
+                 slow_call_seconds: float = 0.2,
+                 namespace: Namespace | None = None,
+                 enabled: bool | None = None) -> IpcManager:
     """创建 IpcManager 并挂到容器 + Application 生命周期钩子。
 
     register 阶段：只装配，不启动。
     启动时机：Application.on_boot（`_boot()` 完成、exec 之前）。
     停止时机：Application.on_exit。
+
+    ``endpoint`` / ``authkey`` 缺省时走平台运行时目录
+    （:func:`albuswall.infrastructure.ipc.get_endpoint` 与
+    :func:`~albuswall.infrastructure.ipc.get_authkey`）；测试传临时值即可，
+    不必碰用户真实的运行时目录。
+
+    ``enabled`` 是 ``[ipc] enabled`` 的显式覆盖；``None`` → 读 ``namespace``
+    （默认库）里的声明项。为 ``False`` 时 ``on_init`` 不 bind 端点，管理器照旧
+    进容器、``on_exit`` 照旧是空操作。
     """
     # NOTE 急切创建貌似没问题，毕竟单实例检查需要这个
-    manager = IpcManager(endpoint=endpoint, meta=meta,
+    manager = IpcManager(endpoint=endpoint, authkey=authkey, meta=meta,
                          slow_call_seconds=slow_call_seconds)
     container.register("ipc", manager, returns=IpcManager)
     # alias
@@ -119,8 +176,16 @@ def register_ipc(container: Container,
         returns=IpcManager
     )
 
+    ipc_on = ipc_enabled(namespace) if enabled is None else enabled
+
     # @Application.on_init
     def _setup() -> None:
+        if not ipc_on:
+            logger.info(
+                "ipc disabled by config ([ipc] enabled = false); "
+                "the endpoint is not bound."
+            )
+            return
         try:
             manager.start()
         except InstanceAlreadyRunning:

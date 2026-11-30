@@ -7,11 +7,13 @@
       + log（日志）
       + infrastructure.ipc / platform / fs
       + configue（声明表 + 加载器 + 解析器 + 写回 + 容器装配两阶段）
-      + command + service.command（命令注册表、分派、IPC 适配器）
-      + service.config_settings（软件设置的读写门面）
-      + handlers/builtin.py（ping / version / parse / help 四条诊断命令）
-      + handlers/config/（config.list / get / set / reset / status / flush / files
-        七条设置命令）
+
+入口决策（``--cli`` / ``--main`` 强制开关 + 自动判断）在``entrypoint``，本模块
+只负责主实例。命令注册表（``command`` / ``service.command``）已移除。``cli`` 子包提供
+``bootstrap`` + ``_service``：端点会被 bind、``ping`` / ``help`` / ``version``
+有人应答；客户端入口 ``cli.cli`` 走「解析 → 日志 → 内部命令 → 探活 → 远端执行
+→ 输出」六阶段，探活失败以 ``SystemExit`` 退出。``infrastructure`` 与 ``service``
+里保留的接线点仍是**空转**。
 
 启动顺序：
 
@@ -27,14 +29,12 @@
    ``[log] level``（与 ``albuswall`` 同一套语义），按 ``log_config.ini`` 装配
    结构、缺文件时退回 stderr，并重放启动期缓冲；
 4. ``main_loop``：headless 主循环（阻塞、0 CPU、响应 SIGINT/SIGTERM）；
-5. ``command_registry`` / ``ipc`` / ``service``：注册命令注册表、IPC 端点与
-   命令服务；
-6. ``on_loop``：装配 ``handlers``（``builtin`` + ``config``）→ ``freeze()`` →
-   挂上 IPC handler。
+5. ``cli``：``registry_cli`` 把端点管理器与请求处理服务放进容器，启动/停止
+   全部交给 ``Application`` 钩子（``on_init`` bind、``on_loop`` 挂 handler、
+   ``on_exit`` 收尾）。
 
 退出时写回被调用方改过的配置行（``Configue.flush``）：没人改过就一个字节都不
-动，``load`` 写进去的行是干净的。``config.set`` / ``config.reset`` 改的就是这些
-行，所以「改了设置但没敲 ``config.flush``」也不会丢——进程正常退出时写回。
+动，``load`` 写进去的行是干净的。
 """
 
 # 故意不写 ``from __future__ import annotations``：本文件里立刻声明的
@@ -43,7 +43,7 @@
 import gc
 import logging
 
-from albuswall.command import registry_command_registry
+from albuswall.cli.bootstrap import registry_cli
 from albuswall.configue import configclass
 from albuswall.configue.bootstrap import (
     CONFIG_FILE_NAME,
@@ -51,11 +51,9 @@ from albuswall.configue.bootstrap import (
     setup_config,
 )
 from albuswall.core import Application, Container, ExitCode, Runtime
-from albuswall.infrastructure import registry_infrastructure
 from albuswall.log import getLogger
 from albuswall.log.bootstrap import registry_log, setup_log
 from albuswall.log.handlers import MemoryCacheHandler
-from albuswall.service import register_service
 from albuswall.utils.aop import advice
 
 _logger = getLogger(__package__)
@@ -101,12 +99,14 @@ def _boot(app: Application) -> None:
     gc.collect()
     gc.freeze()
 
-    # phase 6: infrastructure
-    registry_command_registry(container)
-    registry_infrastructure(container)
-
-    # phase 7: service
-    register_service(container)
+    # phase 6: cli
+    #   ``registry_cli`` 把 ``IpcManager`` 与 ``_service.CliService`` 放进容器，
+    #   时机交给钩子：``on_init`` bind 端点（已有实例占着时唤醒并 ``SystemExit``）、
+    #   ``on_loop`` 把服务挂成 handler（``ping`` 之外的 ``help`` / ``version``
+    #   从这里开始有人应答）、``on_exit`` 摘 handler + 释放端点。
+    #   两个配置开关在这里生效：``[ipc] enabled = false`` → CLI 拒绝启动（warning，
+    #   不登记任何东西）；``[cli] enabled = false`` → 只关命令面，IPC 端点照旧。
+    registry_cli(container)
 
     # # 声明并读取两个用户目录 —— 声明写在**使用方**，装配层不知道这些键
     # @configclass(CONFIG_FILE_NAME, ("path",))
