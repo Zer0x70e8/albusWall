@@ -18,7 +18,8 @@ Two layers live here:
 
 * :func:`registry_config` — phase 1: decide the environment (which directories,
   which file names), run the declarations, create the ``cache`` namespace and put
-  the resulting :class:`ConfigSpec` in the container;
+  the resulting :class:`ConfigSpec` in the container; the identity comes from
+  :data:`APP_NAME` / :data:`APP_AUTHOR`, i.e. ``albuswall.__about__``;
 * :func:`setup_config` — phase 2: build the :class:`~.configue.Configue` facade over
   three namespaces (``default`` = main config, ``cache`` = cache metadata, ``state``
   = runtime state), seed the cache directory, load every explicitly registered file
@@ -85,10 +86,9 @@ _logger = logging.getLogger(__name__)
 
 #: Application name and author, used as the ``platform_path`` app/author pair.
 #:
-#: Only a *default*: :func:`registry_config` passes the application's own identity
-#: (:func:`_app_identity`) instead, so one process cannot end up with two sets of
-#: per-user directories. Kept here because a standalone copy of this module has no
-#: app layer to ask.
+#: ``albuswall.__about__`` is the single definition site; the wrapper below passes
+#: this pair to every builder, so the 8 ``path.*`` items and the two base dirs can
+#: never be computed from two different identities.
 APP_NAME: str = __title__
 APP_AUTHOR: str | None = __author__
 
@@ -135,46 +135,6 @@ CONFIG_SPEC_KEY: str = "config_spec"
 # ---------------------------------------------------------------------------
 # the application's identity and the cache seeder (deferred imports)
 # ---------------------------------------------------------------------------
-
-def _app_identity() -> tuple[str, str | None]:
-    """The application's own identity: the one ``platform.app.APP`` decides.
-
-    Deferred import on purpose: importing this module must not pull in the
-    application's platform layer (a standalone copy has none), and the app layer is
-    the single source of the directory names — computing them twice is how
-    ``~/.config/albuswall`` and ``~/.config/AlbusWall`` start to coexist.
-
-    The **author is not passed on**: ``platform_path`` joins
-    ``<base>/<author>/<app>`` on *every* platform, while the XDG conventions — and
-    every other path this application already writes (IPC runtime dir, the shipped
-    resource lookups) — put the app directly under the base. Passing the author
-    would silently move the user's directories one level down.
-    """
-    from albuswall.infrastructure.platform.app import APP  # noqa: PLC0415
-
-    return APP.name, None
-
-
-def _bound_builders(
-    builders: Iterable[tuple[str, Callable[..., Path]]],
-    app: str,
-    author: str | None,
-) -> tuple[tuple[str, Callable[..., Path]], ...]:
-    """The ``(name, builder)`` table with its identity already applied.
-
-    ``declare_config`` calls each builder as ``build(app, author)``; binding the pair
-    here means the *wiring* decides who the application is, once, instead of every
-    builder call re-reading module constants.
-    """
-
-    def bound(build: Callable[..., Path]) -> Callable[..., Path]:
-        def builder(_app: str | None = None, _author: str | None = None) -> Path:
-            return build(app, author)
-
-        return builder
-
-    return tuple((name, bound(build)) for name, build in builders)
-
 
 def _cache_file_name() -> str:
     """The cache namespace's file name: owned by the cache seeder, not by us."""
@@ -364,7 +324,7 @@ def registry_config(
     Steps, in dependency order:
 
     1. the application identity (``app`` / ``author``): the caller's, else
-       :func:`_app_identity`'s — the app layer's single definition;
+       :data:`APP_NAME` / :data:`APP_AUTHOR` (``albuswall.__about__``);
     2. :func:`declare_config` — main file, ``path.*`` items, the two base dirs;
     3. the cache directory: ``cache_dir``, else the ``("path", "cache")`` item the
        declaration just registered (the platform cache directory by default);
@@ -395,18 +355,16 @@ def registry_config(
     Returns:
         The :class:`ConfigSpec`, also stored under :data:`CONFIG_SPEC_KEY`.
     """
-    app_name, app_author = _app_identity()
-    if app is not None:
-        app_name = app
-    if author is not None:
-        app_author = author
-    bound = _bound_builders(builders, app_name, app_author)
+    app_name = APP_NAME if app is None else app
+    app_author = APP_AUTHOR if author is None else author
 
     main_ns = DefaultNamespace if namespace is None else namespace
     declare_config(
         main_ns,
         file=config_file_name,
-        builders=bound,
+        app=app_name,
+        author=app_author,
+        builders=builders,
         base=config_dir,
     )
 
