@@ -2,8 +2,9 @@
 """IPC 运行时目录与端点位置。
 
 只回答一个问题：**进程间通信的端点放哪儿**。配置 / 数据 / 缓存 / 临时目录
-不归这里——那套约定目前在 :mod:`~.paths`（配置器 ``configue/utils/platform_dir.py``
-的那份拷贝），等配置器改好后由它统一提供，本模块不掺和、也不改它。
+不归这里定：那 8 个目录由配置器
+（:mod:`albuswall.utils.platform_path`，经 ``configue.bootstrap`` 登记成
+``path.*`` 配置项）提供，本模块对**当前进程**只取用、不另算一份。
 
 为什么单独拎出来：端点是「重启即可丢的运行时资源」，规则和配置目录不同：
 
@@ -35,6 +36,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Mapping
+
+from albuswall.utils import platform_path
 
 from . import system
 from .app import APP
@@ -156,6 +159,14 @@ class RuntimeLayout:
         不可写或缺席时退到 XDG 缓存目录下按 uid 隔离的子目录；服务端与客户端
         走同一个函数，不会各连各的。
         """
+        if self._is_live():
+            # 配置器给的运行时目录（``$XDG_RUNTIME_DIR/<author>/<app>``）只在真的
+            # 能建出来时才用：容器 / 沙箱里 ``/run`` 常是只读挂载，照用只会让端点
+            # 建不出来，而失败看起来像「已有实例」。
+            preferred = platform_path.runtime_dir(self.name, self.author)
+            if _creatable(preferred):
+                return preferred
+            return platform_path.cache_dir(self.name, self.author) / f"run-{self._uid()}"
         if self.platform is Platform.WINDOWS:
             return self._windows_local() / "run"
         runtime = self._env_path("XDG_RUNTIME_DIR")
@@ -218,14 +229,28 @@ class RuntimeLayout:
             *((self.author,) if self.author else ()), self.name,
         )
 
+    def _is_live(self) -> bool:
+        """布局描述的就是**当前进程**：真平台、``os.environ``、真实 ``~``。
+
+        只有这时才让配置器那份实现（:mod:`albuswall.utils.platform_path`）算
+        目录——它读的是真实的 ``sys.platform`` / ``os.environ``，拿它算模拟平台
+        只会算出宿主的值。模拟平台（``layout(platform=...)``）因此继续走下面
+        自算的分支，那个分支的唯一用途就是「把别的平台搬到本机验证」。
+        """
+        return (
+            self.platform is system.current()
+            and self.environ is os.environ
+            and self.home == Path.home()
+        )
+
     def _cache_dir(self) -> Path:
         """缓存目录（``runtime_dir`` 的 POSIX 退路就建在它下面）。
 
-        取值与 :func:`platform.paths.get_cache_dir` 一致（Linux 跟随
-        ``$XDG_CACHE_HOME``、macOS 用 ``~/Library/Caches``）；这里自己算是因为
-        那份实现读的是**真实**的 ``sys.platform`` / ``os.environ``，模拟别的
-        平台时会算出宿主的值。等配置器那侧改好，这里直接改成调用它即可。
+        当前进程用 :func:`albuswall.utils.platform_path.cache_dir`——与配置器
+        登记的 ``path.cache`` 是同一个值；模拟平台走下面的自算分支。
         """
+        if self._is_live():
+            return platform_path.cache_dir(self.name, self.author)
         if self.platform is Platform.MACOS:
             return self.home / "Library" / "Caches" / self.name
         base = self._env_path("XDG_CACHE_HOME")
@@ -358,6 +383,21 @@ def _path_bytes(path: Path) -> int:
 
 def _fits(path: Path, limit: int) -> bool:
     return _path_bytes(path) <= limit
+
+
+def _creatable(path: Path) -> bool:
+    """``path`` 能不能建出来：最近一个**已存在**的祖先是目录且可写。
+
+    比 ``_writable(path)`` 多走一步「路径本身还不存在」的情况——运行时目录通常
+    就是这样，判断标准落在它的祖先上。
+    """
+    probe = path
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            return False
+        probe = parent
+    return probe.is_dir() and _writable(probe)
 
 
 def _writable(path: Path) -> bool:
