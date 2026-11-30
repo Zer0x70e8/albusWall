@@ -54,10 +54,8 @@ all = [
 ]
 
 [project.scripts]
-# GUI / 无 UI 主程序
-albuswall = "albuswall.__main__:main"
-# 进程外控制台：与正在运行的实例通信（不 import 应用本体）
-albusctl = "albuswall.cli:main"
+# GUI / 无 UI 主程序（客户端 albusctl 已随 cli.py 一起移除）
+albuswall = "albuswall.main:main"
 
 [project.urls]
 Homepage = "https://github.com/Zer0x70e8/albusWall"
@@ -129,6 +127,5 @@ ignore = ["E501"]  # 交给 formatter
 "**/window/source/detail_widget.py" = ["E402"]  # __main__ 段
 "**/__main__.py" = ["T20"]  # 示例入口靠 print 给用户看结果
 "src/albuswall/tasks/demo.py" = ["T20"]  # 示例任务本体同样是演示输出
-"src/albuswall/client/cli.py" = ["T20"]  # CLI 的职责就是 print
 "src/albuswall/main.py" = ["T20"]  # 启动自检把配置项打到终端（phase 8）
 "scripts/*.py" = ["T20"]  # 构建 / 打包脚本靠 print 汇报

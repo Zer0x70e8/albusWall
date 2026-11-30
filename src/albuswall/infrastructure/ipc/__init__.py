@@ -35,7 +35,14 @@ from ._endpoints import (
 from ._constants import APP_NAME, PROTOCOL_VERSION, MAX_FRAME
 
 # 容器接入层
-from .manager import IpcManager, register_ipc
+from .manager import (
+    IPC_ENABLED_KEY,
+    IPC_SECTION,
+    IpcConf,
+    IpcManager,
+    ipc_enabled,
+    register_ipc,
+)
 
 __all__ = [
     "__version__",
@@ -45,5 +52,6 @@ __all__ = [
     "get_endpoint", "get_authkey", "endpoint_info", "authkey_path", "runtime_dir",
     "EndpointService", "IpcClient",
     "probe_instance", "InstanceKind", "classify_instance",
-    "IpcManager", "register_ipc",
+    "IPC_ENABLED_KEY", "IPC_SECTION", "IpcConf",
+    "IpcManager", "ipc_enabled", "register_ipc",
 ]
