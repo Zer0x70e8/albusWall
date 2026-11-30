@@ -34,6 +34,7 @@ from albuswall.configue import (
     ConfigSpec,
     Configue,
     DefaultNamespace,
+    configclass,
     get_value,
     registry_config,
     setup_config,
@@ -42,7 +43,7 @@ from albuswall.configue.bootstrap import CONFIG_FILE_NAME, PATH_BUILDERS
 from albuswall.core import Container
 from albuswall.core.errors import MissingDependencyError
 from albuswall.infrastructure.seed import RESOURCE_MARKER
-from albuswall.log.bootstrap import LOG_CONFIG_FILE_NAME
+from albuswall.log.bootstrap import LOG_CONFIG_FILE_NAME, LOG_SECTION
 
 pytestmark = [pytest.mark.bootstrap, pytest.mark.full]
 
@@ -157,6 +158,14 @@ def test_setup_config_loads_the_user_config(container, tmp_path):
     (tmp_path / CONFIG_FILE_NAME).write_text(
         "[log]\nlevel = DEBUG\n", encoding="utf-8",
     )  # seeding leaves it alone
+
+    # The row is a declaration, as in a real boot: ``albuswall.log.bootstrap``
+    # declares ``[log]`` at import time, and the namespace fixture emptied the
+    # table since, so the app's own declaration is made again here.
+    @configclass(CONFIG_FILE_NAME, (LOG_SECTION,))
+    class LogRows:
+        level: str | None = None
+
     registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
     setup_config(container)
 

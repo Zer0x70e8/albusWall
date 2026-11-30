@@ -61,7 +61,7 @@ from .registry import (
     register_file,
     register_item,
 )
-from .types import _MISSING, _NOT_GIVEN, MAIN_FILE, ConfigFile
+from .types import _MISSING, _NOT_GIVEN, MAIN_FILE, ConfigFile, NodeKey
 
 if TYPE_CHECKING:                        # static view only; never executed
     from albuswall.core import Container
@@ -76,6 +76,7 @@ __all__ = [
     "CONFIGUE_KEY",
     "ConfigSpec",
     "PATH_BUILDERS",
+    "SHIPPED_ITEMS",
     "STATE_NAMESPACE_NAME",
     "declare_config",
     "registry_config",
@@ -118,6 +119,33 @@ PATH_BUILDERS: tuple[tuple[str, Callable[..., Path]], ...] = (
     ("log", platform_path.log_dir),
     ("runtime", platform_path.runtime_dir),
     ("preference", platform_path.preference_dir),
+)
+
+#: Rows the shipped ``conf.ini`` writes but ``PATH_BUILDERS`` does not: the
+#: ``(path, default text)`` of every *live* entry of the packaged template that is
+#: not already declared by an app module (``[log]`` belongs to
+#: :class:`albuswall.log.bootstrap.LogConf`).
+#:
+#: They are declarations like any other, and a read only ever *fills* a declared
+#: row — :func:`albuswall.configue.loader.load` skips a path the table does not
+#: know — so without them the shipped file's own entries would be dropped on the
+#: first boot. The default text is the template's text, templates included: the
+#: resolver expands ``${path:preference}`` / ``${ui:theme}`` when the value is
+#: read, so a file that does not mention the key still answers the shipped value.
+SHIPPED_ITEMS: tuple[tuple[NodeKey, str], ...] = (
+    (("path", "theme"), "${path:preference}/theme"),
+    (("path", "icons"), "${path:theme}/${ui:theme}/icons"),
+    (("files", "log"), "log_config.ini"),
+    (("files", "db"), "db.db"),
+    (("files", "main_window_qss"), "main_window.qss"),
+    (("files", "app_icon"), "albuswall.svg"),
+    (("files", "album_button"), "album_button.svg"),
+    (("files", "search_button"), "search_button.svg"),
+    (("files", "more_button"), "more_button.svg"),
+    (("files", "favorite_icon"), "favorite_icon.svg"),
+    (("ui", "language"), "en_US"),
+    (("ui", "theme"), "default"),
+    (("ui", "ui"), "builtin"),
 )
 
 #: Name of the state namespace inside a facade, next to ``"default"``.
@@ -225,6 +253,7 @@ def declare_config(
     app: str | None = None,
     author: str | None = None,
     builders: Iterable[tuple[str, Callable[..., Path]]] = PATH_BUILDERS,
+    shipped: Iterable[tuple[NodeKey, str]] = SHIPPED_ITEMS,
     base: ConfigFile | None = None,
     state: Namespace | None = None,
 ) -> Namespace:
@@ -235,6 +264,11 @@ def declare_config(
     - the platform directories of ``builders`` become ``("path", "cache")`` …
       ``("path", "preference")`` items of that file, annotated :class:`pathlib.Path`
       and keeping the native :mod:`albuswall.utils.platform_path` value;
+    - ``shipped`` (the rows the packaged file writes, :data:`SHIPPED_ITEMS`) are
+      declared as **text** items whose default is the template's own text, so the
+      file only has to *fill* them: a read never invents a row, a missing entry
+      falls back to the shipped default, and the ${...} references in those
+      defaults are expanded on read like any other value;
     - the file whose items also answer ``${name}`` for every other file (the
       interpolation default layer, see
       :func:`albuswall.configue.registry.get_value`) is recorded as the namespace's
@@ -283,6 +317,16 @@ def declare_config(
                 annotation=Path,
                 default=value,
             ),
+        )
+
+    # The entries the packaged file writes: declarations, not rows the read builds
+    # for itself (``loader.load`` skips an undeclared path and says so).
+    for path, value in shipped:
+        if get_item(ns, file, path) is not None:
+            continue
+        register_item(
+            ns,
+            ConfigItem(path=path, file=file, annotation=str, default=value),
         )
 
     # The total base of the platform paths: the config directory, on the namespace

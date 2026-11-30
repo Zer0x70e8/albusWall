@@ -333,6 +333,31 @@ def _file_of(source: Source, file: Optional[str]) -> str:
     return file if file is not None else str(source)
 
 
+#: How many skipped paths one WARNING spells out; the rest are counted.
+_SKIPPED_REPORTED: int = 5
+
+
+def _report_skipped(file: str, skipped: list[NodeKey]) -> None:
+    """One WARNING per file for the entries its declaration does not know.
+
+    ``auto_register=False`` skips a path without a word, and a skipped path is
+    almost always a typo (``levle``) or a leftover from an older version, so the
+    file says *what* it dropped instead of leaving the user to diff the tables.
+    Aggregated per file: a large file must not turn this into one line per key.
+    """
+    shown = ", ".join(".".join(str(part) for part in p) for p in skipped[:_SKIPPED_REPORTED])
+    rest = len(skipped) - _SKIPPED_REPORTED
+    tail = f" (and {rest} more)" if rest > 0 else ""
+    _log.warning(
+        "%s: %d entr%s not declared; skipped: %s%s",
+        file,
+        len(skipped),
+        "y" if len(skipped) == 1 else "ies",
+        shown,
+        tail,
+    )
+
+
 def load(
     namespace: Namespace,
     source: Source,
@@ -341,7 +366,7 @@ def load(
     file: Optional[str] = None,
     annotation: Any = None,
     default: Any = _MISSING,
-    auto_register: bool = True,
+    auto_register: bool = False,
     force_file: bool = True,
     is_leaf: Optional[LeafPredicate] = None,
 ) -> int:
@@ -365,6 +390,15 @@ def load(
       whatever the reader did with the duplicates (INI keeps the last one it met);
       that is the reader's leniency, not a contract. A config that depends on
       repeating a key is out of scope — spell distinct paths instead.
+
+    A file only ever *fills* the item table; it never seeds it. ``auto_register``
+    is the exception and it is off by default: an entry whose path no declaration
+    (or earlier row) knows is **skipped** — no row, no value — and the skipped
+    paths are reported with one WARNING per file, so a typo in the file is visible
+    instead of silently becoming a setting. With ``auto_register=True`` the loader
+    registers such a path itself, annotated ``spec.annotation`` (``str`` for INI,
+    ``object`` for JSON) and asking ``default`` for its default; that is a plugin
+    escape hatch, not the normal shape of a config.
     """
     key = _file_of(source, file)
     if is_file_loaded(namespace, key):
@@ -395,7 +429,7 @@ def reload(
     file: Optional[str] = None,
     annotation: Any = None,
     default: Any = _MISSING,
-    auto_register: bool = True,
+    auto_register: bool = False,
     force_file: bool = True,
     is_leaf: Optional[LeafPredicate] = None,
 ) -> int:
@@ -408,7 +442,8 @@ def reload(
 
     A re-read applies only the file's own content: a row that vanished from the
     file keeps its old value and its ``loaded`` flag. Nothing guesses "this key was
-    removed".
+    removed". ``auto_register`` is :func:`load`'s: off by default, so a key the
+    item table does not know is skipped on every read, not only on the first one.
     """
     return _apply_load(
         namespace,
@@ -431,7 +466,7 @@ def _apply_load(
     file: Optional[str] = None,
     annotation: Any = None,
     default: Any = _MISSING,
-    auto_register: bool = True,
+    auto_register: bool = False,
     force_file: bool = True,
     is_leaf: Optional[LeafPredicate] = None,
 ) -> int:
@@ -456,6 +491,12 @@ def _apply_load(
     clean. The file itself is marked loaded at the very end — after the leaves, so a
     read that failed halfway is not remembered as done, and even a read that applied
     nothing is recorded.
+
+    Skipped paths (``auto_register=False`` and the table does not know them) are
+    collected and reported once per file, after the read: one WARNING naming the
+    file and up to :data:`_SKIPPED_REPORTED` paths, plus a count of the rest. The
+    row set is a declaration, so "the file wrote a key nobody declared" is a
+    problem to surface, not one to absorb — see :func:`load`.
     """
     resolved = resolve_source(namespace, source)
     fmt = (format or _detect_format(resolved)).lower()
@@ -470,6 +511,7 @@ def _apply_load(
     frow = register_file(namespace, file_path, force=force_file)
 
     applied = 0
+    skipped: list[NodeKey] = []
     for event in events:
         if not isinstance(event, Raw):        # collected before it is delivered
             continue
@@ -477,6 +519,7 @@ def _apply_load(
             # The row stands for the file from here on: same key, no re-spelling.
             if get_item(namespace, frow, path) is None:
                 if not auto_register:
+                    skipped.append(path)
                     continue
                 register_item(
                     namespace,
@@ -485,6 +528,8 @@ def _apply_load(
             _write_loaded(namespace, frow, path, value)
             applied += 1
 
+    if skipped:
+        _report_skipped(file_path, skipped)
     mark_file_loaded(namespace, frow)               # the reading happened
     return applied
 
