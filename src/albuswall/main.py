@@ -33,13 +33,19 @@
 动，``load`` 写进去的行是干净的。
 """
 
-from __future__ import annotations
-
+# 故意不写 ``from __future__ import annotations``：本文件里立刻声明的
+# ``@configclass`` 字段要拿到**真实类型**（``str``），而不是字符串 ``"str"``——
+# 配置表的重复声明检查按注解对象比较，字符串与类型不是同一个。
 import gc
 import logging
 
 from albuswall.command import registry_command_registry
-from albuswall.configue.bootstrap import registry_config, setup_config
+from albuswall.configue import configclass
+from albuswall.configue.bootstrap import (
+    CONFIG_FILE_NAME,
+    registry_config,
+    setup_config,
+)
 from albuswall.core import Application, Container, ExitCode, Runtime
 from albuswall.infrastructure import registry_infrastructure
 from albuswall.log import getLogger
@@ -97,6 +103,17 @@ def _boot(app: Application) -> None:
 
     # phase 7: service
     register_service(container)
+
+    # phase 8: 声明并读取两个用户目录 —— 声明写在**使用方**，装配层不知道这些键
+    @configclass(CONFIG_FILE_NAME, ("path",))
+    class UserPaths:
+        """``[path]`` 段里用户可见的两个目录（默认配置里已给出）。"""
+
+        theme: str
+        icons: str
+
+    for name in ("theme", "icons"):
+        print(f"[path] {name} = {UserPaths.current(name)}")
 
     _logger.debug("Program boot registry finished.")
     app.on_exit(lambda: _logger.debug("Program stop."))

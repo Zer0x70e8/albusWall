@@ -7,7 +7,7 @@ A clean grid gallery for your ricing shots.
 Additional subtitles:
 ...
 """
-from importlib.metadata import version, PackageNotFoundError
+from importlib.metadata import PackageNotFoundError, version
 
 __title__ = "AlbusWall"
 __author__ = "Zer0x70e8"
@@ -18,6 +18,16 @@ __version__ = "1.2.0"
 #: 配置器（``configue.bootstrap``）注册的就是它，``[log]`` / 服务段的声明也以它
 #: 为 ``file`` 键；
 __config_file_name__ = "config.ini"
+
+#: 日志结构文件名（``logging.config`` 格式）：同样是**唯一**定义点。
+#: ``log.bootstrap`` 的默认值、随包模板的落点、缺文件时的缺省路径都用它。
+__log_config_file_name__ = "log_config.ini"
+
+#: **配置资源**的版本号，与项目主版本（:data:`__version__`）**无关**。
+#:
+#: 只有 ``resources/config/`` 里模板的内容变了才 +1：它回答的是「用户配置目录里的
+#: 那份默认配置是从哪一版资源播种的」，``infrastructure.seed`` 把它写进标识文件。
+__config_resource_version__ = "1"
 
 try:
     __version__ = version("albuswall")
