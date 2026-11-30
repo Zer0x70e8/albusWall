@@ -107,17 +107,24 @@ def remove_file(path: str | Path) -> bool:
 
 
 def read_secret(path: str | Path) -> bytes | None:
-    """读一个密钥文件。
+    """读一个密钥文件：**逐字节原样返回**，不做任何裁剪。
+
+    密钥是 32 字节随机数，任何字节（包括 ``\n`` / ``\t`` / ``\x0b`` 这些「空白」）
+    都可能出现在末尾——而 authkey 必须两端**完全一致**才能握手。所以这里不能
+    ``strip()`` 也不能 ``rstrip()``：一旦吃掉尾部字节，客户端读到的密钥就比端点
+    生成的短一截，症状是随机的 ``digest sent was rejected`` / 探活偶发失败。
+
+    唯一被当成「没有密钥」的是空文件与纯空白文件（它们不可能是合法随机密钥，
+    出现即说明文件损坏，交由 :func:`create_secret` 重建）。
 
     Returns:
-        去掉首尾空白的字节；文件不存在 / 读不了 / 内容为空（含只有换行）
-        时返回 ``None``——「没有可用的密钥」，由调用方决定要不要建。
+        密钥字节；文件不存在 / 读不了 / 内容为空或纯空白时返回 ``None``。
     """
     try:
         data = Path(path).read_bytes()
     except OSError:
         return None
-    return data.strip() or None
+    return data if data.strip() else None
 
 
 def create_secret(
