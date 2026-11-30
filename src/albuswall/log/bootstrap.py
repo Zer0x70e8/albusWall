@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 import albuswall
-from albuswall.__about__ import __config_file_name__
+from albuswall.__about__ import __config_file_name__, __log_config_file_name__
 from albuswall.configue import (
     DEFAULT_NAMESPACE_NAME,
     MISSING,
@@ -94,7 +94,9 @@ __all__ = [
 LOGGER_NAME: Final[str] = albuswall.__name__
 
 #: ``log_config.ini`` 的默认文件名（``[log] config`` 留空时用它）。
-LOG_CONFIG_FILE_NAME: Final[str] = "log_config.ini"
+#: 名字只在 ``albuswall.__about__`` 定义一次：随包模板的落点（
+#: ``infrastructure.seed``）用的也是它。
+LOG_CONFIG_FILE_NAME: Final[str] = __log_config_file_name__
 
 #: ``[log]`` 段名与两个 key。
 LOG_SECTION: Final[str] = "log"

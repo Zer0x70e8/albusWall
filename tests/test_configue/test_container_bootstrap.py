@@ -10,10 +10,10 @@ What these cases pin, in the order the phases guarantee it:
   opened before phase 2;
 - the main namespace carries the eight ``path.*`` items as ``Path`` values, the
   configured config file and the configured base dir;
-- the cache directory is seeded (template copied, existing file never overwritten)
-  *before* the ``cache`` namespace is read;
-- a missing ``config.ini`` is a warning, not a failed boot: declared defaults are the
-  whole config then;
+- phase 1 seeds both directories: with no ``resource.version`` marker it copies the
+  shipped ``config.ini`` / ``log_config.ini`` and the cache template in, never
+  overwriting a file that is already there, then writes the marker;
+- a file deleted *after* phase 1 is a warning, not a failed boot;
 - the facade's three namespaces are ``default`` / ``cache`` / ``state``, and the two
   container keys ``config`` / ``configue`` are the same object;
 - phase 2 refuses to run without phase 1 (a boot-order error, not a guess).
@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from albuswall.__about__ import __config_resource_version__
 from albuswall.configue import (
     CACHE_NAMESPACE_NAME,
     CONFIG_KEY,
@@ -40,6 +41,8 @@ from albuswall.configue import (
 from albuswall.configue.bootstrap import CONFIG_FILE_NAME, PATH_BUILDERS
 from albuswall.core import Container
 from albuswall.core.errors import MissingDependencyError
+from albuswall.infrastructure.seed import RESOURCE_MARKER
+from albuswall.log.bootstrap import LOG_CONFIG_FILE_NAME
 
 pytestmark = [pytest.mark.bootstrap, pytest.mark.full]
 
@@ -56,20 +59,20 @@ def container() -> Container:
 # ===========================================================================
 
 def test_registry_config_stores_the_spec(container, tmp_path):
-    spec = registry_config(container, config_dir=tmp_path)
+    spec = registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
 
     assert isinstance(spec, ConfigSpec)
     assert container.require(CONFIG_SPEC_KEY) is spec
     assert spec.config_file == CONFIG_FILE_NAME
     assert spec.cache_file == CACHE_FILE
-    # No cache_dir override: the platform directory the ``path.cache`` item holds.
-    assert spec.cache_dir == get_value(
-        DefaultNamespace, CONFIG_FILE_NAME, ("path", "cache"),
-    )
+    assert spec.cache_dir == tmp_path                   # the override, not the platform one
+    # The ``path.cache`` item still holds the platform directory: the override moves
+    # the cache namespace's base dir, not the declarative value.
+    assert get_value(DefaultNamespace, CONFIG_FILE_NAME, ("path", "cache")) != tmp_path
 
 
 def test_registry_config_registers_the_main_file(container, tmp_path):
-    spec = registry_config(container, config_dir=tmp_path)
+    spec = registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
 
     row = DefaultNamespace.files[spec.config_file]
     assert row.manual is True                          # only manual rows are read
@@ -77,7 +80,7 @@ def test_registry_config_registers_the_main_file(container, tmp_path):
 
 
 def test_registry_config_seeds_the_eight_path_items(container, tmp_path):
-    registry_config(container, config_dir=tmp_path)
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
 
     declared = {path for _fid, path in DefaultNamespace.config_items}
     assert {("path", name) for name, _ in PATH_BUILDERS} <= declared
@@ -89,7 +92,7 @@ def test_registry_config_seeds_the_eight_path_items(container, tmp_path):
 
 def test_registry_config_does_not_read_any_file(container, tmp_path):
     (tmp_path / CONFIG_FILE_NAME).write_text("boom =\n", encoding="utf-8")
-    spec = registry_config(container, config_dir=tmp_path)
+    spec = registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
 
     # Nothing was loaded: the count is what phase 2 would report, not phase 1.
     assert DefaultNamespace.item_states == {}
@@ -153,7 +156,7 @@ def test_setup_config_seeds_then_reads_the_cache_file(container, tmp_path):
 def test_setup_config_loads_the_user_config(container, tmp_path):
     (tmp_path / CONFIG_FILE_NAME).write_text(
         "[log]\nlevel = DEBUG\n", encoding="utf-8",
-    )
+    )  # seeding leaves it alone
     registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
     setup_config(container)
 
@@ -161,12 +164,53 @@ def test_setup_config_loads_the_user_config(container, tmp_path):
     assert DefaultNamespace.files[CONFIG_FILE_NAME].loaded is True
 
 
-def test_setup_config_survives_a_missing_config(container, tmp_path, caplog):
+def test_registry_config_seeds_the_shipped_config(container, tmp_path):
     registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+
+    # A fresh install: the shipped defaults are copied in, so the first read has
+    # something to read (behaviour is unchanged from the template, not empty).
+    for name in (CONFIG_FILE_NAME, LOG_CONFIG_FILE_NAME):
+        seeded = tmp_path / name
+        assert seeded.is_file(), f"{name} was not seeded"
+        assert "albuswall" in seeded.read_text(encoding="utf-8")
+
+    # ...and the marker records which config *resource* version seeded the dir.
+    assert (tmp_path / RESOURCE_MARKER).read_text(encoding="utf-8").strip() == (
+        __config_resource_version__
+    )
+
+
+def test_registry_config_never_overwrites_an_existing_file(container, tmp_path):
+    mine = tmp_path / CONFIG_FILE_NAME
+    mine.write_text("[log]\nlevel = DEBUG\n", encoding="utf-8")
+    (tmp_path / LOG_CONFIG_FILE_NAME).write_text("# mine\n", encoding="utf-8")
+
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+
+    assert mine.read_text(encoding="utf-8") == "[log]\nlevel = DEBUG\n"
+    assert (tmp_path / LOG_CONFIG_FILE_NAME).read_text(encoding="utf-8") == "# mine\n"
+    assert (tmp_path / RESOURCE_MARKER).is_file()
+
+
+def test_registry_config_does_not_seed_a_marked_directory(container, tmp_path):
+    (tmp_path / RESOURCE_MARKER).write_text("1\n", encoding="utf-8")
+
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+
+    # The marker means "this directory was already seeded": nothing is copied, even
+    # a file that is missing now.
+    assert not (tmp_path / CONFIG_FILE_NAME).exists()
+    assert not (tmp_path / LOG_CONFIG_FILE_NAME).exists()
+
+
+def test_setup_config_warns_when_the_file_disappeared(container, tmp_path, caplog):
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+    # Deleted between the phases: seeding already ran, so this is the reporter's case.
+    (tmp_path / CONFIG_FILE_NAME).unlink()
+
     with caplog.at_level("WARNING", logger="albuswall.configue.bootstrap"):
         facade = setup_config(container)
 
-    # A fresh install has no config.ini: declared defaults are the whole config.
     assert isinstance(facade, Configue)
     assert DefaultNamespace.files[CONFIG_FILE_NAME].loaded is False
     assert "does not exist yet" in caplog.text
