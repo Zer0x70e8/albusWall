@@ -17,13 +17,14 @@ Two layers live here:
 **wiring** — what ``main.py`` calls, in two phases
 
 * :func:`registry_config` — phase 1: decide the environment (which directories,
-  which file names), run the declarations, create the ``cache`` namespace and put
-  the resulting :class:`ConfigSpec` in the container; the identity comes from
+  which file names), run the declarations, create the ``cache`` namespace, seed the
+  two directories with the shipped defaults (never overwriting a file) and put the
+  resulting :class:`ConfigSpec` in the container; the identity comes from
   :data:`APP_NAME` / :data:`APP_AUTHOR`, i.e. ``albuswall.__about__``;
 * :func:`setup_config` — phase 2: build the :class:`~.configue.Configue` facade over
   three namespaces (``default`` = main config, ``cache`` = cache metadata, ``state``
-  = runtime state), seed the cache directory, load every explicitly registered file
-  and put the facade in the container under ``config`` / ``configue``.
+  = runtime state), load every explicitly registered file and put the facade in the
+  container under ``config`` / ``configue``.
 
 The container is used as a **duck-typed mapping** (``set`` / ``get`` /
 ``require``), so this package imports no application module at import time: a
@@ -141,6 +142,18 @@ def _cache_file_name() -> str:
     from albuswall.infrastructure.cache import CACHE_FILE_NAME  # noqa: PLC0415
 
     return CACHE_FILE_NAME
+
+
+def _ensure_config_dir_ready(config_dir: Path) -> None:
+    """Seed the config directory: the shipped defaults, never an existing file.
+
+    A fresh install has no ``config.ini``; without this step the first boot would run
+    on declared defaults and the next one would still have no file to read. The user's
+    directory is only ever *added to*: a file that is already there is left untouched.
+    """
+    from albuswall.infrastructure.seed import ensure_config_files  # noqa: PLC0415
+
+    ensure_config_files(config_dir)
 
 
 def _ensure_cache_dir_ready(cache_dir: Path) -> None:
@@ -330,9 +343,12 @@ def registry_config(
        declaration just registered (the platform cache directory by default);
     4. the cache namespace: a fresh :class:`~.models.Namespace` with one manually
        registered file and the cache directory as its base;
-    5. ``container.set(CONFIG_SPEC_KEY, spec)``.
+    5. both directories are **seeded**: the shipped ``config.ini`` /
+       ``log_config.ini`` and the cache template are copied in when missing, and an
+       existing file is never overwritten;
+    6. ``container.set(CONFIG_SPEC_KEY, spec)``.
 
-    Nothing is read here: no file is opened until :func:`setup_config`.
+    No config file is *read* here: the first read happens in :func:`setup_config`.
 
     That ordering is also a limit worth knowing: the two directories come from a
     *config item's current value at phase 1*, i.e. its declared default, because the
@@ -379,6 +395,14 @@ def registry_config(
     register_file(cache_ns, resolved_cache_file, force=True)
     cache_ns.base_dir = resolved_cache
 
+    # Prepare the two directories this phase just decided: the platform layers may
+    # create them (``platform_path.setup(create=True)``), but the *files* are ours —
+    # only a missing file is written, never an existing one.
+    base_dir = main_ns.base_dir
+    if base_dir is not None:
+        _ensure_config_dir_ready(Path(base_dir))
+    _ensure_cache_dir_ready(Path(resolved_cache))
+
     spec = ConfigSpec(
         namespace=main_ns,
         cache_namespace=cache_ns,
@@ -419,14 +443,13 @@ def setup_config(container: Container) -> Configue:
 
     1. :data:`CONFIG_SPEC_KEY` must be in the container (:func:`registry_config`
        ran): a missing spec is a boot-order error, not something to guess;
-    2. the cache directory is seeded (:func:`_ensure_cache_dir_ready`) — the cache
-       file must exist before its namespace is read;
-    3. the facade is built over three namespaces: ``default`` (main config),
+    2. the facade is built over three namespaces: ``default`` (main config),
        ``cache`` and ``state``;
-    4. ``facade.load()`` reads every manually registered file; a file that cannot be
-       read is reported and skipped (:func:`_report_load_failure`), so one missing
-       user file never costs the rest of the boot;
-    5. the facade goes into the container under ``config`` and ``configue`` — what
+    3. ``facade.load()`` reads every manually registered file; a file that cannot be
+       read is reported and skipped (:func:`_report_load_failure`), so one bad file
+       never costs the rest of the boot (after seeding, only a *deleted* file or an
+       unreadable one gets here);
+    4. the facade goes into the container under ``config`` and ``configue`` — what
        the ``config`` slot and every consumer read.
 
     Args:
@@ -439,8 +462,6 @@ def setup_config(container: Container) -> Configue:
         MissingDependencyError: phase 1 has not run.
     """
     spec: ConfigSpec = container.require(CONFIG_SPEC_KEY)
-
-    _ensure_cache_dir_ready(spec.cache_dir)
 
     facade = Configue({
         DEFAULT_NAMESPACE_NAME: spec.namespace,
