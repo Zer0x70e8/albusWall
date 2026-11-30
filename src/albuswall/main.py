@@ -8,7 +8,10 @@
       + infrastructure.ipc / platform / fs
       + configue（声明表 + 加载器 + 解析器 + 写回 + 容器装配两阶段）
       + command + service.command（命令注册表、分派、IPC 适配器）
+      + service.config_settings（软件设置的读写门面）
       + handlers/builtin.py（ping / version / parse / help 四条诊断命令）
+      + handlers/config/（config.list / get / set / reset / status / flush / files
+        七条设置命令）
 
 启动顺序：
 
@@ -26,11 +29,12 @@
 4. ``main_loop``：headless 主循环（阻塞、0 CPU、响应 SIGINT/SIGTERM）；
 5. ``command_registry`` / ``ipc`` / ``service``：注册命令注册表、IPC 端点与
    命令服务；
-6. ``on_loop``：装配 ``handlers``（``builtin``）→ ``freeze()`` → 挂上 IPC
-   handler。
+6. ``on_loop``：装配 ``handlers``（``builtin`` + ``config``）→ ``freeze()`` →
+   挂上 IPC handler。
 
 退出时写回被调用方改过的配置行（``Configue.flush``）：没人改过就一个字节都不
-动，``load`` 写进去的行是干净的。
+动，``load`` 写进去的行是干净的。``config.set`` / ``config.reset`` 改的就是这些
+行，所以「改了设置但没敲 ``config.flush``」也不会丢——进程正常退出时写回。
 """
 
 # 故意不写 ``from __future__ import annotations``：本文件里立刻声明的
