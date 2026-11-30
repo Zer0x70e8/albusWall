@@ -18,6 +18,7 @@ from albuswall.command import Command, CommandRegistry, Param
 from albuswall.core import Container
 
 from ..exceptions import UnknownCommand
+from ..humanize import check_exclusive, first_line, text_table
 
 
 def setup(registry: CommandRegistry, container: Container) -> None:
@@ -45,20 +46,27 @@ def setup(registry: CommandRegistry, container: Container) -> None:
     @registry.command(
         "help",
         help_="列出命令或查看某命令的详细帮助"
-              "（--all 含隐藏，--json 机器可读）",
+              "（--all 含隐藏；默认文本，--json 机器可读，--human 同默认）",
         params=(),
         pass_raw=True,
         pass_subject=True,
     )
     def help_cmd(args: list, kwargs: dict, *, subject=frozenset()) -> Any:
         reg = registry
-        # 开关只认 ``kwargs``：``--all`` / ``--json`` 由入口
-        # （``albuswall1.command.argv``，CLI 与 GUI 共用同一份标准）解析成
+        # 开关只认 ``kwargs``：``--all`` / ``--json`` / ``--human`` 由入口
+        # （``albuswall.command.argv``，CLI 与 GUI 共用同一份标准）解析成
         # kwargs，handler 不再从 ``args`` 里扫字面量。``args`` 因此只剩位置
         # 参数（要查看的命令名），``help -- --json`` 这类写法也不会再被误判
         # 成开关。
+        #
+        # ``help`` 与 ``config.*`` 的区别只有**默认值**：帮助天然是给人看的，所以
+        # 这里默认文本、``--json`` 才是机器可读那份；两个开关的互斥规则仍走
+        # ``humanize`` 的同一份实现，不在这里重写一遍判断。
         include_hidden = bool(kwargs.get("all", False))
         as_json = bool(kwargs.get("json", False))
+        check_exclusive(
+            human=bool(kwargs.get("human", False)), json=as_json,
+        )
         targets = list(args)
 
         if as_json:
@@ -87,10 +95,10 @@ def setup(registry: CommandRegistry, container: Container) -> None:
 
 
 # ==================== 格式化工具 ====================
-
-def _first_line(s: str) -> str:
-    return s.split("\n", 1)[0] if s else ""
-
+#
+# "取首行 / 按列对齐"是通用版式，实现只有一份，在 ``service/command/humanize.py``；
+# 本文件只保留 ``help`` 自己的形状：命令行表 / 参数表（一张固定 26 列宽的窄表，
+# 与用量行同形，不适合按数据算列宽）。排版细节不在这里重写。
 
 def _param_usage(p: Param) -> str:
     if p.kind == "pos":
@@ -154,17 +162,17 @@ def _format_list(reg, *, include_hidden: bool, subject) -> str:
     def emit(paths: list[str]) -> list[str]:
         if not paths:
             return []
-        width = max(len(p) for p in paths) + 2
-        out = []
+        rows = []
         for p in paths:
             cmd = reg.get(p)
-            h = _first_line(cmd.help) if cmd else ""
-            extra = (
-                f"  (别名: {', '.join(cmd.aliases)})"
-                if cmd and cmd.aliases else ""
-            )
-            out.append(f"  {p:<{width}}{h}{extra}".rstrip())
-        return out
+            rows.append([
+                p,
+                first_line(cmd.help) if cmd else "",
+                f"(别名: {', '.join(cmd.aliases)})"
+                if cmd and cmd.aliases else "",
+            ])
+        # 无表头、两倍宽度间隙：与既有 ``help`` 版式逐字一致（见 humanize.text_table）。
+        return text_table(None, rows).split("\n")
 
     lines: list[str] = []
     if ungrouped:
@@ -226,7 +234,7 @@ def _format_detail(reg, cmd: Command, *, subject) -> str:
     if cmd.hidden:
         status += ", hidden"
 
-    out = [f"{cmd.path} — {_first_line(cmd.help) or '(无帮助)'}", "", "用法:"]
+    out = [f"{cmd.path} — {first_line(cmd.help) or '(无帮助)'}", "", "用法:"]
     out.append(f"  {_usage_line(cmd)}")
     if cmd.aliases:
         out.append(f"别名: {', '.join(cmd.aliases)}")
@@ -241,6 +249,6 @@ def _format_detail(reg, cmd: Command, *, subject) -> str:
         for c in sorted(cmd.children):
             sub = reg.get(c)
             out.append(
-                f"  {c:<24}{_first_line(sub.help) if sub else ''}".rstrip()
+                f"  {c:<24}{first_line(sub.help) if sub else ''}".rstrip()
             )
     return "\n".join(out)
