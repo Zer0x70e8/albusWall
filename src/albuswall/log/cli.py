@@ -10,7 +10,7 @@ from .filters import BelowLevel
 from .logger import getLogger
 from .common import to_levelno
 
-DEFAULT_CLI_LOGGER = "albuswall1.cli"
+DEFAULT_CLI_LOGGER = "albuswall.cli"
 
 
 def setup_cli_logging(

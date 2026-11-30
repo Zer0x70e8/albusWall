@@ -1,0 +1,318 @@
+# test_bootstrap: the cli subpackage's IPC wiring smoke.
+
+"""``cli`` 这一层只做一次登记：端点管理器与服务进容器，时机交给 ``Application``
+钩子（``on_init`` bind、``on_loop`` 挂 handler、``on_exit`` 收尾）。
+
+用例全部用**临时端点 + 临时 authkey**，不碰用户真实的运行时目录：
+
+* 装配用例验证形状——谁是 ``ipc``、谁是 ``cli_service``、三条钩子各登记了几条；
+* 端到端用例**按钩子跑一遍**（init → loop），再以 ``IpcClient`` 走真实协议——
+  ``ping`` 由 IPC 层回，``help`` / ``version`` 由 ``cli._service`` 回，未知方法回
+  ``unknown_command``；``exit`` 钩子收尾后端点应消失。
+
+``Application.on_*`` 是全局的（真实入口每个进程只跑一次），所以这里用 autouse
+fixture 把 ``init`` / ``loop`` / ``exit`` 三条列表还原，并且只跑「本次
+``registry_cli`` 新加的那几条钩子」，避免跨用例污染。
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from types import SimpleNamespace
+
+import pytest
+
+import albuswall
+from albuswall.cli import registry_cli
+from albuswall.cli._service import CliService
+from albuswall.cli.bootstrap import (
+    CLI_MANAGER_KEY,
+    CLI_SECTION,
+    CLI_SERVICE_KEY,
+)
+from albuswall.configue import DefaultNamespace, configclass
+from albuswall.configue.bootstrap import (
+    CONFIG_FILE_NAME,
+    registry_config,
+    setup_config,
+)
+from albuswall.core import Container, hooks_map
+from albuswall.infrastructure.ipc import (
+    IPC_SECTION,
+    PROTOCOL_VERSION,
+    IpcClient,
+    IpcManager,
+    IpcRemoteError,
+    register_ipc,
+)
+
+pytestmark = [pytest.mark.bootstrap, pytest.mark.full]
+
+#: 测试端点共用的密钥：显式传入，端点服务端与客户端才能握手。
+AUTHKEY = b"albuswall-cli-bootstrap-test"
+
+_HOOK_NAMES = ("init", "loop", "exit")
+
+
+@pytest.fixture(autouse=True)
+def clean_app_hooks() -> Iterator[None]:
+    """``Application.on_*`` 是全局的：用例跑完把三条钩子列表还原。"""
+    saved = {name: list(hooks_map[name]) for name in _HOOK_NAMES}
+    yield
+    for name, hooks in saved.items():
+        hooks_map[name][:] = hooks
+
+
+def run_our_hooks(name: str, marks: dict[str, int], *args) -> None:
+    """只跑本次 ``registry_cli`` 新登记的钩子，顺序与 ``app.exec()`` 一致。"""
+    for hook in list(hooks_map[name])[marks[name]:]:
+        hook(*args)
+
+
+@pytest.fixture
+def boot(tmp_path):
+    """跑一次 ``registry_cli``：容器、端点、服务、以及三条钩子的起点。"""
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    container = Container()
+    endpoint = str(tmp_path / "ipc.sock")
+    service = registry_cli(container, endpoint=endpoint, authkey=AUTHKEY)
+    return SimpleNamespace(
+        container=container,
+        endpoint=endpoint,
+        service=service,
+        marks=marks,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 装配形状：一个函数，三条钩子
+# ---------------------------------------------------------------------------
+
+def test_registry_puts_manager_and_service_in_the_container(boot):
+    manager = boot.container.require(CLI_MANAGER_KEY)
+    service = boot.container.require(CLI_SERVICE_KEY)
+
+    assert isinstance(manager, IpcManager)
+    assert isinstance(service, CliService)
+    assert service is boot.service
+    assert manager.endpoint == boot.endpoint
+    # 别名指向同一个对象，不是第二份
+    assert boot.container.require("ipc_service") is manager
+
+
+def test_registry_binds_and_mounts_nothing_yet(boot):
+    """登记 ≠ 启动：端点还没 bind，handler 还没挂。"""
+    assert not os.path.exists(boot.endpoint)
+    assert boot.container.require(CLI_MANAGER_KEY).handler_enabled is False
+    assert boot.service.started is False
+
+
+def test_registry_registers_init_loop_and_exit_hooks(boot):
+    """init / exit 来自 ``register_ipc``，loop 来自 cli，exit 各加一条。"""
+    assert boot.marks["init"] + 1 == len(hooks_map["init"])
+    assert boot.marks["loop"] + 1 == len(hooks_map["loop"])
+    assert boot.marks["exit"] + 2 == len(hooks_map["exit"])
+    assert boot.service.started is False          # 只登记，不启动
+
+
+# ---------------------------------------------------------------------------
+# 钩子时序：init 先 bind，loop 才让业务面上线
+# ---------------------------------------------------------------------------
+
+def test_init_binds_and_loop_mounts_the_handler(boot):
+    manager: IpcManager = boot.container.require(CLI_MANAGER_KEY)
+
+    run_our_hooks("init", boot.marks)
+    assert os.path.exists(boot.endpoint)          # 端点在手 = 单实例锁
+    assert boot.service.started is False          # 业务面还没上线
+
+    run_our_hooks("loop", boot.marks, object())
+    assert boot.service.started is True
+    assert manager.handler_enabled is True
+
+
+def test_exit_unmounts_the_handler_and_removes_the_endpoint(boot):
+    run_our_hooks("init", boot.marks)
+    run_our_hooks("loop", boot.marks, object())
+
+    run_our_hooks("exit", boot.marks)
+
+    assert boot.service.started is False
+    assert boot.container.require(CLI_MANAGER_KEY).handler_enabled is False
+    assert not os.path.exists(boot.endpoint)
+
+
+# ---------------------------------------------------------------------------
+# 端到端：按钩子跑起来，走真实协议
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def running(boot):
+    """“启动”一次：init → loop；用例结束无论成败都跑 exit 收尾。"""
+    run_our_hooks("init", boot.marks)
+    run_our_hooks("loop", boot.marks, object())
+    try:
+        yield boot.container.require(CLI_MANAGER_KEY)
+    finally:
+        run_our_hooks("exit", boot.marks)
+
+
+def test_ping_is_answered_by_the_ipc_layer(running: IpcManager):
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        info = client.ping()
+    assert info["pid"] is not None
+    assert info["endpoint"] == running.endpoint
+    assert info["protocol_version"] == PROTOCOL_VERSION
+    assert info["handler_enabled"] is True
+
+
+def test_help_lists_the_builtin_methods(running: IpcManager):
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        result = client.call("help")
+    assert result["methods"] == ["help", "version"]
+    assert result["protocol_version"] == PROTOCOL_VERSION
+
+
+def test_version_reports_both_versions(running: IpcManager):
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        result = client.call("version")
+    assert result["version"] == albuswall.__version__
+    assert result["protocol_version"] == PROTOCOL_VERSION
+
+
+def test_unknown_method_is_a_remote_error(running: IpcManager):
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        with pytest.raises(IpcRemoteError) as caught:
+            client.call("nope")
+    assert caught.value.code == "unknown_command"
+    assert caught.value.exit_code == 64          # ExitCode.USAGE_ERROR
+
+
+def test_bad_params_shape_is_a_remote_error(running: IpcManager):
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        with pytest.raises(IpcRemoteError) as caught:
+            client.call_raw({"method": "help", "params": [1, 2]})
+    assert caught.value.code == "bad_request"
+    assert caught.value.exit_code == 64
+
+
+def test_unknown_method_keeps_the_endpoint_alive(running: IpcManager):
+    """一条坏请求只影响它自己：连接线程吞掉异常，服务继续应答。"""
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        with pytest.raises(IpcRemoteError):
+            client.call("nope")
+    with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
+        assert client.ping()["endpoint"] == running.endpoint
+
+
+# ---------------------------------------------------------------------------
+# 两个开关：[cli] enabled / [ipc] enabled
+#
+# 读的是主配置文件里的两个声明项（``CliConf`` / ``IpcConf``）。本仓库的
+# ``tests/conftest.py`` 会在每个用例前后清空 ``DefaultNamespace``，而声明只在
+# import 时执行一次，所以用例里要先把声明**在用例内部**重做一遍，再走
+# ``registry_config`` + ``setup_config`` 读文件——顺序与 ``main._boot`` 一致
+# （声明先于加载）。
+# ---------------------------------------------------------------------------
+
+def _config_container(tmp_path, text: str) -> Container:
+    """装好配置门面的容器：配置目录里先写好 ``text``，再走两个装配阶段。"""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_text(text, encoding="utf-8")
+    container = Container()
+    registry_config(
+        container,
+        config_dir=config_dir,
+        cache_dir=tmp_path / "cache",
+    )
+    setup_config(container)
+    return container
+
+
+def test_cli_disabled_in_config_keeps_ipc_running(tmp_path, caplog):
+    """``[cli] enabled = false``：命令面不挂，IPC 端点照旧 bind（ping 可用）。"""
+
+    @configclass(CONFIG_FILE_NAME, (CLI_SECTION,), namespace=DefaultNamespace)
+    class _DeclaredCli:
+        enabled: bool = True
+
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    container = _config_container(tmp_path, "[cli]\nenabled = false\n")
+    endpoint = str(tmp_path / "ipc.sock")
+
+    with caplog.at_level("INFO", logger="albuswall.cli.bootstrap"):
+        service = registry_cli(container, endpoint=endpoint, authkey=AUTHKEY)
+
+    assert service is None
+    assert container.get(CLI_SERVICE_KEY) is None
+    manager: IpcManager = container.require(CLI_MANAGER_KEY)
+    assert manager is not None
+    assert "IPC endpoint stays" in caplog.text
+
+    run_our_hooks("init", marks)
+    assert os.path.exists(endpoint)            # IPC 没有被一起禁用
+    assert manager.handler_enabled is False    # 但命令面没有上线
+    run_our_hooks("exit", marks)
+    assert not os.path.exists(endpoint)
+
+
+def test_ipc_disabled_in_config_makes_cli_refuse(tmp_path, caplog):
+    """``[ipc] enabled = false``：warning + 拒绝启动，什么都不登记。"""
+
+    @configclass(CONFIG_FILE_NAME, (IPC_SECTION,), namespace=DefaultNamespace)
+    class _DeclaredIpc:
+        enabled: bool = True
+
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    container = _config_container(tmp_path, "[ipc]\nenabled = false\n")
+    endpoint = str(tmp_path / "ipc.sock")
+
+    with caplog.at_level("WARNING", logger="albuswall.cli.bootstrap"):
+        service = registry_cli(container, endpoint=endpoint, authkey=AUTHKEY)
+
+    assert service is None
+    assert container.get(CLI_MANAGER_KEY) is None
+    assert container.get(CLI_SERVICE_KEY) is None
+    assert "CLI refused to start" in caplog.text
+    assert all(len(hooks_map[name]) == marks[name] for name in _HOOK_NAMES)
+    assert not os.path.exists(endpoint)
+
+
+def test_register_ipc_does_not_bind_when_ipc_is_disabled(tmp_path):
+    """``[ipc] enabled = false`` 是 IPC 自己的开关：直接登记也不 bind。"""
+
+    @configclass(CONFIG_FILE_NAME, (IPC_SECTION,), namespace=DefaultNamespace)
+    class _DeclaredIpc:
+        enabled: bool = True
+
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    container = _config_container(tmp_path, "[ipc]\nenabled = false\n")
+    endpoint = str(tmp_path / "ipc.sock")
+
+    register_ipc(container, endpoint=endpoint, authkey=AUTHKEY)
+
+    run_our_hooks("init", marks)
+    assert not os.path.exists(endpoint)
+    assert container.require(CLI_MANAGER_KEY).handler_enabled is False
+
+    run_our_hooks("exit", marks)
+    assert not os.path.exists(endpoint)
+
+
+def test_the_two_switches_can_be_overridden_explicitly(tmp_path, caplog):
+    """显式覆盖优先于配置：给 ``ipc=True`` 时不会被配置里的 ``false`` 拦住。"""
+    container = Container()
+    endpoint = str(tmp_path / "ipc.sock")
+
+    with caplog.at_level("WARNING", logger="albuswall.cli.bootstrap"):
+        refused = registry_cli(
+            container, endpoint=endpoint, authkey=AUTHKEY, ipc=False,
+        )
+    assert refused is None
+    assert container.get(CLI_MANAGER_KEY) is None
+
+    service = registry_cli(container, endpoint=endpoint, authkey=AUTHKEY,
+                           enabled=True, ipc=True)
+    assert isinstance(service, CliService)
