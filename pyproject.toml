@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "albuswall"
-version = "1.1.1"
+version = "1.2.0"
 description = "A modular, plugin-driven image gallery for Hyprland ricing screenshots."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -130,4 +130,5 @@ ignore = ["E501"]  # 交给 formatter
 "**/__main__.py" = ["T20"]  # 示例入口靠 print 给用户看结果
 "src/albuswall/tasks/demo.py" = ["T20"]  # 示例任务本体同样是演示输出
 "src/albuswall/client/cli.py" = ["T20"]  # CLI 的职责就是 print
+"src/albuswall/main.py" = ["T20"]  # 启动自检把配置项打到终端（phase 8）
 "scripts/*.py" = ["T20"]  # 构建 / 打包脚本靠 print 汇报
