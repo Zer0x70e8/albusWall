@@ -8,12 +8,19 @@ from typing import Any
 from ..models import FieldSpec
 
 
-def _make_init(field_names, specs):
+def _make_init(field_names, specs, has_value=None):
     """Build __init__ with dataclass semantics.
 
     Provided fields go straight to the registry through ``set_current``, bypassing
     ``__setattr__``, so a frozen class still initializes; missing required fields
     raise TypeError.
+
+    "Required" is a fact about the *slot*, not only about this declaration: a field
+    with no default of its own is still optional when the row already holds a value
+    — a default another declaration froze into it, or text a loader read from the
+    file. ``has_value`` is that question, asked at construction so a class declared
+    before its file is loaded is not defeated by the order. ``None`` means "ask
+    nothing": the local spec is then the only truth.
     """
     def __init__(self, *args, **kwargs):
         cls = type(self)
@@ -46,11 +53,14 @@ def _make_init(field_names, specs):
             if name in provided:
                 continue
             spec = specs.get(name)
-            if spec is None or not spec.has_default:
-                raise TypeError(
-                    f"{cls_name}.__init__() missing required "
-                    f"argument: '{name}'"
-                )
+            if spec is not None and spec.has_default:
+                continue
+            if has_value is not None and has_value(name):
+                continue
+            raise TypeError(
+                f"{cls_name}.__init__() missing required "
+                f"argument: '{name}'"
+            )
 
         for name in field_names:
             if name in provided:
@@ -134,6 +144,7 @@ def process_class(
     eq: bool = True,
     frozen: bool = False,
     unsafe_hash: bool = False,
+    has_value=None,
 ):
     """Inject the dunders, following dataclass rules.
 
@@ -144,11 +155,14 @@ def process_class(
     - ``__hash__``: unsafe_hash -> field hash; eq+frozen -> field hash; eq alone ->
       None (unhashable); ``eq=False`` -> untouched
     - ``frozen=True`` forbids overriding ``__setattr__`` (same as dataclass)
+    - ``has_value``: ``name -> bool``, the injected ``__init__``'s second opinion on
+      "does this field need an argument?" (see :func:`_make_init`); left out by
+      callers that have no registry to ask.
     """
     field_names = list(fields)
 
     if "__init__" not in cls.__dict__:
-        cls.__init__ = _make_init(field_names, specs)
+        cls.__init__ = _make_init(field_names, specs, has_value)
 
     if "__repr__" not in cls.__dict__:
         cls.__repr__ = _make_repr(field_names)

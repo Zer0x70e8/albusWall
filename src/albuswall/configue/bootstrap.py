@@ -104,6 +104,11 @@ CONFIG_FILE_NAME: str = __config_file_name__
 #: Two names carry a second meaning, and their builders are reused for it:
 #: ``config`` is the global default base dir, ``state`` is the base dir of the
 #: state namespace.
+#:
+#: The items are ordinary declarations, so a ``@configclass(file, ("path",))`` may
+#: declare the same fields and *share* them: one row per name, the value here is
+#: the default, and a field declared without a default is optional because the row
+#: already has one.
 PATH_BUILDERS: tuple[tuple[str, Callable[..., Path]], ...] = (
     ("cache", platform_path.cache_dir),
     ("temp", platform_path.temp_dir),
