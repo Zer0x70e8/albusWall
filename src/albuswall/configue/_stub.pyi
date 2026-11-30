@@ -220,6 +220,7 @@ APP_NAME: str
 APP_AUTHOR: str | None
 CONFIG_FILE_NAME: str
 PATH_BUILDERS: tuple[tuple[str, Callable[..., Path]], ...]
+SHIPPED_ITEMS: tuple[tuple[NodeKey, str], ...]
 STATE_NAMESPACE_NAME: str
 CACHE_NAMESPACE_NAME: str
 def state_namespace(namespace: object = ...) -> Namespace: ...
@@ -231,6 +232,7 @@ def declare_config(
     app: str | None = ...,
     author: str | None = ...,
     builders: Iterable[tuple[str, Callable[..., Path]]] = ...,
+    shipped: Iterable[tuple[NodeKey, str]] = ...,
     base: ConfigFile | None = ...,
     state: Namespace | None = ...,
 ) -> Namespace: ...

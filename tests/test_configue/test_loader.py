@@ -61,6 +61,35 @@ pytestmark = pytest.mark.full
 
 
 # ===========================================================================
+# The escape hatch, spelled once
+# ===========================================================================
+# The cases below pin the *pipeline* — reader -> transforms -> rows — with files
+# that carry no declaration at all, which is exactly the plugin escape hatch
+# (``auto_register=True``). The default read is declaration-only (a key nobody
+# declared is skipped and reported; see ``test_declaration_only.py``), so the
+# hatch is opened here once instead of at every call site below. A case that
+# passes ``auto_register`` explicitly still wins.
+_verbs = load, load_ini, load_json, reload_ini
+
+
+def load(ns, source, **kwargs):
+    return _verbs[0](ns, source, **{"auto_register": True, **kwargs})
+
+
+def load_ini(ns, source, **kwargs):
+    return _verbs[1](ns, source, **{"auto_register": True, **kwargs})
+
+
+def load_json(ns, source, **kwargs):
+    return _verbs[2](ns, source, **{"auto_register": True, **kwargs})
+
+
+def reload_ini(ns, source, **kwargs):
+    return _verbs[3](ns, source, **{"auto_register": True, **kwargs})
+
+
+
+# ===========================================================================
 # INI
 # ===========================================================================
 
@@ -315,6 +344,7 @@ def test_an_empty_file_counts_as_read_once(tmp_path):
 
 
 def test_auto_register_false_skips_unknown_keys(make_ini):
+    """``auto_register=False`` is the default read: no row, no value, no guess."""
     path = make_ini("[a]\nk = 1\n")
 
     assert load_ini(DefaultNamespace, path, auto_register=False) == 0
@@ -335,6 +365,7 @@ def test_auto_register_false_still_writes_known_keys(make_ini):
 
 
 def test_loader_registers_item_with_default_and_annotation(make_ini):
+    """The hatch's typing: ``annotation`` / ``default`` describe the row it creates."""
     path = make_ini("[a]\nk = 1\n")
 
     load_ini(DefaultNamespace, path, annotation=int, default=0)
