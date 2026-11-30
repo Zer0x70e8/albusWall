@@ -38,6 +38,24 @@ pytestmark = pytest.mark.full
 
 
 # ===========================================================================
+# The escape hatch, spelled once
+# ===========================================================================
+# The cases below pin the *facade* loop — which files get read, in what order,
+# how failures are reported — and feed files that carry no declaration at all.
+# That is the plugin hatch, ``auto_register=True``; the declaration-only default
+# has its own module (``test_declaration_only.py``). A case that passes
+# ``auto_register`` explicitly still wins.
+def load(cfg, refs=None, **kwargs):
+    """``Configue.load`` with the escape hatch open."""
+    return cfg.load(refs, **{"auto_register": True, **kwargs})
+
+
+def reread(cfg, refs=None, **kwargs):
+    """``Configue.reload`` with the escape hatch open."""
+    return cfg.reload(refs, **{"auto_register": True, **kwargs})
+
+
+# ===========================================================================
 # construction
 # ===========================================================================
 
@@ -142,7 +160,7 @@ def test_load_applies_registered_files(make_ini):
         host: str = "declared"
         port: str = "0"
 
-    applied = cfg.load()
+    applied = load(cfg)
 
     assert applied == {DEFAULT_NAMESPACE_NAME: 2}
     assert DB.current("host") == "localhost"
@@ -158,7 +176,7 @@ def test_load_returns_per_namespace_counts(make_ini):
     register_file(app, str(make_ini("[s]\na = 1\n", name="app.ini")))
     register_file(other, str(make_ini("[s]\nb = 2\nc = 3\n", name="other.ini")))
 
-    assert cfg.load([app, other]) == {"app": 1, "other": 2}
+    assert load(cfg, [app, other]) == {"app": 1, "other": 2}
 
 
 def test_load_accepts_namespace_name(make_ini):
@@ -166,7 +184,7 @@ def test_load_accepts_namespace_name(make_ini):
     path = make_ini("[s]\na = 1\n")
     register_file(DefaultNamespace, str(path))
 
-    assert cfg.load(DEFAULT_NAMESPACE_NAME) == {DEFAULT_NAMESPACE_NAME: 1}
+    assert load(cfg, DEFAULT_NAMESPACE_NAME) == {DEFAULT_NAMESPACE_NAME: 1}
 
 
 def test_load_namespaces_are_independent(make_ini):
@@ -176,7 +194,7 @@ def test_load_namespaces_are_independent(make_ini):
     register_file(a, str(make_ini("[s]\nv = A\n", name="a.ini")))
     register_file(b, str(make_ini("[s]\nv = B\n", name="b.ini")))
 
-    cfg.load([a, b])
+    load(cfg, [a, b])
 
     a_path, b_path = next(iter(a.files)), next(iter(b.files))
     assert get_value(a, a_path, ("s", "v")) == "A"
@@ -187,7 +205,7 @@ def test_load_unknown_namespace_raises():
     cfg = Configue()
 
     with pytest.raises(KeyError, match="namespace not registered"):
-        cfg.load("missing")
+        load(cfg, "missing")
 
 
 def test_load_twice_does_not_read_again(make_ini):
@@ -195,8 +213,8 @@ def test_load_twice_does_not_read_again(make_ini):
     path = make_ini("[s]\na = 1\n")
     register_file(DefaultNamespace, str(path))
 
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 1}
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 0}
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 1}
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 0}
 
 
 def test_reload_reads_the_files_again(make_ini):
@@ -205,10 +223,10 @@ def test_reload_reads_the_files_again(make_ini):
     path = make_ini("[s]\na = 1\n")
     register_file(DefaultNamespace, str(path))
 
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 1}
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 1}
     path.write_text("[s]\na = 2\n", encoding="utf-8")
 
-    assert cfg.reload() == {DEFAULT_NAMESPACE_NAME: 1}
+    assert reread(cfg, ) == {DEFAULT_NAMESPACE_NAME: 1}
     assert get_value(DefaultNamespace, str(path), ("s", "a")) == "2"
 
 
@@ -221,7 +239,7 @@ def test_load_can_turn_off_force(make_ini, caplog):
     register_file(DefaultNamespace, str(make_ini("[s]\na = 1\n")))
 
     with caplog.at_level(logging.ERROR, logger="albuswall.configue.configue"):
-        assert cfg.load(force_file=False) == {DEFAULT_NAMESPACE_NAME: 0}
+        assert load(cfg, force_file=False) == {DEFAULT_NAMESPACE_NAME: 0}
 
     assert [r.levelname for r in caplog.records] == ["ERROR"]
     assert "already registered" in caplog.text
@@ -231,7 +249,7 @@ def test_load_forwards_loader_kwargs(make_ini):
     cfg = Configue()
     register_file(DefaultNamespace, str(make_ini("[s]\na = 1\n")))
 
-    assert cfg.load(auto_register=False) == {DEFAULT_NAMESPACE_NAME: 0}
+    assert load(cfg, auto_register=False) == {DEFAULT_NAMESPACE_NAME: 0}
     assert DefaultNamespace.config_items == {}
 
 
@@ -246,7 +264,7 @@ def test_load_reads_only_manual_files(make_ini, caplog):
         b: int = 0
 
     with caplog.at_level(logging.WARNING, logger="albuswall.configue.configue"):
-        applied = cfg.load()
+        applied = load(cfg)
 
     assert applied == {DEFAULT_NAMESPACE_NAME: 1}
     assert get_value(DefaultNamespace, str(manual), ("s", "a")) == "1"
@@ -263,7 +281,7 @@ def test_load_warns_per_namespace(make_ini, caplog):
         a: int = 0
 
     with caplog.at_level(logging.WARNING, logger="albuswall.configue.configue"):
-        assert cfg.load([app]) == {"app": 0}
+        assert load(cfg, [app]) == {"app": 0}
 
     assert "namespace 'app'" in caplog.text
 
@@ -273,7 +291,7 @@ def test_load_silent_when_everything_is_manual(make_ini, caplog):
     register_file(DefaultNamespace, str(make_ini("[s]\na = 1\n")))
 
     with caplog.at_level(logging.WARNING, logger="albuswall.configue.configue"):
-        assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 1}
+        assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 1}
 
     assert caplog.records == []
 
@@ -288,7 +306,7 @@ def test_load_reports_missing_file_and_keeps_going(tmp_path, make_ini, caplog):
     register_file(other, str(make_ini("[s]\nb = 2\n", name="other.ini")))
 
     with caplog.at_level(logging.ERROR, logger="albuswall.configue.configue"):
-        applied = cfg.load()
+        applied = load(cfg)
 
     assert applied == {DEFAULT_NAMESPACE_NAME: 1, "other": 1}
     assert get_value(DefaultNamespace, str(good), ("s", "a")) == "1"
@@ -307,7 +325,7 @@ def test_load_continues_with_the_files_after_the_failure(tmp_path, make_ini, cap
     register_file(DefaultNamespace, str(last))
 
     with caplog.at_level(logging.ERROR, logger="albuswall.configue.configue"):
-        assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 2}
+        assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 2}
 
     assert get_value(DefaultNamespace, str(first), ("s", "a")) == "1"
     assert get_value(DefaultNamespace, str(last), ("s", "c")) == "3"
@@ -320,7 +338,7 @@ def test_load_error_callback_receives_label_key_and_exception(tmp_path):
     register_file(app, str(tmp_path / "ghost.ini"))
     seen = []
 
-    applied = cfg.load(app, on_error=lambda label, key, exc: seen.append((label, key, exc)))
+    applied = load(cfg, app, on_error=lambda label, key, exc: seen.append((label, key, exc)))
 
     assert applied == {"app": 0}
     (label, key, exc), = seen
@@ -337,7 +355,7 @@ def test_load_error_callback_can_restore_strict_behaviour(tmp_path):
         raise exc
 
     with pytest.raises(FileNotFoundError):
-        cfg.load(on_error=strict)
+        load(cfg, on_error=strict)
 
 
 def test_each_verb_brings_its_own_default_reporter(tmp_path, make_ini, caplog):
@@ -359,7 +377,7 @@ def test_each_verb_brings_its_own_default_reporter(tmp_path, make_ini, caplog):
     bad.mkdir()                                     # a directory now: write-back fails
 
     with caplog.at_level(logging.ERROR, logger="albuswall.configue.configue"):
-        assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 0}
+        assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 0}
         assert cfg.flush() == {DEFAULT_NAMESPACE_NAME: 0}
 
     messages = [r.getMessage() for r in caplog.records]
@@ -375,7 +393,7 @@ def test_a_misspelt_purpose_is_only_warning_text(make_ini):
     register_file(DefaultNamespace, str(make_ini("[s]\na = 1\n")))
 
     applied = Configue()._apply(
-        load_file,
+        lambda ns, path, **kw: load_file(ns, path, auto_register=True, **kw),
         None,
         purpose="lodaed",
         report=_report_load_failure,
@@ -389,8 +407,8 @@ def test_a_misspelt_purpose_is_only_warning_text(make_ini):
 def test_load_without_files_is_a_noop():
     cfg = Configue()
 
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 0}
-    assert cfg.load([]) == {}                  # empty list: no namespace touched
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 0}
+    assert load(cfg, []) == {}                  # empty list: no namespace touched
 
 
 def test_configue_base_dir_reaches_its_own_namespaces(tmp_path, make_ini):
@@ -402,7 +420,7 @@ def test_configue_base_dir_reaches_its_own_namespaces(tmp_path, make_ini):
     assert DEFAULTS.base_dir is None                  # process default untouched
     register_file(DefaultNamespace, "app.ini")       # registered as a relative path
 
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 1}
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 1}
     assert get_value(DefaultNamespace, "app.ini", ("db", "host")) == "localhost"
 
 
@@ -440,7 +458,7 @@ def test_new_namespace_takes_base_dir(tmp_path, make_ini):
     assert app.base_dir == tmp_path
     register_file(app, "app.ini")
 
-    assert cfg.load(app) == {"app": 1}
+    assert load(cfg, app) == {"app": 1}
     assert get_value(app, "app.ini", ("s", "a")) == "1"
 
 
@@ -457,7 +475,7 @@ def test_file_spelling_is_normalized_end_to_end(tmp_path, make_ini):
     assert row.manual is True
     assert set(DefaultNamespace.files) == {"app.ini"}  # one row only
 
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 1}
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 1}
     assert get_value(DefaultNamespace, "./app.ini", ("s", "a")) == 1
     assert S.current("a") == 1                   # int annotation -> int
 
@@ -473,7 +491,7 @@ def test_load_absolute_file_ignores_facade_base_dir(tmp_path, make_ini):
     row = register_file(DefaultNamespace, str(real))
 
     assert row.absolute is True
-    assert cfg.load() == {DEFAULT_NAMESPACE_NAME: 1}
+    assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 1}
     assert get_value(DefaultNamespace, str(real), ("s", "a")) == "real"
 
 
@@ -517,6 +535,6 @@ def test_namespace_base_dir_beats_facade_base_dir(tmp_path, make_ini):
     app = cfg.new_namespace(name="app", base_dir=own)
     register_file(app, "app.ini")
 
-    cfg.load(app)
+    load(cfg, app)
 
     assert get_value(app, "app.ini", ("s", "a")) == "from-namespace"

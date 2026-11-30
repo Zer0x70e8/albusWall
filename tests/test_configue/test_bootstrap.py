@@ -146,7 +146,7 @@ def test_another_file_name_also_moves_the_interpolation_default_layer(tmp_path, 
     declare_config(file="conf/user.ini", base=tmp_path)
     cfg = Configue()
     register_file(DefaultNamespace, "app.ini")
-    cfg.load()
+    cfg.load(auto_register=True)
 
     assert get_value(DefaultNamespace, "app.ini", ("db", "data")) == str(
         platform_path.data_dir(APP_NAME, APP_AUTHOR)
@@ -160,7 +160,7 @@ def test_a_separate_main_file_is_the_default_layer(tmp_path, make_ini):
     declare_config(file="conf/settings.ini", main_file="conf/defaults.ini", base=tmp_path)
     cfg = Configue()
     register_file(DefaultNamespace, "app.ini")
-    cfg.load()
+    cfg.load(auto_register=True)
 
     assert get_value(DefaultNamespace, "app.ini", ("db", "host")) == "from-layer"
 
@@ -208,7 +208,7 @@ def test_configue_loads_the_registered_file(tmp_path, make_ini):
     declare_config(base=tmp_path)
     cfg = Configue()
 
-    assert cfg.load() == {"default": 1}
+    assert cfg.load(auto_register=True) == {"default": 1}
     assert get_value(DefaultNamespace, MAIN_FILE, ("s", "a")) == "1"
 
 
@@ -222,7 +222,7 @@ def test_paths_answer_interpolation_from_another_file(tmp_path, make_ini):
     declare_config(base=tmp_path)
     cfg = Configue()
     register_file(DefaultNamespace, "app.ini")
-    cfg.load()
+    cfg.load(auto_register=True)
 
     assert get_value(DefaultNamespace, "app.ini", ("db", "data")) == str(
         platform_path.data_dir(APP_NAME, APP_AUTHOR)
@@ -239,7 +239,7 @@ def test_a_files_own_item_shadows_the_path_default(tmp_path, make_ini):
         DefaultNamespace,
         ConfigItem(path=("path", "data"), file="app.ini", annotation=str, default="/mine"),
     )
-    cfg.load()
+    cfg.load(auto_register=True)
 
     assert get_value(DefaultNamespace, "app.ini", ("db", "data")) == "/mine"
 
@@ -250,7 +250,7 @@ def test_a_user_value_on_the_main_file_wins_over_the_seeded_default(tmp_path, ma
     declare_config(base=tmp_path)
     cfg = Configue()
     register_file(DefaultNamespace, "app.ini")
-    cfg.load()
+    cfg.load(auto_register=True)
 
     assert get_value(DefaultNamespace, "app.ini", ("db", "data")) == "/from-file"
 
@@ -327,7 +327,7 @@ def test_the_total_base_resolves_relative_files(tmp_path, make_ini):
     declare_config(base=tmp_path)
 
     cfg = Configue()                          # no base_dir of its own
-    assert cfg.load() == {"default": 1}       # {"namespace name: leaves written"}
+    assert cfg.load(auto_register=True) == {"default": 1}   # {name: leaves written}
     assert get_value(DefaultNamespace, MAIN_FILE, ("s", "a")) == "7"
 
 
@@ -406,7 +406,7 @@ def test_a_loaded_file_of_the_state_namespace_reads_the_state_dir(tmp_path, make
     declare_config(state=new_namespace())
     state_ns = state_namespace()
     state_ns.base_dir = tmp_path             # the real state dir is not writable
-    assert load(state_ns, "state.ini", force_file=True) == 1
+    assert load(state_ns, "state.ini", force_file=True, auto_register=True) == 1
     assert get_value(state_ns, "state.ini", ("w", "x")) == "2"
 
 
@@ -421,9 +421,23 @@ APP_INI = "app.ini"
 CACHE_JSON = "cache.json"
 
 
+def declare_general() -> None:
+    """Declare the ``[general]`` rows of the packed ``conf.ini`` sample.
+
+    The sample is a *file*; these two rows are the declaration the app made for
+    them (`setup_config` does the same through :data:`SHIPPED_ITEMS`), and a read
+    only ever fills what a declaration named.
+    """
+    @configclass(file=MAIN_FILE, path="general")
+    class General:
+        name: str = ""
+        version: str = ""
+
+
 def test_the_packed_sample_config_is_read_from_the_base_dir():
     """With base at the sample directory, relative file names read from there."""
     declare_config(base=DATA)
+    declare_general()
 
     assert Configue().load() == {"default": 2}          # two leaves of config.ini
     assert get_value(DefaultNamespace, MAIN_FILE, ("general", "name")) == "AlbusWall"
@@ -445,6 +459,7 @@ def test_configclass_declare_then_register_then_load_then_access():
 
     # 2) register the file: an explicit row is one the facade will load
     declare_config(base=DATA)
+    declare_general()
     register_file(DefaultNamespace, APP_INI)
     assert get_file(DefaultNamespace, APP_INI).manual is True
 
@@ -481,6 +496,7 @@ def test_configclass_instance_writes_go_to_the_registry():
 
 def test_configclass_reads_a_json_file():
     declare_config(base=DATA)
+    declare_general()
 
     @configclass(file=CACHE_JSON, path="cache")
     class Cache:
