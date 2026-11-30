@@ -112,6 +112,7 @@ def _boot(app: Application) -> None:
         theme: str
         icons: str
 
+    # 读用类级 ``current`` / ``require``；不要 ``UserPaths()``——它是**写**入口。
     for name in ("theme", "icons"):
         print(f"[path] {name} = {UserPaths.current(name)}")
 
