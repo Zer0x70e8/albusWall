@@ -1,22 +1,15 @@
 # -*- coding: utf-8 -*-
 """应用身份：目录名与 IPC 资源名的**唯一**来源。
 
-以前这些名字散在三处：
-
-* ``main.py`` 用 ``albuswall1.__name__`` + ``albuswall1.__author__`` 拼配置目录；
-* ``infrastructure/ipc/_constants.py`` 里硬编码了 ``APP_NAME = "albuswall1"``；
-* ``__about__.py`` 里的 ``__title__``（"AlbusWall"）只用于展示。
-
-三处一旦不一致，用户目录、端点名、通知标题就会各说各话。现在只有这一个
-对象：改应用名就改这里（外加 ``__about__`` 的元数据），其余代码一律读
-:data:`APP`。
+名字只有一处定义：``albuswall.__about__``。本对象把它整理成「目录名 /
+发行者 / 展示名」三个字段，其余代码（配置器的 8 个平台路径、IPC 端点、通知
+标题）一律读 :data:`APP`，不各拼一份。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-import albuswall
 from albuswall.__about__ import __author__, __title__
 
 __all__ = ["APP", "AppIdentity"]
@@ -67,9 +60,13 @@ def _validate_segment(field: str, value: str) -> None:
             )
 
 
-#: 本项目自己的身份。``name`` 取包名（与旧 ``APP_NAME`` / ``config_dir()`` 一致）。
+#: 本项目自己的身份。
+#:
+#: ``name`` / ``author`` 取 ``albuswall.__about__`` 的 ``__title__`` / ``__author__``：
+#: 配置器（``configue.bootstrap``）用同一对值算 8 个 ``path.*``，IPC 端点与其它
+#: 平台路径也读这里——一个进程里只能有一个应用身份，否则会同时存在两套用户目录。
 APP = AppIdentity(
-    name=albuswall.__name__,
+    name=__title__,
     author=__author__,
     title=__title__,
 )

@@ -62,7 +62,7 @@ def _current() -> int:
     print(f"platform = {current}")
     print(f"app      = {APP.name} (author={APP.author}, title={APP.title})")
     print()
-    print("[配置目录 — 配置器那份拷贝，未与运行时约定合并]")
+    print("[用户目录（配置器的 8 个平台路径；这里是其中 4 个）]")
     print(f"  config   = {paths.CONFIG}")
     print(f"  data     = {paths.DATA}")
     print(f"  cache    = {paths.CACHE}")
