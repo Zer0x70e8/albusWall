@@ -245,7 +245,7 @@ def test_unregister_restrict_blocks_when_items_exist(make_ini):
 
     path = make_ini("[db]\nhost = h\n")
     register_file(DefaultNamespace, str(path))
-    load_ini(DefaultNamespace, path, force_file=True)
+    load_ini(DefaultNamespace, path, force_file=True, auto_register=True)
 
     with pytest.raises(FileHasDependentItemsError):
         unregister_file(DefaultNamespace, str(path), cascade=False)

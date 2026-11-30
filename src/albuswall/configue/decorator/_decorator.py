@@ -84,9 +84,9 @@ def _merge_or_create(
     disagree; offered for a slot with no default yet it is "adding a default".
 
     The annotation comparison is :func:`_same_annotation`, so the row a *loader*
-    auto-registered (annotation :class:`str`) or ``setup_config`` registered
-    (annotation :class:`pathlib.Path`) can be shared by a field declared in a module
-    that hands its annotations over as strings.
+    auto-registered (annotation :class:`str`, only under ``auto_register=True``) or
+    ``setup_config`` registered (annotation :class:`pathlib.Path`) can be shared by
+    a field declared in a module that hands its annotations over as strings.
 
     The returned row is also the *declaration of record*: the caller adopts what it
     already knows onto the class (see :func:`configclass`), so a sharing field is not

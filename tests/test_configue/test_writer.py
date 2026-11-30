@@ -44,6 +44,29 @@ from albuswall.configue._reader.ini.lexer import read_ini
 pytestmark = pytest.mark.full
 
 
+# ===========================================================================
+# The escape hatch, spelled once
+# ===========================================================================
+# A write-back is exercised on rows somebody declared; where a case reads an
+# undeclared file first (its point is merge fidelity, not the item table) it
+# opens the plugin hatch, ``auto_register=True``. The declaration-only default is
+# pinned in ``test_declaration_only.py``.
+_verbs = load_ini, load_json, reload_ini
+
+
+def load_ini(ns, source, **kwargs):
+    return _verbs[0](ns, source, **{"auto_register": True, **kwargs})
+
+
+def load_json(ns, source, **kwargs):
+    return _verbs[1](ns, source, **{"auto_register": True, **kwargs})
+
+
+def reload_ini(ns, source, **kwargs):
+    return _verbs[2](ns, source, **{"auto_register": True, **kwargs})
+
+
+
 def registered(path) -> str:
     """Register an absolute path explicitly and return its key.
 
@@ -830,7 +853,7 @@ def test_a_plugin_format_can_be_read_and_written(make_ini, restore_formats):
     key = str(path)
     from albuswall.configue import load as load_any
 
-    assert load_any(DefaultNamespace, path) == 2
+    assert load_any(DefaultNamespace, path, auto_register=True) == 2
     set_value(DefaultNamespace, key, ("a",), "9")
     assert flush(DefaultNamespace, key) == 1
     assert "a = 9" in path.read_text(encoding="utf-8")

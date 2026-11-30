@@ -184,6 +184,12 @@ class Configue:
         limit to respect, both :func:`albuswall.configue.loader.load`'s: a node has
         one path however the file spells it, and a file that writes one entry twice
         yields one value whose winner is the reader's behaviour, not this contract.
+
+        ``**loader_kwargs`` reaches the loader unchanged, and that includes the two
+        flags: ``force_file`` (a files-table row may be re-registered) and
+        ``auto_register`` (the loader may create the rows its read finds — **off**
+        by default, so a key nobody declared is skipped and reported instead of
+        becoming a setting).
         """
         return self._apply(
             load_file,

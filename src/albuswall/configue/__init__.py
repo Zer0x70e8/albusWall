@@ -128,6 +128,7 @@ if TYPE_CHECKING:                        # static view only; never executed
         APP_NAME,
         BUILTIN_CONVERTERS,
         PATH_BUILDERS,
+        SHIPPED_ITEMS,
         STATE_NAMESPACE_NAME,
         Writer,
         WriterError,
@@ -150,6 +151,7 @@ __all__ = [
     "APP_AUTHOR",
     "CONFIG_FILE_NAME",
     "PATH_BUILDERS",
+    "SHIPPED_ITEMS",
     "STATE_NAMESPACE_NAME",
     "CACHE_NAMESPACE_NAME",
     # bootstrap: the container wiring (two boot phases)
@@ -384,6 +386,7 @@ _TABLE: dict[str, tuple[str, str | None]] = {
     "APP_AUTHOR": ("bootstrap", "APP_AUTHOR"),
     "CONFIG_FILE_NAME": ("bootstrap", "CONFIG_FILE_NAME"),
     "PATH_BUILDERS": ("bootstrap", "PATH_BUILDERS"),
+    "SHIPPED_ITEMS": ("bootstrap", "SHIPPED_ITEMS"),
     "STATE_NAMESPACE_NAME": ("bootstrap", "STATE_NAMESPACE_NAME"),
     "CACHE_NAMESPACE_NAME": ("bootstrap", "CACHE_NAMESPACE_NAME"),
     # ── bootstrap: the container wiring (two boot phases) ──
