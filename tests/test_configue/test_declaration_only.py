@@ -31,6 +31,7 @@ from albuswall.configue import (
     ConfigItem,
     Configue,
     DefaultNamespace,
+    declare_config,
     get_item,
     get_value,
     is_file_loaded,
@@ -41,9 +42,17 @@ from albuswall.configue import (
     register_file,
     register_item,
     reload_ini,
-    declare_config,
+    set_value,
 )
-
+from albuswall.configue.bootstrap import (
+    DETAIL_KEY_DEFAULTS,
+    SHIPPED_UI_ITEMS,
+    UI_FILE,
+    UI_LEGACY_ITEMS,
+    UI_MIRROR_FILE,
+    VIEWER_KEY_DEFAULTS,
+    is_ui_mirror,
+)
 
 # Full suite: only selected under ``-m full`` (see root conftest.py)
 pytestmark = pytest.mark.full
@@ -240,7 +249,12 @@ def test_the_shipped_template_is_applied_whole(shipped_ini, tmp_path):
     declare_config(ns, base=tmp_path)
     before = known_paths(ns, MAIN_FILE)
 
-    assert load_ini(ns, str(shipped_ini), file=MAIN_FILE) == len(SHIPPED_ITEMS)
+    # ``[viewer]`` / ``[detail]`` 的行也是 ``declare_config`` 声明的（而且必须在
+    # ``load`` 之前，否则用户写进文件里的键位会被当成「未声明」跳过），一并计入。
+    expected = (
+        len(SHIPPED_ITEMS) + len(VIEWER_KEY_DEFAULTS) + len(DETAIL_KEY_DEFAULTS)
+    )
+    assert load_ini(ns, str(shipped_ini), file=MAIN_FILE) == expected
     assert known_paths(ns, MAIN_FILE) == before           # no row was invented
 
 
@@ -258,13 +272,116 @@ def test_the_shipped_template_reads_back_its_own_values(shipped_ini, tmp_path):
 
 def test_a_missing_entry_falls_back_to_the_shipped_default(tmp_path, make_ini):
     """The declaration carries the default, so the file only has to override."""
-    make_ini("[ui]\ntheme = nord\n", name=MAIN_FILE)
+    make_ini("[ui]\ntheme = nord\n", name=UI_FILE)
     ns = new_namespace()
     declare_config(ns, base=tmp_path)
-    load_ini(ns, MAIN_FILE)
+    load_ini(ns, UI_FILE)
 
-    assert get_value(ns, MAIN_FILE, ("ui", "theme")) == "nord"
-    assert get_value(ns, MAIN_FILE, ("ui", "ui")) == "builtin"     # not in the file
+    assert get_value(ns, UI_FILE, ("ui", "theme")) == "nord"
+    assert get_value(ns, UI_FILE, ("ui", "ui")) == "builtin"       # not in the file
+    # 主配置那条同名行是插值镜像，不跟着偏好文件走（值由界面层同步）
+    assert get_value(ns, UI_FILE, ("ui", "theme")) != \
+        get_value(ns, MAIN_FILE, ("ui", "theme"))
+
+
+# ===========================================================================
+# the preferences file (``ui.ini``) and its interpolation mirror
+# ===========================================================================
+
+@pytest.fixture
+def shipped_ui_ini():
+    """Path of the preferences template the app ships (``resources/config/ui.ini``)."""
+    return resources.get("default_ui_config")
+
+
+def test_declare_config_declares_the_shipped_ui_rows(tmp_path):
+    ns = new_namespace()
+
+    declare_config(ns, base=tmp_path)
+
+    for path, default in SHIPPED_UI_ITEMS:
+        item = get_item(ns, UI_FILE, path)
+        assert item is not None, path
+        assert item.annotation is str
+        assert item.default == default
+
+
+def test_the_ui_template_applies_whole(shipped_ui_ini, tmp_path):
+    """Reading the preferences template writes every row it declares."""
+    ns = new_namespace()
+    declare_config(ns, base=tmp_path)
+    before = known_paths(ns, UI_FILE)
+
+    assert load_ini(ns, str(shipped_ui_ini), file=UI_FILE) == len(SHIPPED_UI_ITEMS)
+    assert known_paths(ns, UI_FILE) == before
+
+
+def test_the_main_file_keeps_only_the_interpolation_mirror(tmp_path):
+    """``[ui]`` rows are declared once; the main file keeps the mirror row alone."""
+    ns = new_namespace()
+
+    declare_config(ns, base=tmp_path)
+
+    real = get_item(ns, UI_FILE, ("ui", "theme"))
+    mirror = get_item(ns, UI_MIRROR_FILE, ("ui", "theme"))
+    assert (real is not None) and (mirror is not None)
+    assert real is not mirror
+    assert is_ui_mirror(mirror.file, mirror.path)
+    assert not is_ui_mirror(real.file, real.path)
+    # 真值那一行只有一条；主配置那边是镜像（外加下面那条用例管的遗留行）。
+    assert get_item(ns, UI_FILE, ("ui", "theme")) is not None
+    assert get_item(ns, UI_FILE, ("ui", "language")) is not None
+
+
+def test_the_main_file_also_declares_the_rows_that_moved_out(tmp_path):
+    """Legacy ``[ui]`` rows: declared on the main file, never a setting.
+
+    拆分之前 ``[ui]`` 整段住在 ``config.ini`` 里，用户的旧文件可能还留着
+    ``language`` / ``ui``。声明它们是为了首次读盘不报 "not declared"；它们走镜像
+    那条通道（:func:`is_ui_mirror` 为真），所以设置表、按名字查找、写回都看不见。
+    """
+    ns = new_namespace()
+
+    declare_config(ns, base=tmp_path)
+
+    assert UI_LEGACY_ITEMS, "the legacy list drives this case"
+    for path in UI_LEGACY_ITEMS:
+        legacy = get_item(ns, MAIN_FILE, path)
+        assert legacy is not None, path
+        assert get_item(ns, UI_FILE, path) is not None, path
+        assert is_ui_mirror(legacy.file, legacy.path, ns)
+        assert is_ui_mirror(legacy.file, legacy.path)
+
+
+def test_the_legacy_rows_are_ordinary_rows_when_both_live_in_one_file(tmp_path):
+    """``ui_file == file`` 时没有"两地同名行"，主配置那一条就是普通设置。"""
+    ns = new_namespace()
+
+    declare_config(ns, base=tmp_path, ui_file=MAIN_FILE)
+
+    for path in UI_LEGACY_ITEMS:
+        item = get_item(ns, MAIN_FILE, path)
+        assert item is not None, path
+        assert not is_ui_mirror(item.file, item.path, ns)
+
+
+def test_the_mirror_is_what_makes_the_main_file_expression_expand(
+        tmp_path, make_ini,
+):
+    """``[path] icons`` 在主配置里展开 ``${ui:theme}``，靠的正是那条镜像行。"""
+    make_ini("[ui]\ntheme = nord\n", name=UI_FILE)
+    ns = new_namespace()
+    declare_config(ns, base=tmp_path)
+    load_ini(ns, UI_FILE)
+
+    # 镜像还没同步（界面层在启动时才做）：主配置那边仍是声明的默认值
+    assert get_value(ns, MAIN_FILE, ("path", "icons")).endswith(
+        "/theme/default/icons")
+
+    set_value(ns, UI_MIRROR_FILE, ("ui", "theme"), "nord")
+
+    assert get_value(ns, MAIN_FILE, ("path", "icons")).endswith(
+        "/theme/nord/icons")
 
 
 def test_shipped_items_leave_the_app_owned_sections_alone():

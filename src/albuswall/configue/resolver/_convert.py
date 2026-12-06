@@ -10,6 +10,12 @@ Dispatch inside ``_convert`` is two ordered tables, not a cascade of ifs:
 rows keyed by the target *kind*, whose order is the precedence. Adding a target kind
 is one row in the second table. ``BUILTIN_CONVERTERS`` is a read-only template a fresh
 namespace copies.
+
+A string target is a name first (a converter, a factory, a builtin spelling) and a
+**type expression** last: ``from __future__ import annotations`` hands every
+annotation over as text, so ``"int | None"`` has to mean ``int | None``. The
+expression is built by :mod:`._annotation` — see there for what it will and will not
+spell.
 """
 
 from __future__ import annotations
@@ -32,12 +38,15 @@ from typing import (
 
 from ..exceptions import ConfigueError, ConversionError, FactoryError
 from ..types import _MISSING
+from ._annotation import target_of
 
 __all__ = [
     "BUILTIN_CONVERTERS",
     "convert",
     "register_converter",
     "register_factory",
+    "unregister_converter",
+    "unregister_factory",
 ]
 
 #: A converter: raw value in, converted value out.
@@ -90,6 +99,17 @@ def _to_none(value: Any) -> None:
     if value is None or str(value).strip().lower() in _NONE_WORDS:
         return None
     raise ValueError(f"not an empty value: {value!r}")
+
+
+def _is_empty_spelling(value: Any) -> bool:
+    """Whether ``value`` says "not set": ``None`` or one of :data:`_NONE_WORDS`.
+
+    The readable half of :func:`_to_none`, for the union handler: it has to know
+    *before* a member converts whether the value is the empty case.
+    """
+    return value is None or (
+        isinstance(value, str) and value.strip().lower() in _NONE_WORDS
+    )
 
 
 #: target -> converter, the set a new namespace starts from. Read-only: a
@@ -149,16 +169,38 @@ def _served(namespace: Any, key: Any) -> tuple[Converter | None, Factory | None]
     return namespace.converters.get(key), namespace.factories.get(key)
 
 
-def _serves_key(namespace: Any, key: str) -> bool:
-    """Whether this namespace can resolve ``key`` as a string target.
-
-    Exactly the string keys :func:`convert` accepts, so a caller holding an annotation
-    *string* can tell a real target from an unresolved forward reference.
-    """
+def _serves_name(namespace: Any, key: str) -> bool:
+    """Whether ``key`` is a target *name* this namespace (or a builtin) answers."""
     if key in _NAMED_TARGETS:
         return True
     converter, factory = _served(namespace, key)
     return converter is not None or factory is not None
+
+
+def _expression_target(key: str) -> Any:
+    """A deferred annotation's text → the type it spells; ``None`` when it is no such
+    expression (a forward reference, an unknown construct — see ``_annotation``)."""
+    return target_of(key, _NAMED_TARGETS)
+
+
+def _resolved_target(target: Any) -> Any:
+    """A string target → the type it spells; anything else is already a target."""
+    if not isinstance(target, str):
+        return target
+    expression = _expression_target(target)
+    return target if expression is None else expression
+
+
+def _serves_key(namespace: Any, key: str) -> bool:
+    """Whether this namespace can resolve ``key`` as a string target.
+
+    Exactly the string keys :func:`convert` accepts, so a caller holding an annotation
+    *string* can tell a real target from an unresolved forward reference: a name this
+    namespace (or the builtin spellings) serves — or a **deferred type expression**
+    built out of those names, which ``from __future__ import annotations`` makes the
+    normal case (``"int | None"`` / ``"Dict[str, int]"`` / ``"Optional[bool]"``).
+    """
+    return _serves_name(namespace, key) or _expression_target(key) is not None
 
 
 # ── registration: writes go to the namespace, never to this module ───────
@@ -200,6 +242,49 @@ def register_factory(namespace: Any, name: str, factory: Factory) -> None:
     namespace.factories[name] = factory
 
 
+def unregister_converter(namespace: Any, target: Any) -> bool:
+    """Drop this namespace's converter for ``target``; returns whether it changed.
+
+    The twin of :func:`register_converter`, and the undo a plugin needs: this table
+    belongs to the namespace, so nothing outside the caller's own ``setup`` can put
+    a row back. Removing a row the builtin template serves does **not** leave a
+    hole — the builtin converter is restored, because a namespace's table is a
+    *copy* of :data:`BUILTIN_CONVERTERS` and "unregister" means "serve what a fresh
+    namespace serves", not "forget how to read an ``int``"::
+
+        register_converter(ns, int, lambda value: 42)
+        convert(ns, "5", int)                # -> 42
+        unregister_converter(ns, int)        # -> True
+        convert(ns, "5", int)                # -> 5, the builtin is back
+
+    A target the template does not name is simply removed. ``False`` means the table
+    already said what it says after the call (already the builtin, or nothing).
+    A namespace's own table is never touched by another namespace's call.
+    """
+    _require_namespace(namespace)
+    original = BUILTIN_CONVERTERS.get(target)
+    if original is None:                  # nothing built in: plain removal
+        return namespace.converters.pop(target, None) is not None
+    if namespace.converters.get(target) is original:
+        return False                      # already serving the builtin template
+    namespace.converters[target] = original
+    return True
+
+
+def unregister_factory(namespace: Any, name: str) -> bool:
+    """Drop this namespace's factory ``name``; returns whether a row was there.
+
+    The twin of :func:`register_factory`. Unlike a converter there is nothing to
+    restore: ``factories`` starts empty, so the removed name falls back to whatever
+    the target kind says next — a builtin spelling (``"int"``), a type constructor,
+    or :class:`~albuswall.configue.exceptions.ConversionError`.
+    """
+    _require_namespace(namespace)
+    if not isinstance(name, str) or not name.strip():
+        raise TypeError("factory name must be a non-blank str")
+    return namespace.factories.pop(name, None) is not None
+
+
 # ─── dispatcher ──────────────────────────────────────────────────────────
 
 def convert(
@@ -226,6 +311,10 @@ def convert(
       by the handler table;
     - a name — ``"int"``, or a key registered with :func:`register_converter`
       or :func:`register_factory` **on this namespace**;
+    - a **deferred annotation** — the text of a type expression whose members are
+      builtin names, ``"int | None"`` / ``"Optional[bool]"`` / ``"Dict[str, int]"``,
+      read as the very type it spells (``from __future__ import annotations`` makes
+      this the normal spelling of every declaration);
     - a type without a converter — ``target(value)``, an ordinary constructor;
     - any other callable — a factory, called as ``factory(value)``, or
       ``factory()`` when it takes no argument.
@@ -302,7 +391,13 @@ def _dispatch_kind(
 def _convert_named(
     namespace: Any, value: Any, name: str, separator: str, *, text_only: bool = False
 ) -> Any:
-    """Convert against a name: converter, factory, then built-in spelling."""
+    """Convert against a name: converter, factory, built-in spelling, expression.
+
+    The last row is what a deferred annotation needs (``"int | None"`` /
+    ``"Dict[str, int]"``): the text is not a name, so it is read as the type
+    expression it spells and converted against that (see ``_annotation``). A text
+    whose members are not all builtin stays unresolved, exactly as before.
+    """
     converter, factory = _served(namespace, name)
     if converter is not None:
         return _apply(converter, value, name)
@@ -311,6 +406,9 @@ def _convert_named(
     builtin = _NAMED_TARGETS.get(name)
     if builtin is not None:                  # recurse: honours registrations
         return _convert(namespace, value, builtin, separator, text_only=text_only)
+    expression = _expression_target(name)    # compound annotation -> its type
+    if expression is not None:
+        return _convert(namespace, value, expression, separator, text_only=text_only)
     raise ConversionError(value, name, "no converter or factory registered")
 
 
@@ -333,9 +431,22 @@ def _convert_callable(
 def _convert_union(
     namespace: Any, value: Any, target: Any, separator: str, *, text_only: bool = False
 ) -> Any:
-    """First member that converts wins; every failure is reported."""
+    """The empty case first, then the first member that converts.
+
+    A union with a ``None`` member answers ``None`` for the empty spellings
+    (:data:`_NONE_WORDS`) *before* trying the members, because otherwise a member
+    kindly takes them: ``Optional[bool]`` would read a blank as ``False`` and
+    ``Optional[str]`` as ``""``, so "left empty" would silently mean a value —
+    ``[source_trash] xdg_compat =`` disabling the cleanup instead of meaning
+    "decide by platform". This is the rule :func:`convert` states, made true.
+
+    Every other value goes to the members in order; every failure is reported.
+    """
+    members = get_args(target)
+    if any(member is type(None) for member in members) and _is_empty_spelling(value):
+        return None
     failures: list[str] = []
-    for member in get_args(target):
+    for member in members:
         try:
             return _convert(namespace, value, member, separator, text_only=text_only)
         except ConversionError as exc:
@@ -471,7 +582,12 @@ def convert_container(namespace: Any, value: Any, target: Any) -> Any:
     Anything that is not a container, or whose target names no element types (bare
     ``dict``, ``object``, a scalar annotation, a converter name), passes through
     unchanged: an annotation is not a licence to reshape a value it does not describe.
+
+    A string target is read as the type expression it spells first
+    (``"Dict[str, int]"`` → ``dict[str, int]``): a deferred annotation declares element
+    types just as loudly as the object spelling does.
     """
+    target = _resolved_target(target)
     if isinstance(value, _CONTAINER_TYPES) and _is_container_target(target):
         return _convert(namespace, value, target, ",", text_only=True)
     return value

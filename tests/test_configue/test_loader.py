@@ -15,6 +15,7 @@
 import io
 import logging
 from pathlib import Path
+from typing import Any, Iterator
 
 import pytest
 
@@ -27,6 +28,7 @@ from albuswall.configue import (
     Include,
     Origin,
     Raw,
+    base_dir_of,
     configclass,
     declared_leaves,
     get_file,
@@ -46,10 +48,6 @@ from albuswall.configue import (
     new_namespace,
     register_reader,
     reload_ini,
-)
-
-from albuswall.configue.loader import (
-    base_dir_of,
     resolve_path,
     resolve_source,
     set_base_dir,
@@ -587,7 +585,9 @@ def test_collect_keeps_document_order():
     """A gathered group sits at its first event; other entries keep their place."""
     from albuswall.configue._reader.transform import collect
 
-    events = [
+    # ``Any``: the transform pass is typed against the reader protocol's own
+    # ``Raw``, while a test builds the public one — same shape, one type checker.
+    events: list[Any] = [
         Raw(("a", "k"), "1", Origin("<x>")),
         Raw(("db", "host"), "h", Origin("<x>", 2, "db")),
         Raw(("b", "k"), "3", Origin("<x>")),
@@ -939,7 +939,7 @@ def test_plugin_reader_may_emit_include():
 
 
 def test_non_raw_events_are_ignored():
-    def read_mixed(source, *, root=ROOT):
+    def read_mixed(source, *, root=ROOT) -> Iterator[Any]:
         yield Raw(root + ("k",), 1, Origin("<m>"))
         yield object()                                   # non-Raw events are skipped
 
@@ -1114,8 +1114,9 @@ def test_resolve_path_rejects_a_blank_spelling():
 
 def test_resolve_path_rejects_a_non_path_source():
     """A non-path source has no full path; that is ``resolve_source``'s call."""
+    not_a_path: Any = ["a=1"]                    # the wrong shape, on purpose
     with pytest.raises(TypeError):
-        resolve_path(["a=1"], new_namespace())
+        resolve_path(not_a_path, new_namespace())
 
 
 def test_relative_spelling_does_not_freeze_the_cwd_into_its_key(tmp_path, make_ini):

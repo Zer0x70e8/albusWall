@@ -19,6 +19,12 @@ __version__ = "1.2.1"
 #: 为 ``file`` 键；
 __config_file_name__ = "config.ini"
 
+#: 界面偏好的配置文件名：``[ui]`` 段（语言 / 主题 / 图标组合式）住在它自己的一份
+#: 文件里，与主配置 ``config.ini`` 分开（只拆偏好，别的段仍在主配置）。
+#: 主配置里只保留一条 ``[ui] theme`` 的**镜像行**，专供 ``${ui:theme}`` 插值
+#: （见 ``albuswall.configue.bootstrap.UI_MIRROR_ITEMS``）。
+__ui_config_file_name__ = "ui.ini"
+
 #: 日志结构文件名（``logging.config`` 格式）：同样是**唯一**定义点。
 #: ``log.bootstrap`` 的默认值、随包模板的落点、缺文件时的缺省路径都用它。
 __log_config_file_name__ = "log_config.ini"
@@ -27,7 +33,7 @@ __log_config_file_name__ = "log_config.ini"
 #:
 #: 只有 ``resources/config/`` 里模板的内容变了才 +1：它回答的是「用户配置目录里的
 #: 那份默认配置是从哪一版资源播种的」，``infrastructure.seed`` 把它写进标识文件。
-__config_resource_version__ = "2"
+__config_resource_version__ = "3"
 
 try:
     __version__ = version("albuswall")

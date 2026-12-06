@@ -23,6 +23,24 @@ Every platform directory the boot touches is redirected under ``tmp_path`` (the
 never seeds or reads the user's real config, cache, state or runtime directory.
 The boot mutates process-wide state (hooks, signal handlers, the thread exception
 hook); :func:`clean_process_state` puts all three back afterwards.
+
+The declaration table needs the same treatment
+==============================================
+
+``tests/conftest.py`` clears the global ``DefaultNamespace`` before *every* case
+(``clean_default_namespace``), and that is the right isolation for unit tests:
+they declare their own classes inside the case. A boot case is the exception —
+the declarations it needs were made at **collection time**, when this module
+imported ``albuswall.main`` (its module-level ``@configclass ... Confs``, plus
+whatever that import chain declares). Clearing the table afterwards leaves those
+rows unregistered, and the boot's ``Confs().debug`` read raises
+``ItemNotRegisteredError``.
+
+So this module snapshots the declaration table at collection (:data:`_DECLARED`)
+and puts it back after the clear (:func:`restore_declarations`): rows and id
+sequence, never runtime values. The boot then starts from the same declaration
+state a real process has — config *values* are still whatever the boot reads from
+its sandboxed files.
 """
 
 from __future__ import annotations
@@ -30,11 +48,13 @@ from __future__ import annotations
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from albuswall.configue import DefaultNamespace
 from albuswall.core import Application, ExitCode, Runtime, hooks_map
 from albuswall.core.main_loop import HeadlessMainLoop
 from albuswall.log.handlers import MemoryCacheHandler
@@ -61,6 +81,49 @@ _DIR_VARS = (
     "XDG_RUNTIME_DIR",
     "TMPDIR",
 )
+
+
+# ---------------------------------------------------------------------------
+# 收集期的声明表：清空之前快照，清空之后放回
+# ---------------------------------------------------------------------------
+def snapshot_declarations(namespace: DefaultNamespace) -> dict[str, Any]:
+    """声明表快照：文件行 / 条目 / 候选源 / id 序列 / 转换器与工厂。
+
+    **不含** ``item_states``（运行期的值）：用例只要「行已声明」，值一律由启动
+    流程自己从沙箱化的配置文件里读。
+    """
+    return {
+        "files": dict(namespace.files),
+        "config_items": dict(namespace.config_items),
+        "item_choices": dict(namespace.item_choices),
+        "file_id": namespace.file_ids.current,
+        "converters": dict(namespace.converters),
+        "factories": dict(namespace.factories),
+    }
+
+
+def restore_declarations(
+        namespace: DefaultNamespace,
+        declared: Mapping[str, Any],
+) -> None:
+    """把 :func:`snapshot_declarations` 的快照并回（刚被清空的）声明表。
+
+    并而不是覆盖：快照之后、用例之前可能已经有人补登记过行。``file_ids`` 只
+    往前推 —— 回退会让新文件拿到被别人占用过的 id。
+    """
+    namespace.files.update(declared["files"])
+    namespace.config_items.update(declared["config_items"])
+    namespace.item_choices.update(declared["item_choices"])
+    namespace.file_ids.current = max(
+        namespace.file_ids.current, declared["file_id"])
+    namespace.converters.update(declared["converters"])
+    namespace.factories.update(declared["factories"])
+
+
+#: 收集期（import 本模块）就已经注册好的声明行，见模块 docstring。
+#: 必须在任何用例跑之前抓：``tests/conftest.py`` 的 autouse fixture 一开场就
+#: ``DefaultNamespace.clear()`` 了。
+_DECLARED = snapshot_declarations(DefaultNamespace)
 
 
 class BoundedHeadlessLoop(HeadlessMainLoop):
@@ -125,6 +188,18 @@ def clean_process_state() -> Iterator[None]:
         except (ValueError, OSError):        # not the main thread: nothing to restore
             pass
     threading.excepthook = saved_thread_hook
+
+
+@pytest.fixture(autouse=True)
+def keep_declared_rows(clean_default_namespace: None) -> Iterator[None]:
+    """把收集期的声明行放回 ``clean_default_namespace`` 清空过的表里。
+
+    依赖 ``clean_default_namespace`` 是为了**定序**：那个 autouse fixture 先清，
+    清完这里立刻补回声明（值不动）。用例结束不需要还原 —— 收尾时
+    ``clean_default_namespace`` 会再清一次，本来要的就是干净。
+    """
+    restore_declarations(DefaultNamespace, _DECLARED)
+    yield
 
 
 def test_project_bootstrap() -> None:

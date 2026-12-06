@@ -2,13 +2,19 @@
 """"""
 
 import logging
+from typing import Literal
+
+#: ``logging.Formatter`` 的 ``style`` 只接受这三个值（typeshed 的 ``_FormatStyle``）。
+_FormatStyle = Literal['%', '{', '$']
+
 
 class MultilineFormatter(logging.Formatter):
     """
     让多行日志的每一行都带上相同的日志头（时间、logger、级别等）。
     """
 
-    def __init__(self, fmt=None, datefmt=None, style='%', header_fmt=None):
+    def __init__(self, fmt=None, datefmt=None, style: _FormatStyle = '%',
+                 header_fmt=None):
         super().__init__(fmt=fmt, datefmt=datefmt, style=style)
         # 如果未单独指定 header_fmt，就从完整 fmt 中去掉 %(message)s 部分
         if header_fmt is None:

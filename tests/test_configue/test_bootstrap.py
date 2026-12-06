@@ -25,15 +25,19 @@ from albuswall.configue import (
     Configue,
     DefaultNamespace,
     ItemNotRegisteredError,
+    base_dir_of,
     configclass,
     get_file,
     get_item,
     get_value,
     is_loaded,
+    load,
     new_namespace,
     register_file,
     register_item,
+    set_base_dir,
     set_value,
+    state_namespace,
     declare_config,
 )
 from albuswall.configue.bootstrap import (
@@ -41,9 +45,8 @@ from albuswall.configue.bootstrap import (
     APP_NAME,
     PATH_BUILDERS,
     STATE_NAMESPACE_NAME,
-    state_namespace,
+    UI_FILE,
 )
-from albuswall.configue.loader import base_dir_of, load, set_base_dir
 
 
 # Facade layer: run by both the default facet selection and the full suite.
@@ -544,7 +547,7 @@ def test_identical_duplicate_declaration_shares_one_slot():
 # ===========================================================================
 
 def test_first_start_without_a_config_file_reports_and_keeps_the_defaults(tmp_path):
-    """A missing ``config.ini`` is deferred, not fatal: one report, defaults kept."""
+    """A missing config file is deferred, not fatal: one report per file, defaults kept."""
     base = tmp_path / "fresh" / "conf"                # the directory is missing too
     declare_config(base=base)
 
@@ -557,10 +560,13 @@ def test_first_start_without_a_config_file_reports_and_keeps_the_defaults(tmp_pa
         "default": 0
     }
 
-    assert len(failures) == 1                         # one report per file
-    label, key, exc = failures[0]
-    assert (label, key) == ("default", MAIN_FILE)
-    assert isinstance(exc, FileNotFoundError)         # reported, never raised
+    # one report per registered file: the main config and the preferences file
+    assert [(label, key) for label, key, _ in failures] == [
+        ("default", MAIN_FILE),
+        ("default", UI_FILE),
+    ]
+    assert all(isinstance(exc, FileNotFoundError)     # reported, never raised
+               for _, _, exc in failures)
     assert DB.current("port") == 5432                 # factory default still readable
 
 

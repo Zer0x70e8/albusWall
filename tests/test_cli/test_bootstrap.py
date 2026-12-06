@@ -3,6 +3,11 @@
 """``cli`` 这一层只做一次登记：端点管理器与服务进容器，时机交给 ``Application``
 钩子（``on_init`` bind、``on_loop`` 挂 handler、``on_exit`` 收尾）。
 
+**装载点在插件**：``registry_cli`` 在 ``plugins.cli`` 的 ``setup`` 期被调用，
+loop 钩子是插件 ``start()`` 里登记的 :func:`~albuswall.cli.bootstrap.mount_cli`。
+这里直接用这两个函数（跳过插件），因为插件读平台默认端点，而用例一律要临时
+端点；插件本身的接线由 ``test_plugin_registers_the_loop_mount`` 单独钉。
+
 用例全部用**临时端点 + 临时 authkey**，不碰用户真实的运行时目录：
 
 * 装配用例验证形状——谁是 ``ipc``、谁是 ``cli_service``、三条钩子各登记了几条；
@@ -30,6 +35,7 @@ from albuswall.cli.bootstrap import (
     CLI_MANAGER_KEY,
     CLI_SECTION,
     CLI_SERVICE_KEY,
+    mount_cli,
 )
 from albuswall.configue import DefaultNamespace, configclass
 from albuswall.configue.bootstrap import (
@@ -72,11 +78,13 @@ def run_our_hooks(name: str, marks: dict[str, int], *args) -> None:
 
 @pytest.fixture
 def boot(tmp_path):
-    """跑一次 ``registry_cli``：容器、端点、服务、以及三条钩子的起点。"""
+    """跑一次 ``registry_cli`` + 登记 loop 钩子（与 ``plugins.cli`` 的 start 等价）。"""
     marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
     container = Container()
     endpoint = str(tmp_path / "ipc.sock")
     service = registry_cli(container, endpoint=endpoint, authkey=AUTHKEY)
+    # 插件在 ``start()`` 里做的就是这一行（见 albuswall/plugins/cli.py）
+    hooks_map["loop"].append(lambda _app: mount_cli(container))
     return SimpleNamespace(
         container=container,
         endpoint=endpoint,
@@ -102,17 +110,18 @@ def test_registry_puts_manager_and_service_in_the_container(boot):
 
 
 def test_registry_binds_and_mounts_nothing_yet(boot):
-    """登记 ≠ 启动：端点还没 bind，handler 还没挂。"""
+    """登记 ≠ 启动：端点还没 bind，handler 还没挂，命令表也还没装配。"""
     assert not os.path.exists(boot.endpoint)
     assert boot.container.require(CLI_MANAGER_KEY).handler_enabled is False
     assert boot.service.started is False
 
 
-def test_registry_registers_init_loop_and_exit_hooks(boot):
-    """init / exit 来自 ``register_ipc``，loop 来自 cli，exit 各加一条。"""
+def test_registry_registers_init_and_exit_hooks(boot):
+    """init / exit 来自 ``register_ipc`` 与 cli 各一条；loop 由插件登记。"""
     assert boot.marks["init"] + 1 == len(hooks_map["init"])
-    assert boot.marks["loop"] + 1 == len(hooks_map["loop"])
     assert boot.marks["exit"] + 2 == len(hooks_map["exit"])
+    # loop 不在 registry_cli 里登记：fixture 模拟了插件那一步
+    assert boot.marks["loop"] + 1 == len(hooks_map["loop"])
     assert boot.service.started is False          # 只登记，不启动
 
 
@@ -170,7 +179,8 @@ def test_ping_is_answered_by_the_ipc_layer(running: IpcManager):
 def test_help_lists_the_builtin_methods(running: IpcManager):
     with IpcClient(running.endpoint, AUTHKEY, timeout=2.0) as client:
         result = client.call("help")
-    assert result["methods"] == ["help", "version"]
+    # 注册表里的命令（能自给自足的域，如 keymap / ui）也一并列出
+    assert {"help", "version"} <= set(result["methods"])
     assert result["protocol_version"] == PROTOCOL_VERSION
 
 
@@ -316,3 +326,97 @@ def test_the_two_switches_can_be_overridden_explicitly(tmp_path, caplog):
     service = registry_cli(container, endpoint=endpoint, authkey=AUTHKEY,
                            enabled=True, ipc=True)
     assert isinstance(service, CliService)
+
+
+# ---------------------------------------------------------------------------
+# 插件装载：命令面由 ``plugins.cli`` 装，不在 ``main._boot`` 里
+# ---------------------------------------------------------------------------
+
+class _FakeSurface:
+    """``CliService`` 的替身：只记事件。"""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def mount(self, container) -> object:
+        self.events.append("mount")
+        return object()
+
+    def start(self) -> None:
+        self.events.append("start")
+
+    def shutdown(self) -> None:
+        self.events.append("shutdown")
+
+
+def test_plugin_registers_the_loop_mount(monkeypatch):
+    """``setup`` 期登记端点与服务，``start`` 期登记 loop 钩子。"""
+    import albuswall.cli.bootstrap as bootstrap
+    from albuswall.plugins.cli import cli as cli_plugin
+
+    surface = _FakeSurface()
+    mounted = []
+
+    monkeypatch.setattr(bootstrap, "registry_cli", lambda c: surface)
+    monkeypatch.setattr(
+        bootstrap, "mount_cli",
+        lambda c: mounted.append(c) or True,
+    )
+
+    container = Container()
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    lifecycle = cli_plugin(container)          # setup 期（phase 2）
+    assert lifecycle is not None
+    start, stop = lifecycle
+    # 装配期不登记 loop：那时还排在 main_loop_service.start() 之前
+    assert len(hooks_map["loop"]) == marks["loop"]
+
+    start()                                    # exec 期、init 之后
+    assert len(hooks_map["loop"]) == marks["loop"] + 1
+
+    run_our_hooks("loop", marks, object())
+    assert mounted == [container]
+    assert surface.events == []                # mount/start 由 mount_cli 负责
+
+    stop()
+    assert surface.events == ["shutdown"]
+
+
+def test_plugin_stays_out_when_the_surface_is_disabled(monkeypatch):
+    """``[ipc]`` / ``[cli]`` 关闭时 ``registry_cli`` 返回 None：插件不挂任何东西。"""
+    import albuswall.cli.bootstrap as bootstrap
+    from albuswall.plugins.cli import cli as cli_plugin
+
+    monkeypatch.setattr(bootstrap, "registry_cli", lambda c: None)
+
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    assert cli_plugin(Container()) is None
+    assert all(len(hooks_map[name]) == marks[name] for name in _HOOK_NAMES)
+
+
+def test_main_boot_does_not_assemble_the_cli():
+    """``main._boot`` 不装配命令面——装载点是插件。
+
+    唯一允许的 cli 引用是 ``[cli]`` 段的**声明**（``cli/conf.py``）：配置器
+    只填充已声明的行，声明必须早于 ``setup_config``，而插件要到 phase 2 才
+    被 import。
+    """
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[2] / "src" / "albuswall" / "main.py"
+    ).read_text()
+    # 文档里可以提名字，但不得出现在代码里（去掉注释与字符串后再判）
+    code = "\n".join(
+        line for line in source.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    body = code.split('"""')
+    executable = "".join(body[::2])          # 去掉模块 / 函数 docstring
+    assert "registry_cli(" not in executable
+    assert "mount_cli(" not in executable
+    cli_imports = [
+        line.strip() for line in source.splitlines()
+        if line.startswith("from albuswall.cli")
+    ]
+    assert cli_imports == ["from albuswall.cli.conf import CliConf  # noqa: F401"]

@@ -71,6 +71,11 @@ def read_ini_events(
         collect_comments=collect_comments,
         strict=False,
         on_error=lambda e: _emit_error(e.line_no, e.line, e.reason),
+        # The lexer is generic over its key / value types; this layer works on the
+        # text it reads, so it asks for ``str`` explicitly instead of leaving the
+        # two parameters unsolved.
+        key_decoder=str,
+        value_decoder=str,
     ):
         if isinstance(ev, Section):
             current = _sec_path(ev.name)
