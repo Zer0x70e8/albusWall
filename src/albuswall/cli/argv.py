@@ -279,3 +279,4 @@ def params(parsed: Mapping[str, Any]) -> dict[str, Any]:
 def dumps(parsed: Mapping[str, Any], *, indent: int | None = 2) -> str:
     """把解析结果打成 JSON 文本（``ensure_ascii=False``，中文原样保留）。"""
     return json.dumps(parsed, ensure_ascii=False, indent=indent)
+

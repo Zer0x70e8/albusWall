@@ -8,9 +8,12 @@ has exactly one implementation:
   :func:`get_value` / :func:`get_raw` / :func:`is_loaded` / :func:`is_dirty` and
   strictly by ``_item_key``;
 - every value write is ``_write``, wrapped by :func:`set_value` (a caller wrote
-  it) and ``_write_loaded`` (a loader mirrored the file);
-- every deletion is ``_delete_item`` — one *row* deep, so the two unregister verbs
-  differ only in how far they reach.
+  a value), :func:`set_text` (a caller wrote *text*), :func:`delete_value` (a
+  caller asked for the entry to leave the file) and ``_write_loaded`` (a loader
+  mirrored the file);
+- every *row* deletion is ``_delete_item`` — one row deep, so the two unregister
+  verbs differ only in how far they reach; a deletion of the row's *entry in the
+  file* is the third content answer of ``_write``, not a row deletion.
 
 Value *reads* are resolved here too: :func:`get_value` is the one place that
 applies the resolver (interpolate -> convert) to a stored value, so point reads
@@ -19,7 +22,7 @@ and bulk reads agree; :func:`get_raw` is its unresolved twin.
 
 from __future__ import annotations
 
-from typing import Iterable, Iterator, Optional
+from typing import Iterable, Iterator, Optional, cast
 
 from albuswall.utils.normalize import normalize_path
 
@@ -43,7 +46,15 @@ from .models import (
     snapshot,
 )
 from .resolver import _serves_key, convert, convert_container, interpolate
-from .types import _MISSING, MAIN_FILE, ConfigFile, ItemKey, LeafPredicate, NodeKey
+from .types import (
+    _DELETED,
+    _MISSING,
+    MAIN_FILE,
+    ConfigFile,
+    ItemKey,
+    LeafPredicate,
+    NodeKey,
+)
 
 __all__ = [
     "DefaultNamespace",
@@ -61,10 +72,14 @@ __all__ = [
     "get_raw",
     "require_value",
     "set_value",
+    "set_text",
+    "delete_value",
     "is_file_loaded",
     "mark_file_loaded",
     "is_loaded",
     "is_dirty",
+    "is_raw",
+    "is_deleted",
     "iter_all",
     "iter_unloaded",
     "iter_dirty",
@@ -153,6 +168,7 @@ def _insert_file(
         meta: Optional[dict] = None,
         force: bool = False,
         manual: bool,
+        format: Optional[str] = None,
 ) -> FileRecord:
     """The only place a files-table row is created or re-used.
 
@@ -161,6 +177,10 @@ def _insert_file(
     ``force=False`` is :class:`~albuswall.configue.exceptions.FileAlreadyRegisteredError`;
     ``force=True`` re-uses it keeping its id (items hang off it) and merges
     ``meta``.
+
+    ``format`` is recorded, never inferred: it is the format the caller *knows*
+    this file is, and ``None`` leaves the row's own answer alone, so re-registering
+    a file for another reason cannot forget what the last read established.
     """
     key = _file_key(path)
     row = namespace.files.get(key)
@@ -171,6 +191,8 @@ def _insert_file(
             row.meta.update(meta)
         if manual:
             row.manual = True
+        if format is not None:
+            row.format = format
         return row
     row = FileRecord(
         id=namespace.new_file_id(),
@@ -178,6 +200,7 @@ def _insert_file(
         meta=dict(meta or {}),
         manual=manual,
         absolute=_is_absolute_key(key),
+        format=format,
     )
     namespace.files[key] = row
     return row
@@ -189,6 +212,7 @@ def register_file(
         *,
         meta: Optional[dict] = None,
         force: bool = False,
+        format: Optional[str] = None,
 ) -> FileRecord:
     """Register a file explicitly ("manual" registration).
 
@@ -196,8 +220,17 @@ def register_file(
     Declaring an item on an unregistered file still works (see
     :func:`register_item`), but that row stays implicit until something calls
     this.
+
+    ``format`` pins the parse type of this file, for a name whose suffix does not
+    say it (``store.dat`` read as ``"kv"``) or for a format a plugin installed
+    earlier under several names. Passing it here means
+    :class:`~albuswall.configue.configue.Configue` — which calls ``load`` with no
+    ``format`` — still reads and writes the right thing; omit it and the suffix
+    decides.
     """
-    return _insert_file(namespace, path, meta=meta, force=force, manual=True)
+    return _insert_file(
+        namespace, path, meta=meta, force=force, manual=True, format=format,
+    )
 
 
 def get_file(namespace: Namespace, path: ConfigFile | FileRecord) -> Optional[FileRecord]:
@@ -250,11 +283,11 @@ def _table_path(frow: FileRecord, path: NodeKey) -> NodeKey:
     value a second time.
 
     The rule belongs to the format, so it is asked for instead of restated:
-    :func:`albuswall.configue.loader._item_path_normalizer` picks it from the file
-    key's suffix.
+    :func:`albuswall.configue.loader._item_path_normalizer` picks it from the row
+    — the format the file is known to be (a recorded ``format=``), else its suffix.
     """
     from .loader import _item_path_normalizer    # lazy: loader imports this module
-    return _item_path_normalizer(frow.path)(path)
+    return _item_path_normalizer(frow)(path)
 
 
 def register_item(
@@ -363,14 +396,17 @@ def require_item(
 
 
 def _delete_item(namespace: Namespace, key: ItemKey) -> ConfigItem:
-    """The only place an item row is dropped: the row *and* its runtime state.
+    """The only place an item row is dropped: the row *and* what hangs off it.
 
     A state row left behind would be a row with no declaration to explain it,
     still answering :func:`is_loaded` / :func:`is_dirty` — and a ``dirty`` one
-    would come back in every change set, unwritable, forever.
+    would come back in every change set, unwritable, forever. A candidate source
+    (:mod:`albuswall.configue.choices`) would be the same mistake from the other
+    side: candidates of a row nobody declares any more.
     """
     item = namespace.config_items.pop(key)
     namespace.item_states.pop(key, None)
+    namespace.item_choices.pop(key, None)
     return item
 
 
@@ -455,11 +491,23 @@ def _stored(
         key: ItemKey,
         item: ConfigItem,
 ) -> object:
-    """Value written by a loader, falling back to the declared default."""
+    """The row's content as written: its text, else its value, else the default.
+
+    One answer out of three channels: a text-mode row stores no value
+    (``set_text`` leaves ``value`` _MISSING), so the text is what every reader —
+    the resolver, the write-back, ``get_raw`` — sees. Falling back to
+    ``ConfigItem.default`` is unchanged, and a row with no content at all — never
+    written, or deleted (``delete_value``) — answers the default, text-free: a
+    deletion is a fact about the *file*, which is why it is reported by
+    ``iter_dirty`` rather than spelled here.
+    """
     st = namespace.item_states.get(key)
-    if st is None or st.value is _MISSING:
-        return item.default
-    return st.value
+    if st is not None:
+        if st.text is not None:                   # text mode: the text *is* the content
+            return st.text
+        if st.value is not _MISSING:
+            return st.value
+    return item.default
 
 
 def _state_of(namespace: Namespace, key: ItemKey) -> ItemState:
@@ -478,18 +526,29 @@ def _write(
         *,
         loaded: Optional[bool] = None,
         dirty: bool = False,
+        raw: bool = False,
+        text: Optional[str] = None,
+        deleted: bool = False,
 ) -> ItemState:
-    """The single implementation of "write one value"; every caller wraps it.
+    """The single implementation of "write one content"; every caller wraps it.
 
-    The flags land in the same state insert as the value, so a write that also
+    The flags land in the same state insert as the content, so a write that also
     knows the load flag builds one ``ItemState``. ``loaded=None`` means "leave the
     flag alone" (a caller's write does not un-read a row); ``dirty`` is always
-    written, because both callers know it. Who passes what is the *only*
-    difference between :func:`set_value` and ``_write_loaded``.
+    written, because both callers know it; ``raw`` / ``text`` / ``deleted`` are
+    always written too, because they are the row's *other* content answers —
+    anything that writes a value closes the text channel *and* the deletion, and
+    :func:`set_text` (which stores no value) and :func:`delete_value` (which stores
+    neither) are the two callers that open one of them. Who passes what is the
+    *only* difference between :func:`set_value`, :func:`set_text`,
+    :func:`delete_value` and ``_write_loaded``.
     """
     st = _state_of(namespace, key)
     st.value = value
+    st.raw = raw
+    st.text = text
     st.dirty = dirty
+    st.deleted = deleted
     if loaded is not None:
         st.loaded = loaded
     return st
@@ -583,12 +642,22 @@ def _resolve(
       stays). The fast path is therefore ``"$" in value``, not ``"${" in value``;
     - a str annotation is normally an unresolved forward reference, but this
       namespace may carry it as a target name; a name the resolver cannot serve
-      falls back to the raw text.
+      falls back to the raw text. A *deferred annotation* spelled as a type
+      expression of builtin names (``"int | None"`` / ``"Dict[str, int]"``, what
+      ``from __future__ import annotations`` makes of every declaration) is served
+      like the type it spells, not left as text;
+    - a **text-mode** row (:func:`set_text`) interpolates and then stops: the
+      caller wrote text, not a value, so the annotation is not applied and the
+      answer stays a str. Every other step — the ``$`` scan, the layers, the
+      cycle and missing-reference errors — is the same code path.
     """
     if not isinstance(value, str):
         return convert_container(namespace, value, item.annotation)
     if "$" in value:                            # the interpolator owns every '$'
         value = interpolate(value, _interpolation_layers(namespace, fid, cache))
+    state = namespace.item_states.get((fid, item.path))
+    if state is not None and state.raw:         # text mode: never converted
+        return value
     annotation = item.annotation
     if isinstance(annotation, str) and not _serves_key(namespace, annotation):
         return value
@@ -610,6 +679,10 @@ def get_value(
     ``${name}`` is scoped to the item's own file, plus the default layer of
     ``namespace.main_file`` (else :data:`albuswall.configue.types.MAIN_FILE`); the
     value's own file always wins.
+
+    A **text-mode** row (:func:`set_text`) is interpolated but never converted, so
+    it answers a str whatever ``item.annotation`` says; :func:`is_raw` is how a
+    caller tells the two shapes apart.
 
     The path is an item path in any spelling the format folds together, so
     ``("DEFAULT", "x")`` and ``("x",)`` of an INI file are one row. A file that
@@ -643,7 +716,9 @@ def require_value(
     item = namespace.config_items[key]
     value = _resolve(namespace, key[0], item, _stored(namespace, key, item))
     if value is _MISSING:                      # declared, but nobody ever set it
-        raise ItemHasNoValueError(item.file, path)
+        # A stored row's ``file`` is the files-table key (``register_item``
+        # canonicalizes it), and the error names it exactly as it is stored.
+        raise ItemHasNoValueError(cast(str, item.file), path)
     return value
 
 
@@ -656,8 +731,13 @@ def get_raw(
 
     The twin of :func:`get_value` for read-modify-write by a caller. The
     package's own write-back reads its change set through :func:`iter_dirty`,
-    which yields the same raw value without a per-row lookup. Fallbacks, path
-    spellings and the duplicate rule are :func:`get_value`'s.
+    which yields the same raw value without a per-row lookup — plus the one answer
+    that is not a value at all, ``DELETED``, for a row :func:`delete_value` asked
+    to remove from the file. Fallbacks, path spellings and the duplicate rule are
+    :func:`get_value`'s.
+
+    A text-mode row (:func:`set_text`) answers its *text*: that is the content the
+    writer will put in the file, templates and all.
     """
     frow, key = _locate(namespace, file, path)
     if key is None:
@@ -679,8 +759,88 @@ def set_value(
     value is trusted as given, and the row is marked dirty unconditionally — "the
     caller wrote it" is the fact recorded, and the write-back run decides for
     itself whether the file already agrees.
+
+    One content answer at a time: this write closes text mode and a pending
+    deletion, so a row a caller previously gave with :func:`set_text` — or asked to
+    remove with :func:`delete_value` — reads (and writes) as a value again.
     """
     st = _write(namespace, _item_key(namespace, file, path), value, dirty=True)
+
+
+def set_text(
+    namespace: Namespace,
+    file: ConfigFile,
+    path: NodeKey,
+    text: str,
+) -> None:
+    """Write the row as *text*: stored verbatim, written back as-is, read back
+    interpolated but **not** converted.
+
+    The advanced twin of :func:`set_value`, for a caller that means "the file
+    should contain exactly this text" — a ``${name}`` template, a hand-tuned
+    expression, a value that is not yet a valid instance of the declared type.
+    ``${name}`` still expands on read (same interpolator, same layers, same cycle
+    and missing-reference errors); what changes is the last step of
+    :func:`get_value`: the declared annotation is **not** applied, so a ``Path``
+    row reads back a str and an ``int`` row is not parsed. A caller that also wants
+    the value can read it after the write; the write itself validates nothing, like
+    :func:`set_value`.
+
+    Text mode is the second content channel: it stores no value (``value`` ends
+    _MISSING), the write-back emits this exact text (via :func:`iter_dirty` /
+    :func:`get_raw`), and a later :func:`set_value` / :func:`delete_value` — or a
+    loader re-reading the file — closes it.
+
+    :raises TypeError: ``text`` is not a str.
+    """
+    if not isinstance(text, str):
+        raise TypeError(f"text must be str, got {type(text).__name__}")
+    _write(
+        namespace,
+        _item_key(namespace, file, path),
+        _MISSING,
+        dirty=True,
+        raw=True,
+        text=text,
+    )
+
+
+def delete_value(
+    namespace: Namespace,
+    file: ConfigFile,
+    path: NodeKey,
+) -> None:
+    """Ask for the row's **entry to be removed from its file**; the item stays.
+
+    The third content answer of a row, next to a value (:func:`set_value`) and a
+    text (:func:`set_text`): the caller says "this node must not be in the file",
+    and the write-back (:func:`albuswall.configue.writer.flush`) deletes it —
+    the entry itself, and for a container row the whole subtree under its path.
+    Nothing touches the disk here: like every caller's write, this only marks the
+    row (``dirty``) and waits for a flush.
+
+    Deleting is *not* the same as :func:`set_value` with ``MISSING``: that one says
+    "this row has no value to write", so the line on disk is left exactly as it
+    was, while this one says the line has to go. It is also not
+    :func:`unregister_item`: the declaration survives, which is what keeps the row
+    readable — with no entry in the file it falls back to ``ConfigItem.default``
+    again — and keeps the format's spelling (a later :func:`set_value` writes the
+    entry back at the same path).
+
+    A row with no content at all (never written, or already deleted) cannot be
+    deleted twice: it has no entry anywhere, so the second call is still a plain
+    state write, and the flush that finds no line to remove is a no-op.
+
+    :raises FileNotRegisteredError: the file is not registered.
+    :raises ItemNotRegisteredError: the path is not an item of that file.
+    """
+    _write(
+        namespace,
+        _item_key(namespace, file, path),
+        _MISSING,
+        dirty=True,
+        deleted=True,
+    )
 
 
 def _write_loaded(
@@ -693,7 +853,10 @@ def _write_loaded(
 
     Private and absent from ``__all__``: it is not a second public way to write a
     value, it is :func:`albuswall.configue.loader.load` mirroring a file. The value
-    comes *from* the file, so the row ends ``loaded=True, dirty=False``.
+    comes *from* the file, so the row ends ``loaded=True, dirty=False`` — and the
+    text channel closes, because the file, not a caller's text, is now the truth.
+    A pending deletion closes too: the entry is back in the file, so the row is an
+    ordinary row again.
     """
     _write(
         namespace,
@@ -754,6 +917,49 @@ def is_dirty(
         return False
     st = namespace.item_states.get(key)
     return st is not None and st.dirty
+
+
+def is_raw(
+        namespace: Namespace,
+        file: ConfigFile | FileRecord,
+        path: NodeKey,
+) -> bool:
+    """Text-mode flag: the row's content is the text a caller wrote, not a value.
+
+    The twin of :func:`is_dirty` for the *content* channel, and the question a
+    caller asks before trusting the type of :func:`get_value`: a text-mode row
+    answers a str whatever its annotation says. Unregistered or state-less counts
+    as False (the :func:`is_loaded` rule).
+    """
+    _, key = _locate(namespace, file, path)
+    if key is None:
+        return False
+    st = namespace.item_states.get(key)
+    return st is not None and st.raw
+
+
+def is_deleted(
+        namespace: Namespace,
+        file: ConfigFile | FileRecord,
+        path: NodeKey,
+) -> bool:
+    """Deletion flag: the row's entry must not be in the file.
+
+    The third content answer, next to the value and the text mode, and what
+    :func:`delete_value` writes. It stays set after the flush that removed the
+    entry (the file still does not hold it), so the flag answers "the row has no
+    line in the file", not "a removal is pending" — that second question is
+    :func:`is_dirty` combined with this one, and it is what the write-back's change
+    set reports. A value write (:func:`set_value` / :func:`set_text`) or a loader
+    mirroring the file clears it.
+
+    Unregistered or state-less counts as False (the :func:`is_loaded` rule).
+    """
+    _, key = _locate(namespace, file, path)
+    if key is None:
+        return False
+    st = namespace.item_states.get(key)
+    return st is not None and st.deleted
 
 
 def _mark_loaded(
@@ -836,12 +1042,19 @@ def iter_dirty(
         namespace: Namespace,
         file: Optional[ConfigFile | FileRecord] = None,
 ) -> Iterator[tuple[ConfigItem, object]]:
-    """(item, raw_value) for every row a caller changed and nothing wrote back.
+    """(item, change) for every row a caller changed and nothing wrote back.
 
-    The change set of a write-back run. The value is the **raw** one
+    The change set of a write-back run. ``change`` is the **raw** value
     (:func:`get_raw`): what gets written back is the text the caller stored,
-    templates and all. O(n) over the items table — a second index would be a
-    second truth about dirtiness.
+    templates and all — and for a text-mode row (:func:`set_text`) that is
+    literally the text it holds, not a rendering of a value. The one other answer
+    is :data:`albuswall.configue.types.DELETED`, for a row :func:`delete_value` asked
+    to remove from the file: that change has no value to spell, it says the entry
+    must go, so it must not be reported as ``MISSING`` (which means "write
+    nothing at all").
+
+    O(n) over the items table — a second index would be a second truth about
+    dirtiness.
     """
     fid: Optional[int] = None
     if file is not None:
@@ -855,7 +1068,7 @@ def iter_dirty(
             continue
         st = states.get(k)
         if st is not None and st.dirty:
-            yield item, _stored(namespace, k, item)
+            yield item, (_DELETED if st.deleted else _stored(namespace, k, item))
 
 
 def clear_dirty(
@@ -870,6 +1083,10 @@ def clear_dirty(
     ``file`` and no ``paths`` clears everything; a ``file`` alone clears that
     file's rows; ``paths`` narrows it (of that file, or of every file when no
     ``file`` is given). Unknown file / path is skipped, never an error.
+
+    Only dirtiness goes: text mode and deletion are *content*, not a pending
+    change, so a cleared text-mode row still reads (and re-writes) its text, and a
+    cleared deleted row still holds no entry in the file.
     """
     states = namespace.item_states
     if file is None and paths is None:

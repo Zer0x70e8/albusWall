@@ -53,9 +53,19 @@ all = [
     "pyside6>=6.11.0",
 ]
 
+# 开发期依赖：`uv sync` 默认装 dev 组，装好就能直接 `uv run pytest`。
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+]
+
 [project.scripts]
-# GUI / 无 UI 主程序（客户端 albusctl 已随 cli.py 一起移除）
-albuswall = "albuswall.main:main"
+# 唯一入口：分派本体在 `albuswall/__main__.py`，和 `python -m albuswall` 同一段
+# 代码、同一个判定（主实例 / 客户端），所以 `albuswall help` 与
+# `python -m albuswall help` 等价。
+# 客户端不是单独的可执行文件：`albusctl` 这个脚本已退役，命令面由
+# `albuswall <域> <子命令>` 提供（`--cli` / `--main` / `--headless` 可选）。
+albuswall = "albuswall.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/Zer0x70e8/albusWall"
@@ -75,6 +85,7 @@ packages = ["src/albuswall"]
 include = [
     "/src",
     "/scripts",
+    "/prototypes",
     "/tests",
     "/assets",
     "/packaging",
@@ -87,26 +98,50 @@ include = [
 
 # tool
 [tool.pytest.ini_options]
-# Two orthogonal test dimensions (see the root conftest.py):
-#   scope: project level `tests/` vs subpackage level `tests/<pkg>/`
-#   layer: bootstrap (facade smoke) vs full (everything)
+# Three test dimensions (see the root conftest.py):
+#   scope:  project level `tests/` vs subpackage level `tests/<pkg>/`
+#   layer:  bootstrap (facade smoke) vs full (everything)
+#   window: `headless` -- the test displays a real window; skipped unless asked for
 #   pytest                             -> project smoke (tests/ top level only)
 #   pytest -m bootstrap                -> whole-project smoke, subpackages too
 #   pytest -m full                     -> everything, subpackages included
 #   pytest tests/test_configue -m full -> subpackage, everything
+#   pytest -m headless                 -> only the window tests (shortcuts/focus/rendering)
+#   pytest tests/test_ui/window        -> the full-window end-to-end bucket
+#   pytest --gui-tests                 -> the usual selection, window tests included
+#
+# 窗口用例跑在**离屏**后端（conftest.enforce_test_platform）：`--gui-tests` 只决定
+# "执不执行"，不把窗口摆到桌面上。要真的上屏：ALBUSWALL_HEADLESS=0。
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 markers = [
     "bootstrap: facade smoke layer: setup_config + the main configclass flow (the default)",
     "full: the complete suite; bootstrap tests carry this marker too",
+    "headless: the test creates and shows a real window (show() / activateWindow() / grab() / real key or mouse delivery), rendered on the offscreen platform; skipped by default -- run with `-m headless`, `--gui-tests`, `ALBUSWALL_HEADLESS=0`, or by naming the test / dir explicitly",
 ]
 
 [tool.pyright]
 typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+extraPaths = ["src"]
+# strict 保留，但关掉 "类型里含 Unknown 就报错" 的那一族：
+# 本项目的 aop 动态织入 / 容器 slot / log 的 Protocol 天然产出 Unknown，
+# 全是噪音。真错误（reportArgumentType / reportOptionalMemberAccess /
+# reportAttributeAccessIssue …）照旧上报。
+reportUnknownParameterType = "none"
+reportUnknownVariableType = "none"
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownLambdaType = "none"
+reportMissingParameterType = "none"
+reportMissingTypeArgument = "none"
 
 [tool.ruff]
 line-length = 88
 target-version = "py311"
+# src 布局：解析 `albuswall.*` 的第一方包，isort 才会把它归到第一方分组。
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = [
@@ -117,15 +152,17 @@ select = [
     "UP", # pyupgrade
     "B", # bugbear   ← 抓可变默认值、循环里 return 等
     "SIM", # simplify  ← 抓 `if x: return True else: return False`
-    "T20", # 禁止 print  ← 你的 album.py 有残留
+    "T20", # 禁止 print  ← 兜底：业务代码一律走 albuswall.log
     "RUF", # ruff 专属
 ]
 ignore = ["E501"]  # 交给 formatter
 
 [tool.ruff.lint.per-file-ignores]
 "**/__init__.py" = ["F401"]
+# 工具的 `__main__` 段：示例入口 / 演示窗口靠 print 给用户看结果。
+"**/__main__.py" = ["T20", "E402"]
 "**/window/source/detail_widget.py" = ["E402"]  # __main__ 段
-"**/__main__.py" = ["T20"]  # 示例入口靠 print 给用户看结果
-"src/albuswall/tasks/demo.py" = ["T20"]  # 示例任务本体同样是演示输出
-"src/albuswall/main.py" = ["T20"]  # 启动自检把配置项打到终端（phase 8）
+# 两个「当脚本用」的调试工具：输出就是它的产品。
+"src/albuswall/ui/utils/qt_objectname_utils.py" = ["T20"]
+"src/albuswall/repositories/utils/exif.py" = ["T20"]
 "scripts/*.py" = ["T20"]  # 构建 / 打包脚本靠 print 汇报

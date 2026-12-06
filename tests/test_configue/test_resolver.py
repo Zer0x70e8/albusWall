@@ -96,7 +96,8 @@ def test_exact_string_key_wins():
 
 def test_node_key_shaped_key_is_found():
     """``items_of`` maps are keyed by path tuples."""
-    assert interpolate("${db.host}", {("db", "host"): "h"}) == "h"
+    context: dict[Any, Any] = {("db", "host"): "h"}   # a path is not a ``str`` key
+    assert interpolate("${db.host}", context) == "h"
 
 
 def test_nested_mapping_is_walked():
@@ -116,7 +117,8 @@ def test_colon_separator_walks_a_nested_mapping():
 
 
 def test_colon_separator_matches_the_node_key_shape():
-    assert interpolate("${db:host}", {("db", "host"): "h"}) == "h"
+    context: dict[Any, Any] = {("db", "host"): "h"}   # a path is not a ``str`` key
+    assert interpolate("${db:host}", context) == "h"
 
 
 def test_colon_separator_indexes_a_sequence():
@@ -305,6 +307,29 @@ def test_optional_blank_means_none(ns):
     assert convert(ns, "none", Optional[int]) is None
     assert convert(ns, "null", Optional[int]) is None
     assert convert(ns, "5", Optional[int]) == 5
+
+
+@pytest.mark.parametrize("target", [
+    Optional[bool], Optional[str], Optional[dict], bool | None, str | None,
+])
+def test_optional_blank_is_none_whatever_the_member_is(ns, target):
+    """空值判定**先于**成员：``bool`` / ``str`` 会把空串当成一个值（``False`` / ``""``）。
+
+    ``[source_trash] xdg_compat =``（空着写）的语义是"按平台默认"，而不是
+    ``False``（那会关掉整条孤儿清理）；同样的道理，``log.level =`` 空着不是
+    "级别叫空串"。这条是 ``convert`` 文档里"``Optional`` 的空值就是空文本 /
+    ``none`` / ``null`` / ``~``"的实现。
+    """
+    for blank in ("", "   ", "none", "null", "~", "NONE", None):
+        if blank is None:
+            assert convert(ns, None, target) is None, (target, blank)
+            continue
+        assert convert(ns, blank, target) is None, (target, blank)
+
+
+def test_a_union_without_none_keeps_the_blank_for_its_members(ns):
+    """没有 ``None`` 成员的联合不受影响：空文本仍归第一个收得下它的成员。"""
+    assert convert(ns, "", Union[str, int]) == ""
 
 
 def test_union_uses_the_first_member_that_works(ns):
@@ -521,6 +546,92 @@ def test_target_kinds_are_one_ordered_table(ns):
         convert(ns, "x", AsConstructor)           # type -> constructor
     with pytest.raises(FactoryError):
         convert(ns, "x", AsCallable())            # non-type callable -> factory
+
+
+# ===========================================================================
+# convert: deferred annotations (annotation *text* spelled as a type expression)
+# ===========================================================================
+#
+# ``from __future__ import annotations`` hands every annotation over as text, so a
+# compound declaration arrives as ``"int | None"`` instead of ``int | None``. The
+# two spellings are one meaning, and these cases pin the equality: same input, same
+# answer, whatever the module header says.
+
+@pytest.mark.parametrize(("text", "target"), [
+    ("str | None", Optional[str]),
+    ("Optional[str]", Optional[str]),
+    ("Optional[bool]", Optional[bool]),
+    ("int | None", int | None),
+    ("Dict[str, int]", dict[str, int]),
+    ("Optional[Dict[str, str]]", Optional[dict[str, str]]),
+    ("list[int]", list[int]),
+    ("tuple[int, ...]", tuple[int, ...]),
+    ("Literal['a', 'b']", Literal["a", "b"]),
+])
+def test_a_deferred_annotation_converts_like_its_object_spelling(ns, text, target):
+    for value in ("", "5", "x", '{"a": "1"}', "true", "a"):
+        try:
+            expected = convert(ns, value, target)
+        except ConversionError:
+            with pytest.raises(ConversionError):
+                convert(ns, value, text)
+            continue
+        got = convert(ns, value, text)
+        assert got == expected, (text, value, got, expected)
+        assert type(got) is type(expected)
+
+
+def test_a_deferred_optional_blank_is_none(ns):
+    """``"int | None"`` and ``int | None``: the blank text means "not set" either way."""
+    assert convert(ns, "", "int | None") is None
+    assert convert(ns, "8", "int | None") == 8
+    assert convert(ns, "", "str | None") is None
+
+
+def test_a_deferred_optional_bool_is_a_bool(ns):
+    assert convert(ns, "true", "Optional[bool]") is True
+    assert convert(ns, "0", "Optional[bool]") is False
+
+
+def test_a_deferred_mapping_parses_json(ns):
+    assert convert(ns, '{"small": 128}', "Dict[str, int]") == {"small": 128}
+    assert convert(ns, '{"spec": "normal"}', "Optional[Dict[str, str]]") == {
+        "spec": "normal",
+    }
+
+
+def test_a_deferred_annotation_is_served_only_when_every_name_is_known(ns):
+    """The cross-check the write path relies on (``_serves_key``)."""
+    from albuswall.configue.resolver._convert import _serves_key
+
+    for text in ("str | None", "Optional[bool]", "Dict[str, int]", "list[int]"):
+        assert _serves_key(ns, text) is True, text
+    for text in ("Path", "Decimal", "Mapping[str, int]", "KeyBindings | None"):
+        assert _serves_key(ns, text) is False, text
+
+
+def test_a_deferred_annotation_may_name_a_registered_converter(ns):
+    """A member the namespace serves by *name* still converts as that name."""
+    register_converter(ns, "hexint", lambda value: int(str(value), 16))
+    assert convert(ns, "ff", "hexint") == 255
+    # …but an expression mixing it with a type stays unresolved: there is no
+    # object form for "a name only this namespace can serve".
+    with pytest.raises(ConversionError) as exc:
+        convert(ns, "ff", "hexint | None")
+    assert "no converter or factory registered" in exc.value.reason
+
+
+def test_an_unresolvable_annotation_text_keeps_the_plain_error(ns):
+    with pytest.raises(ConversionError) as exc:
+        convert(ns, "x", "Mapping[str, int]")
+    assert "no converter or factory registered" in exc.value.reason
+
+
+def test_convert_container_reads_a_deferred_container_annotation(ns):
+    """A container row's element types survive as text: ``"Dict[str, int]"``."""
+    assert convert_container(ns, {"port": "5432"}, "Dict[str, int]") == {
+        "port": 5432,
+    }
 
 
 # ===========================================================================

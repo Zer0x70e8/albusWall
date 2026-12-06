@@ -17,7 +17,6 @@ from albuswall.configue import (
     ItemNotRegisteredError,
     RedeclarationError,
     configclass,
-    field,
     get_file,
     get_item,
     get_value,
@@ -26,6 +25,10 @@ from albuswall.configue import (
     register_item,
     set_value,
 )
+# The real helper, not the package's public alias: ``field`` takes ``Any`` for
+# both arguments and validates them at ``FieldSpec`` construction, which is what
+# the two "not callable" tests below exercise.
+from albuswall.configue.models import field
 
 
 # Full suite: only selected with ``-m full`` (see root conftest.py)
@@ -841,6 +844,28 @@ def test_nested_class_paths_are_distinct():
 
     assert get_item(DefaultNamespace, "f", ("p", "x")).default == 1
     assert get_item(DefaultNamespace, "f", ("p", "sub", "x")).default == 2
+
+
+def test_an_empty_section_spelling_declares_the_file_top():
+    """``path=""`` is "no section": the rows are the file's top-level keys.
+
+    A section has no empty name, so ``("", "debug")`` and ``("debug",)`` are one
+    row — the same node the reader gives back for a header-less ``debug = ...``.
+    Declaring the empty spelling must therefore not leave a second row behind
+    (and must not make a write-back spell a ``[]`` header).
+    """
+    @configclass(file="f.ini", path="")
+    class Cfg:
+        debug: bool = False
+
+    item = get_item(DefaultNamespace, "f.ini", ("debug",))
+    assert item is not None
+    assert item.path == ("debug",)
+    assert get_item(DefaultNamespace, "f.ini", ("", "debug")) is item   # one row
+    assert Cfg.current("debug") is False
+
+    set_value(DefaultNamespace, "f.ini", ("debug",), True)
+    assert Cfg.require("debug") is True
 
 
 def test_current_unknown_field_is_the_default_not_an_error():

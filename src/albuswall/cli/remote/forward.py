@@ -5,14 +5,17 @@
 
     argv ──► cli.argv.parse_argv ──► {"cmd", "args", "kwargs"}
                                       │
-             :func:`resolve` 查 :data:`~.registry.REMOTE_COMMANDS`
-                                      │  ("config list" → "config.list")
+             :func:`resolve`（方法名就是 cmd，**不折行**）
                                       ▼
              IpcClient.call(method, {"args": [...], "kwargs": {...}})
                                       │
-             实例里的 cli._service 分派（config.* → service.config_settings）
+             实例里的 cli._service：方法表命中，否则交给命令注册表
                                       ▼
-             result（JSON）──► cli.cli 的 phase 6 输出
+             result（JSON）──► cli.render 输出（表格 / --json）
+
+**为什么不在客户端折行**：``config list`` 该不该变成 ``config.list``，只有实例
+的注册表知道。客户端猜一次就要维护一张与注册表平行的名字表（``REMOTE_COMMANDS``
+时代的漂移源），而实例侧每个域都有 ``<域>`` 命名空间入口，原样转发即可命中。
 
 失败一律翻成 *本进程* 的错误家族（``cli.errors``）：远端拒绝 → :class:`RemoteFailed`
 （**原样带服务端的 code / exit_code**），端点连不上 → :class:`NoInstance`。这样
@@ -35,7 +38,6 @@ from albuswall.infrastructure.ipc import (
 from albuswall.log import getLogger
 
 from ..errors import NoInstance, RemoteFailed
-from .registry import REMOTE_COMMANDS
 
 __all__ = ["build_request", "execute", "method_of", "resolve"]
 
@@ -46,20 +48,17 @@ _CALL_TIMEOUT = 5.0
 
 
 def resolve(request: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """解析结果 → ``(method, params)``。
+    """解析结果 → ``(method, params)``：**原样**，方法名就是 ``cmd``。
 
-    动词规则：``cmd`` 后面那个位置参数如果是已知的 ``<cmd>.<verb>``，就把它并入
-    方法名并从参数里摘掉（``config list`` → ``config.list``，参数里只剩真正的
-    位置参数）；否则方法名就是 ``cmd`` 本身。``REMOTE_COMMANDS`` 是这张表的
-    唯一真值来源——没登记的组合不会被「猜」成方法名。
+    ``config list`` 与 ``config.list`` 两种写法都能用：前者由实例侧的
+    ``<域>`` 命名空间入口转发，后者直接命中叶子命令。客户端不猜方法名，
+    也就不需要维护一张与服务端注册表平行的名字表。
     """
     cmd = str(request.get("cmd") or "")
-    args = list(request.get("args") or [])
-    if args and isinstance(args[0], str):
-        candidate = f"{cmd}.{args[0]}"
-        if candidate in REMOTE_COMMANDS:
-            cmd, args = candidate, args[1:]
-    return cmd, {"args": args, "kwargs": dict(request.get("kwargs") or {})}
+    return cmd, {
+        "args": list(request.get("args") or []),
+        "kwargs": dict(request.get("kwargs") or {}),
+    }
 
 
 def method_of(request: dict[str, Any]) -> str:

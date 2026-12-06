@@ -11,10 +11,12 @@ Decorator semantics: see test_decorator.py.
 """
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from albuswall.configue import (
+    DELETED,
     MAIN_FILE,
     MISSING,
     CircularReferenceError,
@@ -32,13 +34,16 @@ from albuswall.configue import (
     clear_dirty,
     current_nw_id,
     declared_leaves,
+    delete_value,
     get_file,
     get_item,
     get_raw,
     get_value,
+    is_deleted,
     is_dirty,
     is_file_loaded,
     is_loaded,
+    is_raw,
     items_of,
     iter_all,
     iter_dirty,
@@ -52,11 +57,12 @@ from albuswall.configue import (
     register_item,
     require_item,
     require_value,
+    set_text,
     set_value,
     unregister_file,
     unregister_item,
 )
-from albuswall.configue.registry import _mark_loaded
+from albuswall.configue.registry import _mark_loaded, _write_loaded
 
 
 def mark_loaded(ns, file, paths):
@@ -68,8 +74,12 @@ def mark_loaded(ns, file, paths):
 pytestmark = pytest.mark.full
 
 
-def make_item(path, *, file="f", annotation=str, default=MISSING) -> ConfigItem:
-    """Build a ConfigItem; ``path`` accepts the ``"a.b"`` shorthand."""
+def make_item(path, *, file="f", annotation: Any = str, default=MISSING) -> ConfigItem:
+    """Build a ConfigItem; ``path`` accepts the ``"a.b"`` shorthand.
+
+    ``annotation`` is an ``Any``: a declared type, a forward-reference string, or
+    any other target name the resolver is registered for.
+    """
     if isinstance(path, str):
         path = tuple(path.split("."))
     return ConfigItem(path=path, file=file, annotation=annotation, default=default)
@@ -1303,3 +1313,342 @@ def test_clear_dirty_without_file_covers_every_file(ns):
     assert is_dirty(ns, "f", ("host",)) is False
     assert is_dirty(ns, "g", ("host",)) is False
     assert is_dirty(ns, "f", ("port",)) is True
+
+
+# ===========================================================================
+# text mode: set_text writes the row as text, not as a value
+# ===========================================================================
+#
+# Two content channels, one row. ``set_value`` writes a *value* (converted on
+# read by the annotation); ``set_text`` writes *text* (interpolated on read, never
+# converted) and is literally what the write-back puts in the file. The second
+# channel exists so an advanced editor can say "this line, as I typed it" without
+# the declared type having the last word — see ``_stored`` / ``_resolve``.
+
+def test_set_text_stores_the_text_and_marks_it_dirty(ns):
+    register_item(ns, make_item("host", default="localhost"))
+    register_item(ns, make_item("url", default=""))
+
+    set_text(ns, "f", ("url",), "http://${host}:5432")
+
+    assert get_raw(ns, "f", ("url",)) == "http://${host}:5432"
+    assert is_dirty(ns, "f", ("url",)) is True
+    assert is_raw(ns, "f", ("url",)) is True
+    assert get_value(ns, "f", ("url",)) == "http://localhost:5432"
+
+    # A bulk read is the point read, text row or not.
+    assert {item.path: value for item, value, _ in iter_all(ns)} == {
+        ("host",): "localhost",
+        ("url",): "http://localhost:5432",
+    }
+
+
+def test_set_text_reads_back_interpolated_without_converting(ns):
+    """Text mode stops after interpolation: the annotation is never applied."""
+    register_item(ns, make_item("n", annotation=int, default="8080"))
+    register_item(ns, make_item("port", annotation=int, default="5432"))
+
+    set_text(ns, "f", ("port",), "${n}")
+    resolved = get_value(ns, "f", ("port",))
+
+    assert resolved == "8080"          # interpolated ...
+    assert isinstance(resolved, str)   # ... and still text, not the int 8080
+
+
+def test_set_text_accepts_a_text_the_annotation_could_not_build(ns):
+    """The point of the verb: "write this line", not "give me a value".
+
+    ``set_value`` stores such a value and lets the *next read* raise
+    (``test_write_side_trusts_the_caller_and_writes_a_value_as_given``); a text
+    row answers its text instead, so a file may hold what no value can spell.
+    """
+    register_item(ns, make_item("port", annotation=int, default="5432"))
+
+    set_text(ns, "f", ("port",), "not-an-int")
+
+    assert get_value(ns, "f", ("port",)) == "not-an-int"
+    assert get_raw(ns, "f", ("port",)) == "not-an-int"
+
+
+def test_set_text_still_raises_for_a_bad_reference_and_a_cycle(ns):
+    """Interpolation is the same code path; only the conversion step is skipped."""
+    register_item(ns, make_item("host", default="localhost"))
+    register_item(ns, make_item("url", default=""))
+
+    set_text(ns, "f", ("url",), "${nope}")
+    with pytest.raises(ReferenceNotFoundError):
+        get_value(ns, "f", ("url",))
+
+    set_text(ns, "f", ("host",), "${host}")
+    with pytest.raises(CircularReferenceError):
+        get_value(ns, "f", ("host",))
+
+
+def test_text_rows_chain_through_the_same_interpolator(ns):
+    """A text row is a template like any other, so references compose."""
+    register_item(ns, make_item("n", default="7"))
+    register_item(ns, make_item("host", default=""))
+    register_item(ns, make_item("url", annotation=int, default=""))
+
+    set_text(ns, "f", ("host",), "h${n}")
+    set_text(ns, "f", ("url",), "http://${host}/")
+
+    assert get_value(ns, "f", ("url",)) == "http://h7/"
+
+
+def test_set_text_treats_the_empty_text_as_content(ns):
+    """An empty text is content, not "no value": no default comes back."""
+    register_item(ns, make_item("host", default="localhost"))
+
+    set_text(ns, "f", ("host",), "")
+
+    assert get_value(ns, "f", ("host",)) == ""
+    assert get_raw(ns, "f", ("host",)) == ""
+    assert is_raw(ns, "f", ("host",)) is True
+
+
+def test_set_text_keeps_a_container_leaf_as_text(ns):
+    """A container annotation is a *target*, not a promise: text stays text."""
+    register_item(ns, make_item("small", default="128"))
+    register_item(ns, make_item("specs", annotation=dict, default={}))
+
+    set_text(ns, "f", ("specs",), '{"small": ${small}}')
+
+    assert get_value(ns, "f", ("specs",)) == '{"small": 128}'
+
+
+def test_set_text_requires_a_str_and_creates_no_state(ns):
+    register_item(ns, make_item("host", default="localhost"))
+
+    with pytest.raises(TypeError):
+        set_text(ns, "f", ("host",), 5)            # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        set_text(ns, "f", ("host",), None)         # type: ignore[arg-type]
+
+    assert ns.item_states == {}
+    assert is_raw(ns, "f", ("host",)) is False
+    assert get_raw(ns, "f", ("host",)) == "localhost"
+
+
+def test_set_text_needs_a_registered_file_and_item(ns):
+    with pytest.raises(FileNotRegisteredError):
+        set_text(ns, "nofile", ("host",), "x")
+    with pytest.raises(ItemNotRegisteredError) as ei:
+        set_text(ns, "f", ("host",), "x")
+    assert ei.value.path == ("host",)
+
+
+def test_set_value_closes_text_mode(ns):
+    """One content channel at a time: a value write takes the row back."""
+    register_item(ns, make_item("n", annotation=int, default="8080"))
+    register_item(ns, make_item("port", annotation=int, default="5432"))
+    set_text(ns, "f", ("port",), "${n}")
+
+    set_value(ns, "f", ("port",), "9090")
+
+    assert is_raw(ns, "f", ("port",)) is False
+    assert get_raw(ns, "f", ("port",)) == "9090"
+    assert get_value(ns, "f", ("port",)) == 9090        # conversion is back
+
+
+def test_set_text_closes_the_value_channel(ns):
+    """A text write stores no value, so nothing stale can resurface later."""
+    register_item(ns, make_item("host", default="localhost"))
+    register_item(ns, make_item("other", default="text"))
+    set_value(ns, "f", ("host",), "typed")
+
+    set_text(ns, "f", ("host",), "${other}")
+
+    state = ns.item_states[(ns.files["f"].id, ("host",))]
+    assert state.value is MISSING
+    assert state.text == "${other}"
+    assert get_value(ns, "f", ("host",)) == "text"
+
+
+def test_is_raw_is_lenient(ns):
+    """Unwritten, undeclared, unregistered: all False, the is_loaded rule."""
+    register_item(ns, make_item("host", default="localhost"))
+
+    assert is_raw(ns, "f", ("host",)) is False
+    assert is_raw(ns, "f", ("nope",)) is False
+    assert is_raw(ns, "nope", ("host",)) is False
+
+
+def test_iter_dirty_yields_the_text_of_a_text_row(ns):
+    """The write-back payload is the text itself, not a rendering of a value."""
+    register_item(ns, make_item("url", default=""))
+
+    set_text(ns, "f", ("url",), "http://${host}/")
+
+    assert [(item.path, raw) for item, raw in iter_dirty(ns)] == [
+        (("url",), "http://${host}/"),
+    ]
+
+
+def test_clear_dirty_keeps_text_mode(ns):
+    """Dirtiness goes, content stays: the text is the row, not a change."""
+    register_item(ns, make_item("host", default="h"))
+    register_item(ns, make_item("url", default=""))
+    set_text(ns, "f", ("url",), "${host}/x")
+
+    assert clear_dirty(ns) == 1
+
+    assert is_dirty(ns, "f", ("url",)) is False
+    assert is_raw(ns, "f", ("url",)) is True
+    assert get_raw(ns, "f", ("url",)) == "${host}/x"
+    assert get_value(ns, "f", ("url",)) == "h/x"
+
+
+def test_reading_a_text_row_never_writes_a_derived_value_back(ns):
+    """Resolution is still a read: the template is never baked into the state."""
+    register_item(ns, make_item("host", default="localhost"))
+    register_item(ns, make_item("url", default=""))
+    set_text(ns, "f", ("url",), "http://${host}/")
+
+    assert get_value(ns, "f", ("url",)) == "http://localhost/"
+
+    assert get_raw(ns, "f", ("url",)) == "http://${host}/"
+    assert is_raw(ns, "f", ("url",)) is True
+
+
+def test_unregister_item_drops_text_mode(ns):
+    register_item(ns, make_item("url", default=""))
+    set_text(ns, "f", ("url",), "${host}/x")
+
+    unregister_item(ns, "f", ("url",))
+
+    assert is_raw(ns, "f", ("url",)) is False
+    assert get_raw(ns, "f", ("url",)) is MISSING
+    assert list(iter_dirty(ns)) == []
+
+
+def test_register_item_force_resets_text_mode(ns):
+    """Re-declaring rebuilds the runtime state, the text channel included."""
+    register_item(ns, make_item("url", default="declared"))
+    set_text(ns, "f", ("url",), "${host}/x")
+
+    register_item(ns, make_item("url", default="declared"), force=True)
+
+    assert is_raw(ns, "f", ("url",)) is False
+    assert get_value(ns, "f", ("url",)) == "declared"
+
+
+def test_a_text_row_answers_references_from_the_default_layer(ns):
+    """The main file's rows are the ``${name}`` fallback layer — text included.
+
+    This is the conf.ini shape: ``path.theme`` is text a user (or a CLI) typed, and
+    every other file references it by name.
+    """
+    register_item(ns, make_item("path.preference", file=MAIN_FILE, default="/pref"))
+    register_item(ns, make_item("path.theme", file=MAIN_FILE, default="/themes"))
+    register_item(ns, make_item("sheet", default=""))
+
+    set_text(ns, MAIN_FILE, ("path", "theme"), "${path:preference}/theme2")
+
+    assert get_value(ns, MAIN_FILE, ("path", "theme")) == "/pref/theme2"
+    set_value(ns, "f", ("sheet",), "${path:theme}/main.qss")
+    assert get_value(ns, "f", ("sheet",)) == "/pref/theme2/main.qss"
+
+
+# ===========================================================================
+# deletion: delete_value asks for the entry to leave the file
+# ===========================================================================
+
+def test_delete_value_marks_the_row_and_reports_a_deletion(ns):
+    """The change set says *deleted*, not "a value that happens to be MISSING"."""
+    register_item(ns, make_item("p.x", default=1))
+
+    delete_value(ns, "f", ("p", "x"))
+
+    assert is_deleted(ns, "f", ("p", "x")) is True
+    assert is_dirty(ns, "f", ("p", "x")) is True
+    assert list(iter_dirty(ns, "f")) == [(get_item(ns, "f", ("p", "x")), DELETED)]
+
+
+def test_a_deleted_row_reads_as_its_default_again(ns):
+    """The declaration survives, so the row falls back to the default, text-free."""
+    register_item(ns, make_item("p.x", annotation=int, default=7))
+    set_value(ns, "f", ("p", "x"), 8)
+
+    delete_value(ns, "f", ("p", "x"))
+
+    assert get_value(ns, "f", ("p", "x")) == 7
+    assert get_raw(ns, "f", ("p", "x")) == 7
+
+
+def test_a_deleted_row_with_no_default_has_no_value(ns):
+    register_item(ns, make_item("p.x"))
+    set_value(ns, "f", ("p", "x"), "x")
+
+    delete_value(ns, "f", ("p", "x"))
+
+    assert get_value(ns, "f", ("p", "x")) is MISSING
+    assert get_raw(ns, "f", ("p", "x")) is MISSING
+
+
+def test_delete_value_closes_the_text_channel(ns):
+    """One content answer at a time: deleting a text-mode row drops its text."""
+    register_item(ns, make_item("url", default=""))
+    set_text(ns, "f", ("url",), "${host}/x")
+
+    delete_value(ns, "f", ("url",))
+
+    assert is_raw(ns, "f", ("url",)) is False
+    assert get_raw(ns, "f", ("url",)) == ""           # the declared default again
+    assert [raw for _, raw in iter_dirty(ns, "f")] == [DELETED]   # the text is gone
+
+
+def test_set_value_undoes_a_deletion(ns):
+    """The row is a row again: the next flush writes the entry back."""
+    register_item(ns, make_item("p.x", annotation=int, default=1))
+    delete_value(ns, "f", ("p", "x"))
+
+    set_value(ns, "f", ("p", "x"), 2)
+
+    assert is_deleted(ns, "f", ("p", "x")) is False
+    assert [(item.path, raw) for item, raw in iter_dirty(ns, "f")] == [(("p", "x"), 2)]
+
+
+def test_a_loader_write_undoes_a_deletion(ns):
+    """The entry is back in the file, so the pending removal is no longer true."""
+    register_item(ns, make_item("p.x", default=1))
+    delete_value(ns, "f", ("p", "x"))
+
+    _write_loaded(ns, "f", ("p", "x"), 5)
+
+    assert is_deleted(ns, "f", ("p", "x")) is False
+    assert is_dirty(ns, "f", ("p", "x")) is False
+
+
+def test_clear_dirty_keeps_the_deletion(ns):
+    """Dirtiness is the *pending* flag; "no entry in the file" is content."""
+    register_item(ns, make_item("p.x", default=1))
+    delete_value(ns, "f", ("p", "x"))
+
+    assert clear_dirty(ns, "f") == 1
+
+    assert is_dirty(ns, "f", ("p", "x")) is False
+    assert is_deleted(ns, "f", ("p", "x")) is True
+    assert get_value(ns, "f", ("p", "x")) == 1
+
+
+def test_delete_value_requires_file_and_item(ns):
+    with pytest.raises(FileNotRegisteredError):
+        delete_value(ns, "nofile", ("p", "x"))
+    with pytest.raises(ItemNotRegisteredError):
+        delete_value(ns, "f", ("p", "x"))
+
+
+def test_is_deleted_is_lenient_about_unknown_rows(ns):
+    assert is_deleted(ns, "nofile", ("p", "x")) is False
+    assert is_deleted(ns, "f", ("p", "x")) is False
+
+
+def test_delete_value_on_an_ini_root_alias_hits_the_same_row(ns):
+    """``("DEFAULT", "x")`` and ``("x",)`` are one row; deleting either marks it."""
+    register_file(ns, "f", force=True, format="ini")
+    register_item(ns, make_item("x", default="v"))
+
+    delete_value(ns, "f", ("DEFAULT", "x"))
+
+    assert is_deleted(ns, "f", ("x",)) is True

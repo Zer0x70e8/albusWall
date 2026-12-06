@@ -9,7 +9,11 @@
 ``cli._service`` 分派、``config.*`` 落到 ``service.config_settings``。六个阶段::
 
     phase 1  参数解析   ``cli.argv.parse_argv``：argv → ``{"cmd", "args",
-                        "kwargs"}``，切词与字面量都按 Python 的标准
+                        "kwargs"}``，切词与字面量都按 Python 的标准。
+                        紧跟着 ``cli.render.output_options`` 把 ``--json`` /
+                        ``--format`` 这类**客户端**显示选项解析
+                        出来并从请求里摘掉：它们不能被转发给实例，也不该进
+                        handler 的参数
     phase 2  配置日志   ``log.cli.setup_cli_logging``：< WARNING 走 stdout，
                         >= WARNING 走 stderr，格式 ``%(message)s``（观感同 print）
     phase 3  本地命令   查 ``cli.local`` 的命令表（``help`` / ``version``）：
@@ -19,8 +23,12 @@
                         （``core.AppError`` 的派生，带 code / exit_code）
     phase 5  远端执行   交给 ``cli.remote.execute``：``config list`` →
                         ``config.list`` → 实例执行 → 拿回 result
-    phase 6  输出       执行结果若是 ``str`` 原样打，是 ``dict`` / ``list`` 就
-                        按 JSON 缩进打
+    phase 6  输出       ``cli.render.render``：默认给人看（对齐的
+                        ``key: value`` / 表格），``--json`` 给脚本看（JSON 缩进）
+
+输出友好化（旧 ``service/command/handlers/_render.py`` 那套）全在
+``cli.render``：CJK 对齐、``✓`` / ``-`` 布尔标记、``--json`` / ``--format``
+两种写法归一。命令实现（``cli.commands``）因此只返回结构，不打印。
 
 退出语义（改之前先读）：
 
@@ -37,7 +45,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from typing import Any
 
@@ -48,6 +55,7 @@ from albuswall.log import getLogger, setup_cli_logging
 from . import local, remote
 from .argv import ArgvError, params, parse_argv
 from .errors import NoInstance
+from .render import DEFAULT_FORMAT, output_options, render
 
 #: 走 ``__package__`` 而不是 ``__name__``：``python -m albuswall.cli.cli`` 下
 #: ``__name__`` 是 ``"__main__"``，而 ``__package__`` 仍是 ``"albuswall.cli"``，
@@ -73,14 +81,19 @@ _PROBE_TIMEOUT = 1.5
 
 def _setup_logging() -> Any:
     """CLI 专用日志：``< WARNING`` → stdout，``>= WARNING`` → stderr。"""
-    return setup_cli_logging(__package__, level="INFO")
+    # 正常导入时 ``__package__`` 就是 ``albuswall.cli``；只有直接运行本文件
+    # 才为 ``None``，那时退化成模块全名作兜底。
+    return setup_cli_logging(__package__ or __name__, level="INFO")
 
 
 # ---------------------------------------------------------------------------
 # phase 3：本地命令（cli.local；命中就执行、输出、退出）
 # ---------------------------------------------------------------------------
 
-def _run_local(request: dict[str, Any]) -> None:
+def _run_local(
+        request: dict[str, Any],
+        fmt: str = DEFAULT_FORMAT,
+) -> None:
     """phase 3：查 ``cli.local`` 的命令表。
 
     命中 → 执行 → 输出（:func:`_emit`）→ ``raise SystemExit(OK)``：这条路径
@@ -94,7 +107,7 @@ def _run_local(request: dict[str, Any]) -> None:
     if handler is None:
         return
     result = handler(params(request))
-    _emit(result)
+    _emit(result, fmt)
     raise SystemExit(int(ExitCode.OK))
 
 
@@ -118,15 +131,16 @@ def _probe() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# phase 6：输出
+# phase 6：输出（cli.render 是唯一的渲染层）
 # ---------------------------------------------------------------------------
 
-def _emit(result: Any) -> None:
-    """输出执行结果：``str`` 原样，``dict`` / ``list`` 按 JSON 缩进。"""
-    if isinstance(result, (dict, list, tuple)):
-        _logger.info("%s", json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        _logger.info("%s", result)
+def _emit(result: Any, fmt: str = DEFAULT_FORMAT) -> None:
+    """输出执行结果：格式与对齐交给 :func:`cli.render.render`。
+
+    ``fmt`` 是 ``"table"``（默认，给人看）或 ``"json"``（给脚本看），由
+    :func:`cli.render.output_options` 从命令行解析出来。
+    """
+    _logger.info("%s", render(result, fmt))
 
 
 # ---------------------------------------------------------------------------
@@ -141,8 +155,13 @@ def _run(argv: list[str]) -> ExitCode:
     # phase 2: 配置日志（后面的打印都走它）
     _setup_logging()
 
+    # phase 1b: 输出选项（cli.render：--json / --format 从请求里摘掉，它们只
+    # 属于客户端，转发给实例只会变成 handler 的意外参数）。
+    # 排在 phase 2 之后：格式写错也要能用配置好的 logger 报出来。
+    fmt, request = output_options(request)
+
     # phase 3: 本地命令（cli.local；命中即执行 + 输出 + 退出，不再往下走）
-    _run_local(request)
+    _run_local(request, fmt)
 
     # phase 4: 探活（失败就抛 NoInstance）——本地命令已在上面收尾，不需要实例
     _probe()
@@ -151,7 +170,7 @@ def _run(argv: list[str]) -> ExitCode:
     result = remote.execute(request)
 
     # phase 6: 输出
-    _emit(result)
+    _emit(result, fmt)
     return ExitCode.OK
 
 

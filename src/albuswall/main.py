@@ -1,19 +1,12 @@
 #! /usr/bin/python3
+# -*- coding: utf-8 -*-
 """albuswall 的主程序入口。
 
-装配的模块::
-
-    core（应用/容器/主循环）
-      + log（日志）
-      + infrastructure.ipc / platform / fs
-      + configue（声明表 + 加载器 + 解析器 + 写回 + 容器装配两阶段）
-
 入口决策（``--cli`` / ``--main`` 强制开关 + 自动判断）在``entrypoint``，本模块
-只负责主实例。命令注册表（``command`` / ``service.command``）已移除。``cli`` 子包提供
-``bootstrap`` + ``_service``：端点会被 bind、``ping`` / ``help`` / ``version``
-有人应答；客户端入口 ``cli.cli`` 走「解析 → 日志 → 内部命令 → 探活 → 远端执行
-→ 输出」六阶段，探活失败以 ``SystemExit`` 退出。``infrastructure`` 与 ``service``
-里保留的接线点仍是**空转**。
+只负责主实例，**不碰命令面**：``albuswall.cli`` 由第一方插件
+``albuswall.plugins.cli`` 装载（端点 + ``CliService`` + 业务命令注册表）。
+本模块只负责把业务 service 装进容器，命令层通过容器 key 取用——那条边就是
+两层之间唯一的契约。
 
 启动顺序：
 
@@ -29,40 +22,120 @@
    ``[log] level``（与 ``albuswall`` 同一套语义），按 ``log_config.ini`` 装配
    结构、缺文件时退回 stderr，并重放启动期缓冲；
 4. ``main_loop``：headless 主循环（阻塞、0 CPU、响应 SIGINT/SIGTERM）；
-5. ``cli``：``registry_cli`` 把端点管理器与请求处理服务放进容器，启动/停止
-   全部交给 ``Application`` 钩子（``on_init`` bind、``on_loop`` 挂 handler、
-   ``on_exit`` 收尾）。
+5. ``infrastructure`` + ``services``：仓库与服务（懒构造的容器工厂）；
+6. ``命令面``：**由插件装**，不在本文件——``plugins.cli`` 在 ``setup`` 期调
+   ``cli.bootstrap.registry_cli``（端点 + 服务进容器，``on_init`` bind），在
+   ``start`` 期登记 ``on_loop`` 钩子（装配命令注册表 + 挂 handler，排在
+   ``main_loop_service.start()`` 之后）。关掉它：``[plugin_disables] cli``。
 
 退出时写回被调用方改过的配置行（``Configue.flush``）：没人改过就一个字节都不
 动，``load`` 写进去的行是干净的。
 """
 
-# 故意不写 ``from __future__ import annotations``：本文件里立刻声明的
-# ``@configclass`` 字段要拿到**真实类型**（``str``），而不是字符串 ``"str"``——
-# 配置表的重复声明检查按注解对象比较，字符串与类型不是同一个。
+from __future__ import annotations
+
 import gc
 import logging
+from pathlib import Path
 
-from albuswall.cli.bootstrap import registry_cli
-from albuswall.configue import configclass
+# 声明 ``[cli]`` 段：配置器只填充**已声明**的行，所以声明必须早于 phase 1 的
+# ``setup_config``。命令面的装配（端点 / 注册表 / handler）不在这里——
+# 那是 ``albuswall.plugins.cli`` 的事。
+from albuswall.cli.conf import CliConf  # noqa: F401
+from albuswall.configue import Raw, configclass, read_ini_events
 from albuswall.configue.bootstrap import (
     CONFIG_FILE_NAME,
+    CONFIGUE_KEY,
+    DEFAULT_NAMESPACE_NAME,
     registry_config,
     setup_config,
 )
+from albuswall.configue.loader import resolve_path
 from albuswall.core import Application, Container, ExitCode, Runtime
+from albuswall.entrypoint import HEADLESS_KEY, is_headless
+from albuswall.infrastructure import registry_infrastructure
 from albuswall.log import getLogger
 from albuswall.log.bootstrap import registry_log, setup_log
 from albuswall.log.handlers import MemoryCacheHandler
+from albuswall.repositories import registry_repository
+from albuswall.service import register_service
 from albuswall.utils.aop import advice
 
 _logger = getLogger(__package__)
 
+#: 第一方插件包（``builtin_ui`` 等）：按 ``@plugin`` 声明发现。
+BUILTIN_PLUGINS_PACKAGE = "albuswall.plugins"
+
+#: 禁用插件的配置段：``[plugin_disables]``，key 即插件名。
+PLUGIN_DISABLE_SECTION = "plugin_disables"
+
+
+@configclass(CONFIG_FILE_NAME, "")
+class Confs:
+    debug: bool = False
+
+
+def plugin_disables(container: Container) -> set[str]:
+    """从 ``[plugin_disables]`` 段读出被禁用的插件名。
+
+    「运行期才知道 key」的合法场景：插件名可能来自第三方分发，声明期写不出
+    ``@configclass`` 字段。重构后的配置器只枚举**已声明**的行，所以这里直接读
+    主配置文件里那一段（存在即算禁用；值只是开关记法，与旧实现同语义）。
+    """
+    facade = container.get(CONFIGUE_KEY)
+    if facade is None:
+        return set()
+    try:
+        namespace = facade.get_namespace(DEFAULT_NAMESPACE_NAME)
+        path = resolve_path(CONFIG_FILE_NAME, namespace)
+    except Exception:  # noqa: BLE001 - 配置不可读 = 没有禁用项
+        _logger.debug("plugin_disables: config file unavailable", exc_info=True)
+        return set()
+    if not path.exists():
+        return set()
+    return _read_disables(path)
+
+
+def _read_disables(path: Path) -> set[str]:
+    """读主配置文件里的 ``[plugin_disables]`` 段（key 即插件名）。
+
+    走本项目的 INI 读层，而不是 stdlib 的 ``configparser``：主配置文件允许把
+    「无段声明」的 key（``@configclass(file, "")``，例如 ``debug``）写在文件最
+    前面，写回层也正是那样写的（见 ``configue._writer.ini`` 的根段规则）。
+    ``configparser`` 要求每个 key 都落在某个段里，碰到这种**合法**的根级 key 会
+    整份文件解析失败（``MissingSectionHeaderError``），禁用列表就被静默读空了。
+
+    ``@include`` 事件不展开：与旧实现同语义——主文件里写下的行才算数。
+    ``[plugin_disables.extra]`` 是**另一个段**（路径 ``("plugin_disables",
+    "extra")``），它名下的 key 不算禁用项；所以这里要求路径正好是「段 + 名字」
+    两层，和 ``configparser[section]`` 的旧语义一致。
+    """
+    try:
+        events = read_ini_events(path, collect_comments=False)
+        return {
+            event.path[-1]
+            for event in events
+            if isinstance(event, Raw)
+            and len(event.path) == 2
+            and event.path[0] == PLUGIN_DISABLE_SECTION
+        }
+    except Exception:  # noqa: BLE001 - 读不动 = 没有禁用项
+        _logger.warning("plugin_disables: cannot read %s", path, exc_info=True)
+        return set()
+
 
 def _boot(app: Application) -> None:
-    """装配全部依赖。只注册，不执行。"""
+    """装配全部依赖"""
     container: Container = app.container()
     app.on_init(lambda: _logger.debug("Program bootstrap completed."))
+
+    # phase 0: 入口开关
+    #   ``--headless`` 只登记成容器里的事实，装配不受影响：界面（presenter /
+    #   服务接线 / 快捷键）照旧起齐，界面侧在 ``loop`` hook 里据此跳过
+    #   ``show_ui`` —— 见 ``albuswall.plugins.builtin_ui``。
+    container.set(HEADLESS_KEY, is_headless())
+    if container.get(HEADLESS_KEY):
+        _logger.debug("--headless: main window will not be shown")
 
     # phase 1: config assembly + log registry
     #   两阶段装配全部下沉到 configue.bootstrap：registry_config() 决定环境并登记
@@ -73,10 +146,20 @@ def _boot(app: Application) -> None:
     registry_log(container)
     app.resolve_slot("config")
     # 只写回被调用方改过的行；没人改就一个字节都不动（load 写的是干净的）。
-    app.on_exit(facade.flush)
+    def _flush_config() -> None:
+        """exit 钩子不接收返回值：``flush`` 的行数只有调用方自己关心。"""
+        facade.flush()
 
-    # phase 2: plugins（本包不加载任何插件，仅解析槽位）
+    app.on_exit(_flush_config)
+
+    # phase 2: plugins
+    #   先 resolve 槽位（宿主可在 select_plugins 里替换管理器），再发现第一方
+    #   插件包并 setup：``builtin_ui`` 在 setup 阶段挂 ``select_loop`` 候选，
+    #   phase 4 的槽位解析因此可能拿到 Qt 主循环而不是 headless。
     app.resolve_slot("plugins")
+    manager = app.plugins()
+    manager.load_builtin(BUILTIN_PLUGINS_PACKAGE)
+    manager.setup_all(disabled=plugin_disables(container))
 
     # phase 3: setup log
     setup_log(container)
@@ -99,26 +182,23 @@ def _boot(app: Application) -> None:
     gc.collect()
     gc.freeze()
 
-    # phase 6: cli
-    #   ``registry_cli`` 把 ``IpcManager`` 与 ``_service.CliService`` 放进容器，
-    #   时机交给钩子：``on_init`` bind 端点（已有实例占着时唤醒并 ``SystemExit``）、
-    #   ``on_loop`` 把服务挂成 handler（``ping`` 之外的 ``help`` / ``version``
-    #   从这里开始有人应答）、``on_exit`` 摘 handler + 释放端点。
-    #   两个配置开关在这里生效：``[ipc] enabled = false`` → CLI 拒绝启动（warning，
-    #   不登记任何东西）；``[cli] enabled = false`` → 只关命令面，IPC 端点照旧。
-    registry_cli(container)
+    # phase 6: infrastructure + repositories + services
+    #   顺序即依赖：仓库要 ``db``（database），服务要 ``task_service`` /
+    #   ``trigger_facade`` / ``reconciler`` / ``main_loop``（上一相已放进容器）。
+    #   全部懒构造：这里只写工厂，没人取用就不建连接、不起线程。
+    registry_infrastructure(container)
+    registry_repository(container)
+    #   ``register_service`` 同时把信号拓扑接起来（扫描完成 → 导入 worker、
+    #   访问到资产 → 按需缩略图、回收站变更 → 状态/触发器）并按依赖顺序登记
+    #   ``on_boot`` / ``on_exit``。
+    register_service(container)
 
-    # # 声明并读取两个用户目录 —— 声明写在**使用方**，装配层不知道这些键
-    # @configclass(CONFIG_FILE_NAME, ("path",))
-    # class UserPaths:
-    #     """``[path]`` 段里用户可见的两个目录（默认配置里已给出）。"""
     #
-    #     theme: str
-    #     icons: str
-    #
-    # # 读用类级 ``current`` / ``require``；不要 ``UserPaths()``——它是**写**入口。
-    # for name in ("theme", "icons"):
-    #     print(f"[path] {name} = {getattr(UserPaths(), name)}")
+    if Confs().debug:
+        _logger.info(
+            "Debugging is on, and debug info will be collected. \n"
+            "Note: This won't change the log level."
+        )
 
     _logger.debug("Program boot registry finished.")
     app.on_exit(lambda: _logger.debug("Program stop."))
@@ -140,3 +220,4 @@ def main() -> ExitCode:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

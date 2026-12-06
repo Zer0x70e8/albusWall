@@ -20,6 +20,8 @@ from ._convert import (
     convert,
     register_converter,
     register_factory,
+    unregister_converter,
+    unregister_factory,
 )
 from ._convert import _serves_key as _serves_key
 from ._convert import convert_container as convert_container
@@ -31,6 +33,8 @@ __all__ = [
     "interpolate",
     "register_converter",
     "register_factory",
+    "unregister_converter",
+    "unregister_factory",
 ]
 #: ``_serves_key`` and ``convert_container`` stay out of ``__all__``: registry reads
 #: through them, they are not API.

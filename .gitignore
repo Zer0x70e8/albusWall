@@ -62,3 +62,12 @@ packaging/aur/*.log
 assets/
 .venv/
 .venv_win/
+
+# uv build cache kept inside the workspace (read-only HOME cache)
+.uv-cache/
+
+# offscreen screenshots written by prototypes/diagnostics (see docs/UI_TODO.md)
+.shots/
+
+# editor / shell leftovers
+nvim.log

@@ -1,6 +1,11 @@
 #
 """cli 装配（bootstrap）：一次登记，两个生命周期钩子。
 
+**装载点是插件，不是 boot**：``albuswall.plugins.cli`` 在 ``setup`` 阶段调
+:func:`registry_cli`（端点 + 服务进容器、``on_init`` 钩子就位），在 ``start``
+阶段登记 loop 钩子（见 :func:`mount_cli`）。``main._boot`` 不碰命令面——
+``[plugin_disables]`` 里关掉 ``cli` 就整块不装。
+
 ``registry_cli(container)`` 只做「装配」这一件事，启动/停止交给
 ``Application`` 的钩子（和 ``register_ipc`` 一样：装配写进容器，时机由钩子定）：
 
@@ -9,8 +14,9 @@
                         ``SystemExit`` —— 这一条由
                         ``infrastructure.ipc.register_ipc`` 注册。
 ``on_loop``             把 :class:`~.CliService` 挂成 handler：``ping`` 之外的
-                        方法从这里开始有人应答。注册在这里而不是 ``on_init``，
-                        是为了让端点先「活着」，业务面上线排在插件启动之后。
+                        方法从这里开始有人应答。**由插件 ``start()`` 登记**，
+                        于是它排在 ``main_loop_service.start()`` 之后：先起
+                        主循环、再挂 handler，没有人会在主循环没就绪时敲进来。
 ``on_exit``             摘 handler、释放端点。
 ======================  =====================================================
 
@@ -45,17 +51,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from albuswall.__about__ import __config_file_name__
-from albuswall.configue import (
-    DEFAULT_NAMESPACE_NAME,
-    MISSING,
-    DefaultNamespace,
-    Namespace,
-    configclass,
-    get_value,
-)
+from albuswall.configue import DEFAULT_NAMESPACE_NAME, DefaultNamespace, Namespace
 from albuswall.configue.bootstrap import CONFIGUE_KEY
 from albuswall.core import Application
 from albuswall.infrastructure.ipc import (
@@ -66,6 +64,7 @@ from albuswall.infrastructure.ipc import (
 from albuswall.log import getLogger
 
 from ._service import CliService, build_service
+from .conf import CLI_ENABLED_KEY, CLI_SECTION, CliConf, cli_enabled
 
 if TYPE_CHECKING:                       # static view only; never executed
     from albuswall.core import Container
@@ -86,43 +85,11 @@ CLI_MANAGER_KEY: str = "ipc"
 #: 请求处理服务（``_service.CliService``）的容器 key。
 CLI_SERVICE_KEY: str = "cli_service"
 
-#: 配置段名：``[cli]``。
-CLI_SECTION: Final[str] = "cli"
-
-#: 开关字段名：``enabled``。
-CLI_ENABLED_KEY: Final[str] = "enabled"
-
-#: 声明绑定的配置文件：``albuswall.__about__`` 定死的主配置文件。
-_CONFIG_FILE_NAME: Final[str] = __config_file_name__
-
-#: 声明绑定的命名空间：与 ``[log]`` 同为主配置文件的默认命名空间。
-_NAMESPACE = DefaultNamespace
-
 _logger = getLogger(__name__)
 
-
-# noinspection bad-assignment
-@configclass(_CONFIG_FILE_NAME, (CLI_SECTION,), namespace=_NAMESPACE)
-class CliConf:
-    """``[cli]`` 段的声明视图。
-
-    ``enabled``：是否启用命令面（``help`` / ``version`` / ``config.*`` 这些
-    经 IPC 提供的方法）。``false`` 只关命令面，**不**关 IPC 端点——端点是否
-    bind 由 ``[ipc] enabled`` 单独决定。
-    """
-
-    enabled: bool = True
-
-
-def cli_enabled(namespace: Namespace | None = None) -> bool:
-    """``[cli] enabled``：命令面是否启用。
-
-    未声明或没有值（配置文件没读 / 没有默认值）按**启用**处理：禁用必须由用户
-    显式写出。
-    """
-    ns = _NAMESPACE if namespace is None else namespace
-    value = get_value(ns, _CONFIG_FILE_NAME, (CLI_SECTION, CLI_ENABLED_KEY))
-    return True if value is MISSING else bool(value)
+#: ``[cli]`` 的**声明**在 ``cli.conf``（独立成文件是为了让 ``main._boot`` 能在
+#: ``setup_config`` 之前 import 到它——晚于 load 的声明会被配置器跳过）。上面
+#: 的 ``CliConf`` / ``cli_enabled`` 是再导出，测试与文档照旧从这里取。
 
 
 def _config_namespace(container: Container) -> Namespace:
@@ -148,10 +115,10 @@ def registry_cli(
         enabled: bool | None = None,
         ipc: bool | None = None,
 ) -> CliService | None:
-    """把 IPC 端点管理器与请求处理服务装进容器，并挂好生命周期钩子。
+    """把 IPC 端点管理器与请求处理服务装进容器（**不 bind、不挂 handler**）。
 
-    本函数**不 bind、不挂 handler**：``on_init`` 里 bind，``on_loop`` 里挂
-    handler，``on_exit`` 里收尾（见模块 docstring 的时序表）。
+    时机全交给钩子：``on_init`` bind、``on_loop`` 挂 handler（:func:`mount_cli`，
+    由 ``plugins.cli`` 在 ``start()`` 里登记）、``on_exit`` 收尾。
 
     两个开关的顺序就是它们的依赖关系：
 
@@ -206,13 +173,26 @@ def registry_cli(
 
     container.register(CLI_SERVICE_KEY, build_service, returns=CliService)
     service: CliService = container.require(CLI_SERVICE_KEY)
-
-    # 业务面在 on_loop 上线：此时插件已 start，端点早已 bind（on_init）。
-    def _mount(_app: Application) -> None:
-        service.start()
-
-    Application.on_loop(_mount)
     Application.on_exit(service.shutdown)
 
     _logger.debug("cli registry done: endpoint=%s", manager.endpoint)
     return service
+
+
+def mount_cli(container: Container) -> bool:
+    """命令面上线：装配业务命令注册表 → 把服务挂成端点 handler。
+
+    由 ``plugins.cli`` 在 ``start()`` 里登记成 ``on_loop`` 钩子，所以调用时
+    ``_boot`` 已全部跑完（服务都在容器里）、端点已 bind（``on_init``）、
+    ``main_loop_service.start()`` 也已执行（它登记得比本钩子早）。
+
+    Returns:
+        是否真的上线了（命令面被禁用 / 从未登记时返回 ``False``）。
+    """
+    service: CliService | None = container.get(CLI_SERVICE_KEY)
+    if service is None:
+        _logger.debug("cli mount skipped: no cli service in the container")
+        return False
+    service.mount(container)
+    service.start()
+    return True

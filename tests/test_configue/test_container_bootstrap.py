@@ -11,9 +11,13 @@ What these cases pin, in the order the phases guarantee it:
 - the main namespace carries the eight ``path.*`` items as ``Path`` values, the
   configured config file and the configured base dir;
 - phase 1 seeds both directories: with no ``resource.version`` marker it copies the
-  shipped ``config.ini`` / ``log_config.ini`` and the cache template in, never
-  overwriting a file that is already there, then writes the marker;
+  shipped ``config.ini`` / ``ui.ini`` / ``log_config.ini`` and the cache template in,
+  never overwriting a file that is already there, then writes the marker; a marker
+  naming an **older** resource version tops the directory up (only the files that
+  version did not have), a marker naming the current one copies nothing;
 - a file deleted *after* phase 1 is a warning, not a failed boot;
+- phase 2 moves the ``[ui]`` rows an old ``config.ini`` still carries into the
+  preferences file (``adopt_legacy_ui_rows``);
 - the facade's three namespaces are ``default`` / ``cache`` / ``state``, and the two
   container keys ``config`` / ``configue`` are the same object;
 - phase 2 refuses to run without phase 1 (a boot-order error, not a guess).
@@ -23,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from albuswall.__about__ import __config_resource_version__
+from albuswall.__about__ import __config_resource_version__, __ui_config_file_name__
 from albuswall.configue import (
     CACHE_NAMESPACE_NAME,
     CONFIG_KEY,
@@ -178,7 +182,7 @@ def test_registry_config_seeds_the_shipped_config(container, tmp_path):
 
     # A fresh install: the shipped defaults are copied in, so the first read has
     # something to read (behaviour is unchanged from the template, not empty).
-    for name in (CONFIG_FILE_NAME, LOG_CONFIG_FILE_NAME):
+    for name in (CONFIG_FILE_NAME, __ui_config_file_name__, LOG_CONFIG_FILE_NAME):
         seeded = tmp_path / name
         assert seeded.is_file(), f"{name} was not seeded"
         assert "albuswall" in seeded.read_text(encoding="utf-8")
@@ -192,24 +196,67 @@ def test_registry_config_seeds_the_shipped_config(container, tmp_path):
 def test_registry_config_never_overwrites_an_existing_file(container, tmp_path):
     mine = tmp_path / CONFIG_FILE_NAME
     mine.write_text("[log]\nlevel = DEBUG\n", encoding="utf-8")
+    prefs = tmp_path / __ui_config_file_name__
+    prefs.write_text("[ui]\ntheme = nord\n", encoding="utf-8")
     (tmp_path / LOG_CONFIG_FILE_NAME).write_text("# mine\n", encoding="utf-8")
 
     registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
 
     assert mine.read_text(encoding="utf-8") == "[log]\nlevel = DEBUG\n"
     assert (tmp_path / LOG_CONFIG_FILE_NAME).read_text(encoding="utf-8") == "# mine\n"
+    assert prefs.read_text(encoding="utf-8") == "[ui]\ntheme = nord\n"
     assert (tmp_path / RESOURCE_MARKER).is_file()
 
 
 def test_registry_config_does_not_seed_a_marked_directory(container, tmp_path):
+    (tmp_path / RESOURCE_MARKER).write_text(
+        f"{__config_resource_version__}\n", encoding="utf-8",
+    )
+
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+
+    # The marker names the *current* resource version, so this directory is
+    # complete: nothing is copied, not even a file that is missing now (a user who
+    # deleted one meant it).
+    assert not (tmp_path / CONFIG_FILE_NAME).exists()
+    assert not (tmp_path / __ui_config_file_name__).exists()
+    assert not (tmp_path / LOG_CONFIG_FILE_NAME).exists()
+
+
+def test_registry_config_tops_up_a_directory_seeded_by_an_older_version(
+        container, tmp_path,
+):
+    # 旧版本播种的目录：主配置和日志结构都在，``ui.ini`` 那一版还没有。
+    old_config = tmp_path / CONFIG_FILE_NAME
+    old_config.write_text("[ui]\nlanguage = zh_CN\n", encoding="utf-8")
+    (tmp_path / LOG_CONFIG_FILE_NAME).write_text("# mine\n", encoding="utf-8")
     (tmp_path / RESOURCE_MARKER).write_text("1\n", encoding="utf-8")
 
     registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
 
-    # The marker means "this directory was already seeded": nothing is copied, even
-    # a file that is missing now.
-    assert not (tmp_path / CONFIG_FILE_NAME).exists()
-    assert not (tmp_path / LOG_CONFIG_FILE_NAME).exists()
+    # 缺失的文件补上了……
+    prefs = tmp_path / __ui_config_file_name__
+    assert prefs.is_file()
+    assert "[ui]" in prefs.read_text(encoding="utf-8")
+    # ……已有的文件一个字节都没动……
+    assert old_config.read_text(encoding="utf-8") == "[ui]\nlanguage = zh_CN\n"
+    assert (tmp_path / LOG_CONFIG_FILE_NAME).read_text(encoding="utf-8") == "# mine\n"
+    # ……标识文件刷成当前版本，于是下一次启动不再补。
+    assert (tmp_path / RESOURCE_MARKER).read_text(encoding="utf-8").strip() == (
+        __config_resource_version__
+    )
+
+
+def test_registry_config_is_idempotent_after_a_top_up(container, tmp_path):
+    (tmp_path / RESOURCE_MARKER).write_text("1\n", encoding="utf-8")
+
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+    before = {p.name: p.read_text(encoding="utf-8") for p in tmp_path.iterdir()
+              if p.is_file()}
+
+    registry_config(Container(), config_dir=tmp_path, cache_dir=tmp_path)
+    assert {p.name: p.read_text(encoding="utf-8") for p in tmp_path.iterdir()
+            if p.is_file()} == before
 
 
 def test_setup_config_warns_when_the_file_disappeared(container, tmp_path, caplog):
@@ -217,12 +264,14 @@ def test_setup_config_warns_when_the_file_disappeared(container, tmp_path, caplo
     # Deleted between the phases: seeding already ran, so this is the reporter's case.
     (tmp_path / CONFIG_FILE_NAME).unlink()
 
-    with caplog.at_level("WARNING", logger="albuswall.configue.bootstrap"):
+    with caplog.at_level("WARNING", logger="albuswall.configue.configue"):
         facade = setup_config(container)
 
     assert isinstance(facade, Configue)
     assert DefaultNamespace.files[CONFIG_FILE_NAME].loaded is False
     assert "does not exist yet" in caplog.text
+    # 缺文件是警告，不是错误：没有 traceback 要打给人看。
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
 
 
 def test_setup_config_flush_is_a_no_op_when_nothing_changed(container, tmp_path):

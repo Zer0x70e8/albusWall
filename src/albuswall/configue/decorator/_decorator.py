@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, get_origin
+from typing import Any, cast, get_origin
 
+from ..choices import declared_choices, register_choices
 from ..exceptions import RedeclarationError
 from ..models import ConfigItem, FieldSpec, Namespace
 from ..registry import (
@@ -15,7 +16,7 @@ from ..registry import (
     require_value,
     set_value,
 )
-from ..types import _MISSING, ConfigFile, NodeKey, node_key
+from ..types import _MISSING, ConfigFile, NodeKey, fold_root, node_key
 from ._collect import collect_fields, resolve_default
 from ._process import process_class
 
@@ -63,6 +64,58 @@ def _same_annotation(one: Any, other: Any) -> bool:
     return False
 
 
+def _same_choices(one: Any, other: Any) -> bool:
+    """Whether two declarations name the same candidate source.
+
+    A **provider** is compared by identity: two callables answering the same list
+    today are still two different owners of that answer, and nothing about a
+    function says what it will answer tomorrow. A **static** list is compared by
+    value, which is exactly what ``FieldSpec`` froze it into.
+    """
+    if one is other:
+        return True
+    if isinstance(one, tuple) and isinstance(other, tuple):
+        return one == other
+    return False
+
+
+def _declare_choices(
+    *,
+    namespace: Namespace,
+    file: ConfigFile,
+    path: NodeKey,
+    spec: FieldSpec,
+    declared_file: str,
+) -> None:
+    """Put this declaration's candidates on the row, or check that they agree.
+
+    Candidates are the one declaration fact a *later* declaration may **add** to a
+    row it did not create. The row is usually declared early — a shipped
+    ``conf.ini`` row, or a service that needs a value before the module that owns
+    it is imported — while the candidate set belongs to that owner, which is
+    imported later (``albuswall.ui`` is a plugin). So a row naming no candidates
+    adopts what this declaration names; a row already naming some keeps them
+    unless the two disagree, and a contradiction is a ``RedeclarationError`` for
+    the same reason a second default is: two declarations telling the chooser two
+    different things has no correct answer.
+
+    A declaration naming nothing (``choices`` left out) has no opinion: it never
+    withdraws candidates, so a field re-declared without them keeps the row's own.
+    Withdrawing is :func:`albuswall.configue.unregister_choices`.
+    """
+    if spec.choices is _MISSING:
+        return
+    declared = declared_choices(namespace, file, path)
+    if declared is _MISSING:
+        register_choices(namespace, file, path, spec.choices)
+        return
+    if not _same_choices(declared, spec.choices):
+        raise RedeclarationError(
+            declared_file, path,
+            f"conflicting choices {declared!r} vs {spec.choices!r}",
+        )
+
+
 def _merge_or_create(
     *,
     file: ConfigFile,
@@ -95,11 +148,19 @@ def _merge_or_create(
     ``reset_runtime=True`` re-registers the compatible row through
     :func:`register_item`'s ``force=True`` branch, dropping its runtime state.
     Snapshotting happens in ``register_item``, not here.
+
+    Candidates (``spec.choices``) take the *other* road, :func:`_declare_choices`:
+    they are not part of the row, so a later declaration may adopt or confirm them
+    without the row changing at all.
     """
+    # ``RedeclarationError`` types its ``file`` argument as ``str`` (exceptions.py
+    # keeps every error message's spelling untyped); the caller's spelling is what
+    # the message must show, so it is passed through untouched, not converted.
+    declared_file = cast(str, file)
     existing = get_item(namespace, file, path)
 
     if existing is None:
-        return register_item(
+        row = register_item(
             namespace,
             ConfigItem(
                 path=path,
@@ -108,10 +169,15 @@ def _merge_or_create(
                 default=resolve_default(spec),
             ),
         )
+        _declare_choices(
+            namespace=namespace, file=file, path=path, spec=spec,
+            declared_file=declared_file,
+        )
+        return row
 
     if not _same_annotation(existing.annotation, annotation):
         raise RedeclarationError(
-            file, path,
+            declared_file, path,
             f"conflicting annotation "
             f"{existing.annotation!r} vs {annotation!r}",
         )
@@ -119,22 +185,27 @@ def _merge_or_create(
     if spec.default is _MISSING:              # no bare default in this declaration
         if spec.default_factory is not _MISSING and existing.default is _MISSING:
             raise RedeclarationError(
-                file, path,
+                declared_file, path,
                 f"later declaration adds default_factory "
                 f"{spec.default_factory!r} but earlier declaration has none",
             )
     elif existing.default is _MISSING:
         raise RedeclarationError(
-            file, path,
+            declared_file, path,
             f"later declaration adds default {spec.default!r} "
             f"but earlier declaration has none",
         )
     elif existing.default != spec.default:
         raise RedeclarationError(
-            file, path,
+            declared_file, path,
             f"conflicting default "
             f"{existing.default!r} vs {spec.default!r}",
         )
+
+    _declare_choices(
+        namespace=namespace, file=file, path=path, spec=spec,
+        declared_file=declared_file,
+    )
 
     if not reset_runtime:
         return existing                       # share; the factory is not re-run
@@ -191,7 +262,10 @@ def configclass(
     ``Cls()``. What is still required is a field whose slot is empty: no default on
     the row, no value read into it.
     """
-    class_path = node_key(path)
+    # ``path`` is the *section*: an empty spelling therefore names the file's top
+    # level (``ROOT``), not a section literally called "". Folding it here keeps
+    # the metadata the class carries spelled the way the tables store it.
+    class_path = fold_root(node_key(path))
     if namespace is None:
         namespace = DefaultNamespace
 
@@ -251,8 +325,10 @@ def configclass(
             if not spec.has_default and row.default is not _MISSING:
                 # The shared row is the declaration of record: it owns a default this
                 # declaration did not restate, so the field is optional here too. The
-                # value is never copied in — reads still ask the registry.
-                specs[name] = FieldSpec(default=row.default)
+                # value is never copied in — reads still ask the registry. ``choices``
+                # is the one spec field that is *this* declaration's, so it travels
+                # with the default instead of being dropped with it.
+                specs[name] = FieldSpec(default=row.default, choices=spec.choices)
 
         return cls
     return decorator

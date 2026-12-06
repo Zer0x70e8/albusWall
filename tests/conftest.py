@@ -8,6 +8,8 @@
   reset separately;
 - use the ``ns`` fixture for "another library" (a one-off Namespace with ``"f"``
   already registered);
+- the format tables (``READERS`` / ``SUFFIXES`` / ``WRITERS``) are process state too:
+  a case that installs a parse type puts them back with ``restore_formats``;
 - use ``make_ini`` / ``make_json`` for temp config files (under each tmp_path); the
   sample configs shipped with the tests live in each test folder's ``data/``.
 """
@@ -58,6 +60,29 @@ def default_f() -> Namespace:
     """The default library with file ``"f"`` registered."""
     register_file(DefaultNamespace, "f")
     return DefaultNamespace
+
+
+@pytest.fixture
+def restore_formats():
+    """``READERS`` / ``SUFFIXES`` / ``WRITERS`` are module-level: reset per case.
+
+    A parse type is registered by name in tables the process shares, so one case's
+    plugin row would otherwise be an earlier format for the next one — and the
+    suffix index would point at a reader that case never installed.
+    """
+    from albuswall.configue import loader as loader_module
+    from albuswall.configue import writer as writer_module
+
+    readers = dict(loader_module.READERS)
+    suffixes = dict(loader_module.SUFFIXES)
+    writers = dict(writer_module.WRITERS)
+    yield
+    loader_module.READERS.clear()
+    loader_module.READERS.update(readers)
+    loader_module.SUFFIXES.clear()
+    loader_module.SUFFIXES.update(suffixes)
+    writer_module.WRITERS.clear()
+    writer_module.WRITERS.update(writers)
 
 
 @pytest.fixture

@@ -327,6 +327,37 @@ def _normalize_level(raw: int | str) -> int:
         return to_levelno(text.upper())
 
 
+def _effective_handlers(logger: logging.Logger) -> list[logging.Handler]:
+    """``logger`` 实际会用到的 handler（沿祖先链一直到 root）。
+
+    级别为空的 logger 自己没有 handler、把记录交给上层，所以「谁在过滤日志」
+    必须沿着这条链找，只看 ``logger.handlers`` 会漏掉 root 上那个。
+    """
+    handlers: list[logging.Handler] = []
+    current: logging.Logger | None = logger
+    while current is not None:
+        handlers.extend(current.handlers)
+        current = current.parent
+    return handlers
+
+
+def _loosen_handlers(logger: logging.Logger, levelno: int) -> None:
+    """``[log] level`` 要求更细的级别时，把挡在前面的 handler 放开。
+
+    handler 自己的 level 是一道**下限**：``log_config.ini`` 里常见
+    ``level=WARNING``，那样即使 logger 设成 TRACE，记录也会被 handler 拦掉，
+    文档里承诺的「覆盖 ``log_config.ini`` 的决定」就落空了。
+
+    只**放宽**不收窄：handler 级别不比目标更严时一动不动；重新
+    :func:`setup_log` 会按文件重建 handler，所以这里的改动是临时的。
+    """
+    if levelno <= logging.NOTSET:
+        return
+    for handler in _effective_handlers(logger):
+        if handler.level and handler.level > levelno:
+            handler.setLevel(logging.NOTSET)
+
+
 def _drop_override(logger: logging.Logger) -> bool:
     """撤销 ``[log] level`` 的覆盖，回到覆盖前的级别。"""
     global _explicit_level, _level_before_override
@@ -388,6 +419,7 @@ def apply_log_level(
     if _explicit_level is None:  # 第一次覆盖：记住原本的级别
         _level_before_override = logger.level
     logger.setLevel(levelno)
+    _loosen_handlers(logger, levelno)
     _explicit_level = levelno
     return True
 

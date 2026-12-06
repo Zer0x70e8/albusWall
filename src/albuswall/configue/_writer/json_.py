@@ -8,6 +8,11 @@ was written with is detected and reused.
 A container row is one entry here, not several: the reader handed the whole subtree
 over, so writing it back sets the subtree in one go — what ``WriterSpec.flat = False``
 tells the caller.
+
+A removal is the mirror image of that entry: the key at the path is deleted, and so
+are the levels the deletion leaves empty (an object with no keys left is a level
+that only existed to hold the removed key). Whatever else the document holds is
+untouched, exactly as for a value.
 """
 
 from __future__ import annotations
@@ -16,23 +21,34 @@ import json
 from typing import Any, Iterable
 
 from ..exceptions import WriterError
-from ..types import _MISSING, NodeKey
+from ..types import _DELETED, _MISSING, NodeKey
 from .events import Patch
 
 __all__ = ["rewrite"]
+
+#: "the key was not there"; a plain ``None`` default cannot tell it from a null.
+_ABSENT = object()
 
 
 def rewrite(entries: Iterable[Patch], *, base: str) -> str:
     """Apply ``entries`` to the JSON document in ``base``.
 
     ``base`` is the file on disk at flush time; a blank one means "no document yet",
-    and the patches then build one. Only the paths named in the patches are assigned,
+    and the patches then build one. Only the paths named in the patches are touched,
     so a key this flush was not asked about keeps the value the file holds.
+
+    Removals are applied before values, so a value written under a deleted path
+    survives the removal: "this must be here" is the more specific answer, and the
+    caller handed it later.
     """
+    entries = list(entries)
     tree = _parse(base)
     for entry in entries:
-        if entry.value is _MISSING:            # nothing to write
-            continue
+        if entry.value is _DELETED:
+            tree = _remove(tree, entry.path)
+    for entry in entries:
+        if entry.value is _MISSING or entry.value is _DELETED:
+            continue                           # nothing to write
         tree = _assign(tree, entry.path, entry.value)
     return _dump(tree, base)
 
@@ -75,6 +91,39 @@ def _assign(tree: Any, path: NodeKey, value: Any) -> Any:
             child = node[key] = {}
         node = child
     node[path[-1]] = value
+    return tree
+
+
+def _remove(tree: Any, path: NodeKey) -> Any:
+    """``tree`` without the node at ``path``; returns the (maybe new) root.
+
+    The mirror of :func:`_assign`, down to the two edge cases: the root path is the
+    whole document, so removing it leaves the empty one, and a path the document
+    does not hold is already removed — no error, nothing to do.
+
+    Levels the removal empties are dropped as well, and only those: an object that
+    still has keys stays, so a hand-written ``"empty": {}`` survives a flush that
+    removed a sibling.
+    """
+    if not path:
+        return {}
+    if not isinstance(tree, dict):
+        return tree                            # nothing to remove from
+    parents: list[tuple[dict[str, Any], str]] = []
+    node = tree
+    for key in path[:-1]:
+        child = node.get(key)
+        if not isinstance(child, dict):
+            return tree                        # the path is not in the document
+        parents.append((node, key))
+        node = child
+    if node.pop(path[-1], _ABSENT) is _ABSENT:
+        return tree
+    for parent, key in reversed(parents):
+        if node:                               # something is still under it
+            break
+        parent.pop(key, None)
+        node = parent
     return tree
 
 
