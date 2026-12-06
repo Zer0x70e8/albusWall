@@ -243,8 +243,9 @@ class EndpointService:
                     "error": str(e),
                 }
                 # 「建议退出码」由抛出方直接写在异常属性上：业务侧
-                # ``ipc_request_service`` 构造 ``IpcRemoteError(..., exit_code=)``
-                # 时带入（值来自 ``DispatchError.exit_code``）。纯 IPC 层错误
+                # ``cli._service.CliService`` 构造 ``IpcRemoteError(..., exit_code=)``
+                # 时带入（值来自 ``AppError.exit_code``，业务命令那棵是
+                # ``DispatchError.exit_code``）。纯 IPC 层错误
                 # 没有该值 → None，字段不出现，客户端用自己的默认值。
                 exit_code = getattr(e, "exit_code", None)
                 if exit_code is not None:

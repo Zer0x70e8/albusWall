@@ -5,34 +5,59 @@
 * ``platform`` —— 平台判定 / 应用目录与端点 / 私有资源权限 / 桌面会话 /
   tty / 通知。**所有平台分支与平台路径只在这里**，其它层一律调用它；
 * ``cache``    —— cache 目录的随包模板播种（只补缺失、不覆盖）；
-* ``fs``       —— 文件系统小工具。
+* ``fs``       —— 文件系统小工具；
+* ``database`` —— SQLite 连接器（每线程一条连接）与 ``db`` 容器键；
+* ``task``     —— 统一任务服务（线程 / 进程池 + 自适应并发）；
+* ``trigger``  —— 触发器外观（APScheduler 定时 + 设备事件）；
+* ``reconcile``—— 对账器（外部资源 ↔ db 记录的清理收口）。
 
 配置的读 / 写 / 解析不在这里：那是 ``albuswall.configue`` 自己的事。
 
-IPC 的装配现在归 ``albuswall.cli.bootstrap``（``registry_cli`` 调
+IPC 的装配归 ``albuswall.cli.bootstrap``（``registry_cli`` 调
 :func:`register_ipc`，handler 由它注册的 ``on_loop`` 钩子挂上）。:func:`registry_infrastructure`
-保留但**空转**——不创建 ``IpcManager``、不 bind 端点、不挂 ``on_init`` /
-``on_exit`` 钩子，``main._boot`` 也不再调用它。
+只登记**业务基础设施**（数据库 / 任务 / 触发器 / 对账器），不碰端点——端点
+生命周期由 CLI 那一条链路负责。
 """
 from __future__ import annotations
 
 from albuswall.core import Container
 from albuswall.log import getLogger
 
+from .database import register_database
 from .ipc import register_ipc
+from .reconcile import register_reconciler
+from .task import register_task_service
+from .trigger import register_trigger_service
 
-__all__ = ["register_ipc", "registry_infrastructure"]
+__all__ = [
+    "register_database",
+    "register_ipc",
+    "register_reconciler",
+    "register_task_service",
+    "register_trigger_service",
+    "registry_infrastructure",
+]
 
 _logger = getLogger(__name__)
 
+#: 登记顺序 = 依赖顺序：``db`` → ``task_service`` → ``trigger_facade`` →
+#: ``reconciler``（对账器要 ``task_service``）。``register_*`` 自己只往容器里写
+#: 工厂（懒构造）并挂生命周期钩子，所以顺序只在「谁读谁的 key」上有意义。
+_REG_MAP = {
+    "database": register_database,
+    "task": register_task_service,
+    "trigger": register_trigger_service,
+    "reconcile": register_reconciler,
+}
+
 
 def registry_infrastructure(container: Container) -> None:
-    """注册基础设施：IPC（容器单例 + 钩子）。
+    """把业务基础设施装进容器（不含 IPC 端点）。
 
-    当前**空转**：不注册任何东西、不改动 container。``register_ipc`` 的导入
-    保留（``__all__`` 里仍是公开符号），便于将来一行恢复。
+    ``main._boot`` 在服务层之前调用：服务层的仓库要 ``db``、导入/缩略图 worker
+    要 ``task_service``、源触发器要 ``trigger_facade``、源回收站要
+    ``reconciler``。全部是**懒构造**的工厂：登记本身不建连接、不起线程。
     """
-    _logger.debug(
-        "infrastructure registry is a no-op (ipc retained but unused): "
-        "container=%r", container,
-    )
+    for name, factory in _REG_MAP.items():
+        factory(container)
+        _logger.debug("infrastructure registered: %s", name)
