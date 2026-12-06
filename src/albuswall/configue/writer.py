@@ -9,11 +9,21 @@ change, and re-rendering is what the merge exists to avoid. A file is written fr
 the text on disk, one value at a time, so untouched lines survive by dragging them
 along rather than by putting them back.
 
+A change is not always a value: a row a caller *deleted*
+(:func:`albuswall.configue.registry.delete_value`) is handed to the format as a
+removal, and the writer takes the entry — and everything under a container path —
+out of the file. Which is the only way the file and the item table can agree again
+after a deletion: writing nothing would leave the line behind, and writing a blank
+value would leave the *key* behind.
+
 A format is a :class:`WriterSpec`: the writer plus the one fact the pipeline cannot
 infer — whether a container row has to be scattered into the format's entries. That
-mirrors ``loader.FormatSpec``. The suffix -> format index is the loader's, so reader
-and writer cannot disagree about what a file is; ``WRITERS`` only adds "and how to
-write it back".
+mirrors ``loader.FormatSpec``. *Which* format a file is comes from the loader alone
+(:func:`albuswall.configue.loader.file_format`: the format the file row recorded,
+else the suffix), so reader and writer cannot disagree about what a file is;
+``WRITERS`` only adds "and how to write it back". :func:`unregister_writer` is the
+way back out, and :func:`albuswall.configue.registration.register_format` installs
+this half together with the reader's, under the one name the two tables share.
 """
 
 from __future__ import annotations
@@ -27,10 +37,10 @@ from ._writer import Patch, write_atomic
 from ._writer import ini as ini_writer
 from ._writer import json_ as json_writer
 from .exceptions import FileWriteError, FormatNotWritableError
-from .loader import _detect_format, resolve_source
+from .loader import file_format, resolve_source
 from .models import Namespace
 from .registry import clear_dirty, iter_dirty
-from .types import _MISSING, ConfigFile
+from .types import _DELETED, _MISSING, ConfigFile
 
 __all__ = [
     "WRITERS",
@@ -38,6 +48,7 @@ __all__ = [
     "WriterSpec",
     "flush",
     "register_writer",
+    "unregister_writer",
 ]
 
 #: Reported, never raised: a file with nothing to write back is worth one line.
@@ -89,6 +100,21 @@ def register_writer(
     WRITERS[name.lower()] = WriterSpec(writer=writer, flat=flat)
 
 
+def unregister_writer(name: str) -> bool:
+    """Withdraw the way a format is written back; returns whether a row was there.
+
+    The twin of :func:`register_writer`. Only the write half goes: the reader of the
+    same name stays, so the format keeps being readable and refuses the write-back
+    with :class:`~albuswall.configue.exceptions.FormatNotWritableError` — which is
+    exactly the state a format only ever registered as readable is in. There is no
+    suffix index here to rebuild: a suffix selects a *format*, and the name is what
+    this table answers.
+
+    Lenient about absence, like :func:`albuswall.configue.loader.unregister_reader`.
+    """
+    return WRITERS.pop(name.lower(), None) is not None
+
+
 def flush(namespace: Namespace, file: ConfigFile) -> int:
     """Write back the dirty rows of one registered file; returns entries written.
 
@@ -104,6 +130,13 @@ def flush(namespace: Namespace, file: ConfigFile) -> int:
     would be permanent; and the written rows are cleared only *after* the file was
     replaced, so a failed write stays retryable.
 
+    A row a caller *deleted* is the fourth kind of change and is not a value at
+    all: it goes to the format as ``DELETED`` and the entry (or, for a container
+    path, the whole subtree) is **removed** from the file. The removal counts as an
+    entry written, and a file whose only pending change is a removal is still
+    written — its dirty flag clears only after the removal reached the disk, like
+    every other change.
+
     The file is re-read from disk now and only the changed values are spliced in, so
     comments, layout and every value this flush was not asked about survive — a
     duplicate entry, though, is **not** preserved as one: the read already collapsed
@@ -115,7 +148,7 @@ def flush(namespace: Namespace, file: ConfigFile) -> int:
     :class:`~albuswall.configue.exceptions.FileWriteError`, or ``WriterError`` for a
     row the format cannot spell at all.
     """
-    rows, valueless = _partition_dirty(namespace, file)
+    rows, deletions, valueless = _partition_dirty(namespace, file)
     if valueless:
         # Nothing to write, so nothing can fail: clear them right away, before
         # the write below can raise and leave them dirty for another run.
@@ -125,22 +158,26 @@ def flush(namespace: Namespace, file: ConfigFile) -> int:
             file,
             len(valueless),
         )
-    if not rows:
+    if not rows and not deletions:
         _log.info("%s: nothing to write back; left alone", file)
         return 0
 
     resolved = resolve_source(namespace, file)
-    fmt = _detect_format(resolved)
+    fmt = file_format(namespace, file, source=resolved)  # recorded first, then suffix
     if fmt not in WRITERS:
         raise FormatNotWritableError(fmt, str(file))
     spec = WRITERS[fmt]
 
     base = _read_base(resolved, str(file))
-    entries = list(_patches(rows, spec))
+    entries = list(_patches(rows, deletions, spec))
     new_text = spec.writer(entries, base=base)
     if new_text != base:                 # nothing changed: do not touch the file
         _write(resolved, str(file), new_text)
-    clear_dirty(namespace, file, paths=[item.path for item, _ in rows])
+    clear_dirty(
+        namespace,
+        file,
+        paths=[item.path for item, _ in rows] + [item.path for item in deletions],
+    )
     return len(entries)
 
 
@@ -149,33 +186,49 @@ def flush(namespace: Namespace, file: ConfigFile) -> int:
 def _partition_dirty(
     namespace: Namespace,
     file: ConfigFile,
-) -> tuple[list[tuple[Any, Any]], list[Any]]:
-    """The change set split into "has a value to write" and "holds no value".
+) -> tuple[list[tuple[Any, Any]], list[Any], list[Any]]:
+    """The change set split into "has a value", "must be removed" and "has nothing".
 
-    A row can be dirty with a raw value of ``MISSING`` — ``set_value(..., MISSING)``
-    resets a slot to "no value" instead of storing one. Such a row has nothing a
-    writer could spell, so the caller skips it *and* clears its flag; filtering it
-    out silently would make it permanent.
+    A row can be dirty with a raw change of ``MISSING`` — ``set_value(...,
+    MISSING)`` resets a slot to "no value" instead of storing one. Such a row has
+    nothing a writer could spell, so the caller skips it *and* clears its flag;
+    filtering it out silently would make it permanent.
+
+    ``DELETED`` is the other wordless answer and the one that must **not** be
+    skipped the same way: it carries a real instruction about the file (drop the
+    entry), so it becomes a removal.
     """
     rows: list[tuple[Any, Any]] = []
+    deletions: list[Any] = []
     valueless: list[Any] = []
     for item, raw in iter_dirty(namespace, file):
-        if raw is _MISSING:
+        if raw is _DELETED:
+            deletions.append(item)
+        elif raw is _MISSING:
             valueless.append(item)
         else:
             rows.append((item, raw))
-    return rows, valueless
+    return rows, deletions, valueless
 
 
 def _patches(
     rows: list[tuple[Any, Any]],
+    deletions: list[Any],
     spec: WriterSpec,
 ) -> Iterator[Patch]:
     """The entries this flush writes: one per row, or one per scattered leaf.
 
     Scattering is ``flatten`` — the pass whose inverse, ``collect``, built the
-    container row in the first place.
+    container row in the first place. A removal is never scattered: it names a
+    path that must *not* be there, and every format can read that as "everything
+    at or under it goes".
+
+    Removals come first so that a value the same flush writes under a removed path
+    is applied *after* the removal — last answer wins, and a value is the more
+    specific statement about what the file must say.
     """
+    for item in deletions:
+        yield Patch(item.path, _DELETED)
     for item, raw in rows:
         if spec.flat and isinstance(raw, dict):
             for path, value in flatten(item.path, raw):

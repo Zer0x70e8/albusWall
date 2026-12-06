@@ -56,7 +56,19 @@ _log = logging.getLogger(__name__)
 
 
 def _report_load_failure(label: str, path: str, exc: BaseException) -> None:
-    """Report one file that could not be read."""
+    """Report one file that could not be read — the one policy every read shares.
+
+    A file that is **not on disk** is a *warning*: the declared defaults are the
+    whole config in that case, and a preferences file (``ui.ini``) or a state file
+    legitimately has none yet on a fresh install. Everything else is a real read
+    failure — bad syntax, a permission problem, a directory in the file's place —
+    and keeps its traceback.
+    """
+    if isinstance(exc, FileNotFoundError):
+        _log.warning(
+            "namespace %r: file %r does not exist yet: %s", label, path, exc,
+        )
+        return
     _log.error(
         "namespace %r: file %r could not be loaded: %s",
         label, path, exc, exc_info=exc,
@@ -246,6 +258,11 @@ class Configue:
         and skipped, and the remaining files and namespaces are still flushed. The
         merge never invents structure: a row is written where its path says it is,
         and a file that repeats an entry is not preserved as a repeat.
+
+        A row a caller asked to *delete* (:func:`albuswall.configue.registry.delete_value`)
+        is not written: its entry is removed from the file, and a container row
+        takes its whole subtree with it — the section header included when nothing
+        else was left under it.
 
         :param namespaces: namespace / name / iterable of them; ``None`` means all.
         :param on_error: called as ``on_error(namespace_label, file_key, exc)`` for

@@ -39,9 +39,14 @@ class SectionBlock:
         line of the section's latest block. A section may be reopened later in
         the file; the reader keeps the *last* value written, so the append point
         follows the last block, never the first.
+    :directive: the block holds an ``@include`` line. Not a value, and *meaning*
+        rather than layout: a write-back that deletes the section's keys must keep
+        the header then, or the directive would silently change scope (from this
+        section to the file's top level).
     """
     header: int | None
     tail: int
+    directive: bool = False
 
 
 @dataclass(slots=True)
@@ -78,6 +83,10 @@ def build_index(
     ``[DEFAULT]`` when the file has that section, at the top of the file when it
     does not (that is exactly what the reader would give back for both).
 
+    A header with an *empty* name (``[]``, which an older write-back could add)
+    is the same root level for the same reason: a section has no empty name, so
+    the reader folds it away and this index does too.
+
     ``@include`` lines are directives, not values, so they are never indexed as
     paths — but they *do* move the append point forward, so a new key of an
     including section lands after the directive and therefore wins over what the
@@ -97,7 +106,11 @@ def build_index(
         return fold_root(node_key(name, section_sep), root_name)
 
     current = root
-    for event in read_ini(lines, root_name=root_name):
+    # ``str`` decoders: the index works on the text the lexer read, and asking for
+    # them keeps the lexer's two generic parameters from staying unsolved.
+    for event in read_ini(
+        lines, root_name=root_name, key_decoder=str, value_decoder=str
+    ):
         if isinstance(event, Section):
             current = _sec_path(event.name)
             if event.line_no is None:              # the implicit leading root
@@ -116,12 +129,15 @@ def build_index(
         if event.line_no is None or end is None:
             continue
 
-        if event.key != include_key:
+        block = index.blocks.get(current)
+        if event.key == include_key:
+            if block is not None:                  # a Section always came first
+                block.directive = True
+        else:
             index.paths[current + node_key(event.key, key_sep)] = Span(
                 event.line_no, end
             )
-        block = index.blocks.get(current)
-        if block is not None:                      # a Section always came first
+        if block is not None:
             block.tail = end
     return index
 

@@ -7,6 +7,13 @@ Everything else stays untouched: the rewrite walks the lines on disk and only
 replaces the value region of the entries it was handed, so comments, blank lines,
 unknown keys, ``:`` separators, ordering and the newline style survive.
 
+A removal (``DELETED``) is the one entry that is not a value: every line of every
+entry at or under the path is dropped — a container row is a section, so removing it
+removes its keys — and a section whose *last* entry went with it loses its header
+too, because a header nobody's keys live under is the write-back inventing a section
+the item table no longer declares. A section that still has keys (or receives a new
+one from the same flush) keeps its header, and so does the header-less root.
+
 Spelling is not lossy: both the section and the key unfold with ``.`` when read, so
 a ``NodeKey`` *is* the concatenation of the two, and that path is what gets written
 back (canonically: last component is the key, the rest is the section header). The
@@ -20,7 +27,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from ...exceptions import WriterError
-from ...types import _MISSING, ROOT, ROOT_NAME, NodeKey
+from ...types import _DELETED, _MISSING, ROOT, ROOT_NAME, NodeKey
 from ..events import Patch
 from ..source import newline_of, split_lines
 from .index import IniIndex, build_index
@@ -42,6 +49,9 @@ def rewrite(entries: Iterable[Patch], *, base: str) -> str:
     block (below any ``@include`` directive, so it wins over what the include brings
     in); or neither, and its section is created at the end of the file.
 
+    A fourth answer is a removal: the entry is deleted instead of rewritten, its
+    continuation lines included, and an emptied section takes its header with it.
+
     A *container* row never reaches this function as one entry: the caller scatters it
     first (``writer._patches``), because that is what the reader gathered.
     """
@@ -49,16 +59,27 @@ def rewrite(entries: Iterable[Patch], *, base: str) -> str:
     lines = index.lines
     nl = newline_of(base)
 
-    # One value per path: a later patch of the same path wins, like the tables do.
-    wanted: dict[NodeKey, Any] = {}
+    # One answer per path: a later patch of the same path wins, like the tables do.
+    plan: dict[NodeKey, Any] = {}
     for entry in entries:
-        wanted[entry.path] = entry.value
+        plan[entry.path] = entry.value
+
+    wanted = {
+        path: value
+        for path, value in plan.items()
+        if value is not _MISSING and value is not _DELETED
+    }
+    removed = _removed_paths(index, [
+        path for path, value in plan.items() if value is _DELETED
+    ], written=wanted)
 
     replacements: dict[int, tuple[int, list[str]]] = {}
+    for path in removed:                      # the entries that go, line ranges kept
+        span = index.paths[path]
+        replacements[span.start - 1] = (span.end, [])
+
     appends: dict[NodeKey, list[str]] = {}
     for path, value in wanted.items():
-        if value is _MISSING:                  # nothing to write: leave the line
-            continue
         span = index.paths.get(path)
         if span is not None:
             start = span.start - 1
@@ -79,8 +100,79 @@ def rewrite(entries: Iterable[Patch], *, base: str) -> str:
         else:
             inserts.setdefault(block.tail, []).extend(pairs)
 
+    for header in _emptied_headers(index, removed, kept=set(appends)):
+        replacements[header] = (header + 1, [])
+
     out = _assemble(lines, replacements, inserts, new_sections, nl)
     return "".join(out)
+
+
+# ── removal ──────────────────────────────────────────────────────────────
+
+def _removed_paths(
+    index: IniIndex,
+    targets: list[NodeKey],
+    *,
+    written: dict[NodeKey, Any],
+) -> set[NodeKey]:
+    """The entries of the file that a set of removal paths takes with it.
+
+    A removal names a path that must be gone, and a path can name a whole section
+    (a container row is one entry to the item table but many lines in the file), so
+    the answer is every indexed entry **at or under** a target. The empty path is
+    refused: an INI file's top level is not a single entry, and "remove the file"
+    is a different verb (:func:`albuswall.configue.registry.unregister_file`).
+
+    A path the same flush also wrote a value for is kept: the value is the more
+    specific statement, and it was decided last (``wanted`` already lost every path
+    whose last patch was the removal).
+    """
+    for target in targets:
+        if not target:
+            raise WriterError(
+                "cannot delete the root path of an INI file: a removal needs a "
+                "key, so it needs a path of at least one component"
+            )
+    return {
+        path
+        for path in index.paths
+        if path not in written and any(_covers(target, path) for target in targets)
+    }
+
+
+def _covers(target: NodeKey, path: NodeKey) -> bool:
+    """Whether removing ``target`` removes ``path`` too: equal, or strictly under."""
+    return len(target) <= len(path) and path[:len(target)] == target
+
+
+def _emptied_headers(
+    index: IniIndex,
+    removed: set[NodeKey],
+    *,
+    kept: set[NodeKey],
+) -> list[int]:
+    """0-based lines of section headers every entry under which is being removed.
+
+    Only a block that *had* indexed entries qualifies: a section written empty by
+    hand is the file's business, not this flush's. A block that receives an appended
+    key of the same flush stays too — its header is about to have a body again — and
+    so does a block holding an ``@include``: removing its header would move the
+    directive to the top level, which is a change of *meaning*, not of layout.
+    """
+    headers: list[int] = []
+    for section, block in index.blocks.items():
+        if block.header is None or section in kept:      # root / about to refill
+            continue
+        if block.directive:                              # the include needs its scope
+            continue
+        inside = [
+            path
+            for path, span in index.paths.items()
+            if block.header <= span.start and span.end <= block.tail
+        ]
+        if inside and all(path in removed for path in inside):
+            headers.append(block.header - 1)
+    return headers
 
 
 # ── assembly ─────────────────────────────────────────────────────────────
@@ -213,11 +305,17 @@ def _continuation(part: str, body: str) -> str:
 
 
 def _text_of(value: Any) -> str:
-    """Text a value is written as: the stored text, or ``str()`` of anything else.
+    """Text a value is written as: the stored text, ``str()`` of anything else.
 
     No conversion and no template expansion — what the caller stored is what the
-    file gets (writing back is not a place that re-decides a type).
+    file gets (writing back is not a place that re-decides a type). ``None`` is the
+    one value that is not ``str()``-ed, and the exception is a round trip rather than
+    a style choice: the blank spelling is what the reader maps back to ``None``
+    (``_to_none``), so resetting an optional row writes ``level =`` — writing
+    ``level = None`` would have the next start read the *text* ``"None"``.
     """
+    if value is None:
+        return ""
     return value if isinstance(value, str) else str(value)
 
 
@@ -239,7 +337,14 @@ def _spell(path: NodeKey) -> tuple[NodeKey, str]:
     does not have (see :func:`albuswall.configue.types.fold_root`). A *lone*
     root name is a key called ``DEFAULT``, not a section, and is spelled as one.
     The empty path is the file itself, which an INI entry cannot be.
+
+    Empty components are dropped for the same reason: a section has no empty
+    name, so ``("", "debug")`` *is* the sectionless ``debug`` — spelling it as
+    ``[]`` would add a header the file has no section for. The tables fold such
+    a spelling on the way in (:func:`albuswall.configue.types.fold_root`); this
+    fold is the guard for a path that reaches the writer some other way.
     """
+    path = tuple(part for part in path if part)
     if not path:
         raise WriterError(
             "cannot write back the root path of an INI file: a value needs a "

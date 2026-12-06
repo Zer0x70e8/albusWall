@@ -207,9 +207,9 @@ class Container:
         with self._lock:
             if name in self._singleton_cache:
                 return self._singleton_cache[name]
-            factory = self._factories.get(name, _UNSET)
-            if factory is _UNSET:
+            if name not in self._factories:
                 raise MissingDependencyError(name)
+            factory = self._factories[name]
             value = self._invoke(factory)
             if name in self._singleton_names:
                 self._singleton_cache[name] = value

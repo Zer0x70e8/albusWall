@@ -10,7 +10,7 @@ albuswall.resources 包 - 提供资源路径的快捷访问。
     i18n_dir -> Path('.../i18n')                    # 翻译文件（.ts 源 / .qm 运行期）
 """
 
-from .core import get, CURRENT_PATH, PATH_ALIASES
+from .core import get, CURRENT_PATH as CURRENT_PATH, PATH_ALIASES
 
 __all__ = ["get", "CURRENT_PATH"] + list(PATH_ALIASES.keys())
 

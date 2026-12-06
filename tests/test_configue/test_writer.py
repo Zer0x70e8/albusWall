@@ -11,6 +11,7 @@ import json
 import pytest
 
 from albuswall.configue import (
+    DELETED,
     ConfigItem,
     Configue,
     ConversionError,
@@ -19,11 +20,14 @@ from albuswall.configue import (
     FormatNotWritableError,
     MISSING,
     WriterError,
+    delete_value,
     flush,
     get_item,
     get_raw,
     get_value,
+    is_deleted,
     is_dirty,
+    is_raw,
     items_of,
     iter_dirty,
     load_ini,
@@ -33,10 +37,9 @@ from albuswall.configue import (
     register_reader,
     register_writer,
     reload_ini,
+    set_text,
     set_value,
 )
-from albuswall.configue import loader as loader_module
-from albuswall.configue import writer as writer_module
 from albuswall.configue._reader.ini.lexer import read_ini
 
 
@@ -75,21 +78,6 @@ def registered(path) -> str:
     """
     register_file(DefaultNamespace, str(path), force=True)
     return str(path)
-
-
-@pytest.fixture
-def restore_formats():
-    """``READERS`` / ``SUFFIXES`` / ``WRITERS`` are module-level: reset per case."""
-    readers = dict(loader_module.READERS)
-    suffixes = dict(loader_module.SUFFIXES)
-    writers = dict(writer_module.WRITERS)
-    yield
-    loader_module.READERS.clear()
-    loader_module.READERS.update(readers)
-    loader_module.SUFFIXES.clear()
-    loader_module.SUFFIXES.update(suffixes)
-    writer_module.WRITERS.clear()
-    writer_module.WRITERS.update(writers)
 
 
 # ===========================================================================
@@ -315,6 +303,51 @@ def test_ini_never_bakes_a_template(make_ini):
     assert get_value(DefaultNamespace, key, ("db", "url")) == "http://remote:5432"
 
 
+def test_ini_writes_a_text_row_verbatim(make_ini):
+    """A text row's write-back is the text it holds — template, spacing, all."""
+    path = make_ini(
+        "# head\n[db]\nhost = localhost\nurl = http://localhost:5432\n")
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+
+    set_text(DefaultNamespace, key, ("db", "url"),
+             "${db.host}/api/${db:port}")
+    assert flush(DefaultNamespace, key) == 1
+
+    written = path.read_text(encoding="utf-8")
+    assert "url = ${db.host}/api/${db:port}" in written   # exactly the text
+    assert "# head" in written                            # merge fidelity holds
+    assert "host = localhost" in written
+
+    # Flushing clears dirtiness, not the content: the row is still a text row.
+    assert is_dirty(DefaultNamespace, key, ("db", "url")) is False
+    assert is_raw(DefaultNamespace, key, ("db", "url")) is True
+    assert get_raw(DefaultNamespace, key, ("db", "url")) == "${db.host}/api/${db:port}"
+
+
+def test_a_reload_closes_text_mode_and_conversion_returns(make_ini):
+    """A loader re-read is the file winning: the text channel closes.
+
+    Nothing was flushed, so the text never reached the disk and the loader mirrors
+    the file's own value — with the annotation applied again on read.
+    """
+    path = make_ini("[db]\nport = 5432\n")
+    key = str(path)
+    register_item(DefaultNamespace, ConfigItem(
+        path=("db", "port"), file=key, annotation=int, default=0,
+    ))
+    load_ini(DefaultNamespace, path)
+
+    set_text(DefaultNamespace, key, ("db", "port"), "not-an-int")
+    assert is_raw(DefaultNamespace, key, ("db", "port")) is True
+    assert get_value(DefaultNamespace, key, ("db", "port")) == "not-an-int"
+
+    reload_ini(DefaultNamespace, path)
+
+    assert is_raw(DefaultNamespace, key, ("db", "port")) is False
+    assert get_value(DefaultNamespace, key, ("db", "port")) == 5432
+
+
 def test_ini_text_stays_text(make_ini):
     """A typed read does not leak into the text written back."""
     path = make_ini("[db]\nport = 5432\n")
@@ -354,6 +387,53 @@ def test_write_side_trusts_the_caller_and_writes_a_value_as_given(make_ini):
 
     with pytest.raises(ConversionError):                             # read side raises
         get_value(DefaultNamespace, key, ("db", "port"))
+
+
+def test_a_none_value_is_written_as_the_blank_text(make_ini):
+    """``None`` is spelled ``""``, not ``"None"``: the writer round-trips the value.
+
+    ``str(None)`` would put the *text* ``None`` in the file, which the next start
+    reads back as a string — a reset of an optional row would quietly become "the
+    string None", and every reader of that row would then convert that text (a log
+    level would answer ``invalid level = 'None'`` on every boot). The blank spelling
+    is the one ``_to_none`` maps back to ``None``, so the round trip is lossless.
+    """
+    path = make_ini("[log]\nlevel = DEBUG\n")
+    key = str(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("log", "level"), file=key,
+                   annotation=str | None, default=None),
+    )
+    load_ini(DefaultNamespace, path)
+
+    set_value(DefaultNamespace, key, ("log", "level"), None)
+    assert flush(DefaultNamespace, key) == 1
+
+    assert path.read_text(encoding="utf-8") == "[log]\nlevel = \n"
+
+    reload_ini(DefaultNamespace, path)                          # what the next start sees
+    assert get_raw(DefaultNamespace, key, ("log", "level")) == ""     # blank, not "None"
+    # A blank text is "not set" for every reader (``log._is_blank``); the union's
+    # first member that converts is ``str``, so the value is the empty text — what
+    # the object spelling ``str | None`` gives for the same file, which is the point.
+    assert not get_value(DefaultNamespace, key, ("log", "level"))
+
+
+def test_a_none_value_on_a_new_row_is_also_blank(tmp_path):
+    """The same spelling when the row does not exist yet (the append path)."""
+    path = tmp_path / "new.ini"
+    key = registered(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("log", "level"), file=key,
+                   annotation="str | None", default=None),
+    )
+
+    set_value(DefaultNamespace, key, ("log", "level"), None)
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == "[log]\nlevel = \n"
 
 
 # ===========================================================================
@@ -492,6 +572,34 @@ def test_a_dotted_default_section_is_not_folded_into_the_root(make_ini):
     flush(DefaultNamespace, key)
 
     assert path.read_text(encoding="utf-8") == "[DEFAULT.x]\ny = 3\n"
+
+
+def test_an_empty_section_name_is_a_sectionless_key_not_an_empty_header(make_ini):
+    """``("", "debug")`` is the file-top ``debug``: no ``[]`` header is ever written.
+
+    A section has no empty name, so the declaration spelling
+    ``@configclass(file, "")`` names the root. Spelling it back as ``[]`` would
+    write a section the path does not have — and one the reader reads right back
+    as the root, so the next flush would find the row *twice*.
+    """
+    path = make_ini("# file header\n\n[db]\nhost = localhost\n")
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("", "debug"), file=key, annotation=bool, default=False),
+    )
+
+    set_value(DefaultNamespace, key, ("", "debug"), True)
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == (
+        "# file header\n\ndebug = True\n[db]\nhost = localhost\n"
+    )
+    reload_ini(DefaultNamespace, path)
+    assert get_value(DefaultNamespace, key, ("debug",)) is True
+    assert "[]" not in path.read_text(encoding="utf-8")
+
 
 
 def test_a_key_named_default_is_a_key(make_ini):
@@ -885,3 +993,247 @@ def test_section_reports_its_header_line():
     assert [(ev.name, ev.line_no) for ev in headers] == [
         ("DEFAULT", None), ("a", 1), ("b", 3),
     ]
+
+
+# ===========================================================================
+# Deletion: a row asked to leave the file is removed, not blanked
+# ===========================================================================
+
+def test_ini_deleting_a_key_removes_the_line(make_ini):
+    """A removal drops the entry; the rest of the file is untouched."""
+    text = "# header\n[db]\nhost = localhost\nport = 5432\n\n[log]\nlevel = info\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db", "port"))
+
+    assert flush(DefaultNamespace, key) == 1
+
+    assert path.read_text(encoding="utf-8") == (
+        "# header\n[db]\nhost = localhost\n\n[log]\nlevel = info\n"
+    )
+    assert is_deleted(DefaultNamespace, key, ("db", "port")) is True
+    assert is_dirty(DefaultNamespace, key, ("db", "port")) is False
+
+
+def test_ini_deleting_a_multiline_entry_takes_its_continuations(make_ini):
+    text = "[s]\ncomment = one\n\ttwo\n\tthree\nkeep = 1\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("s", "comment"))
+
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == "[s]\nkeep = 1\n"
+
+
+def test_ini_deleting_the_last_key_of_a_section_removes_its_header(make_ini):
+    """A header no key lives under is a section the item table does not declare."""
+    text = "[db]\nhost = localhost\n\n[log]\nlevel = info\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("log", "level"))
+
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == "[db]\nhost = localhost\n\n"
+
+
+def test_ini_deleting_a_section_keeps_a_sibling_section(make_ini):
+    text = "[db]\nhost = locate\n[a]\nx = 1\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db", "host"))
+
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == "[a]\nx = 1\n"
+
+
+def test_ini_deleting_keeps_the_header_of_a_section_with_an_include(make_ini):
+    """Removing that header would move the directive to the top level: not layout."""
+    text = "[db]\n@include = other.ini\nhost = localhost\n"
+    path = make_ini(text)
+    key = str(path)
+    register_file(DefaultNamespace, key, force=True, format="ini")
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db", "host"), file=key, annotation=str),
+    )
+    delete_value(DefaultNamespace, key, ("db", "host"))
+
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == "[db]\n@include = other.ini\n"
+
+
+def test_ini_deleting_a_declared_container_row_takes_its_whole_section(make_ini):
+    text = "[db]\nhost = localhost\nport = 5432\n\n[log]\nlevel = info\n"
+    path = make_ini(text)
+    key = str(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db",), file=key, annotation=dict, default=None),
+    )
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db",))
+
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == "\n[log]\nlevel = info\n"
+    assert get_value(DefaultNamespace, key, ("db",)) is None   # the declared default
+
+
+def test_ini_a_deletion_never_appends_the_entry_back(make_ini):
+    """The removal wins over an append: nothing is written for a deleted path."""
+    text = "[db]\nhost = localhost\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db", "missing"), file=key, annotation=str, default=MISSING),
+    )
+    delete_value(DefaultNamespace, key, ("db", "missing"))
+
+    assert flush(DefaultNamespace, key) == 1        # one removal, no entries
+
+    assert path.read_text(encoding="utf-8") == "[db]\nhost = localhost\n"
+
+
+def test_ini_a_value_written_after_a_deletion_is_written(make_ini):
+    """Last answer wins: the flush writes the entry the caller set afterwards."""
+    text = "[db]\nhost = localhost\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db", "host"))
+    set_value(DefaultNamespace, key, ("db", "host"), "remote")
+
+    assert flush(DefaultNamespace, key) == 1
+
+    assert path.read_text(encoding="utf-8") == "[db]\nhost = remote\n"
+
+
+def test_ini_only_a_deletion_still_touches_the_file(make_ini):
+    """A change set of removals alone is not "nothing to write"."""
+    text = "[db]\nhost = localhost\n"
+    path = make_ini(text)
+    key = str(path)
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db", "host"))
+    mtime = path.stat().st_mtime
+
+    assert flush(DefaultNamespace, key) == 1
+
+    assert path.read_text(encoding="utf-8") == ""   # key *and* its empty section
+    assert path.stat().st_mtime >= mtime
+    assert flush(DefaultNamespace, key) == 0        # the change set is empty now
+
+
+def test_ini_deleting_the_root_path_is_refused(make_ini):
+    """The top level of an INI file is not one entry; that is a different verb."""
+    path = make_ini("[db]\nhost = localhost\n")
+    key = str(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=(), file=key, annotation=dict, default=None),
+    )
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ())
+
+    with pytest.raises(WriterError, match="root path of an INI file"):
+        flush(DefaultNamespace, key)
+
+
+def test_json_deleting_a_key_keeps_the_rest_of_the_document(make_json):
+    path = make_json({"db": {"host": "h", "port": 5432}, "log": "info"})
+    key = str(path)
+    load_json(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db", "port"))
+
+    assert flush(DefaultNamespace, key) == 1
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "db": {"host": "h"}, "log": "info",
+    }
+
+
+def test_json_a_deletion_prunes_the_object_it_emptied(make_json):
+    path = make_json({"db": {"host": "h"}, "empty": {}})
+    key = str(path)
+    load_json(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db", "host"))
+
+    flush(DefaultNamespace, key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"empty": {}}
+
+
+def test_json_deleting_a_container_row_removes_the_subtree(make_json):
+    path = make_json({"db": {"host": "h", "opt": {"deep": 1}}, "log": "info"})
+    key = str(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db",), file=key, annotation=dict, default=None),
+    )
+    load_json(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db",))
+
+    flush(DefaultNamespace, key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"log": "info"}
+
+
+def test_json_deleting_a_missing_key_changes_nothing(make_json):
+    """Already absent is already removed: no error, and no reformatting."""
+    path = make_json({"db": {"host": "h"}})
+    key = str(path)
+    load_json(DefaultNamespace, path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db", "port"), file=key, annotation=int, default=MISSING),
+    )
+    delete_value(DefaultNamespace, key, ("db", "port"))
+    before = path.read_bytes()
+
+    assert flush(DefaultNamespace, key) == 1        # the change was handled
+
+    assert path.read_bytes() == before
+    assert is_dirty(DefaultNamespace, key, ("db", "port")) is False
+
+
+def test_json_a_value_written_after_a_deletion_is_written(make_json):
+    path = make_json({"db": {"host": "h", "port": 1}})
+    key = str(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db",), file=key, annotation=dict, default=None),
+    )
+    load_json(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db",))
+    set_value(DefaultNamespace, key, ("db",), {"host": "kept"})
+
+    flush(DefaultNamespace, key)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"db": {"host": "kept"}}
+
+
+def test_deleting_a_row_scattered_into_a_flat_format_removes_every_leaf(make_ini):
+    """A container deletion in a flat format is a prefix removal, not one line."""
+    text = "[db]\nhost = localhost\nport = 5432\n"
+    path = make_ini(text)
+    key = str(path)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("db",), file=key, annotation=dict, default=None),
+    )
+    load_ini(DefaultNamespace, path)
+    delete_value(DefaultNamespace, key, ("db",))
+
+    flush(DefaultNamespace, key)
+
+    assert path.read_text(encoding="utf-8") == ""

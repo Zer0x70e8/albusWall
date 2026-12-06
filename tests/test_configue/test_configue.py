@@ -305,14 +305,17 @@ def test_load_reports_missing_file_and_keeps_going(tmp_path, make_ini, caplog):
     register_file(DefaultNamespace, str(good))
     register_file(other, str(make_ini("[s]\nb = 2\n", name="other.ini")))
 
-    with caplog.at_level(logging.ERROR, logger="albuswall.configue.configue"):
+    with caplog.at_level(logging.WARNING, logger="albuswall.configue.configue"):
         applied = load(cfg)
 
     assert applied == {DEFAULT_NAMESPACE_NAME: 1, "other": 1}
     assert get_value(DefaultNamespace, str(good), ("s", "a")) == "1"
     assert get_value(other, next(iter(other.files)), ("s", "b")) == "2"
-    errors = [r for r in caplog.records if r.levelname == "ERROR"]
-    assert len(errors) == 1
+    # A file that is not on disk is a warning, and only a warning: the declared
+    # defaults are the whole config in that case.
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert caplog.records[0].exc_info is None
+    assert "does not exist yet" in caplog.text
     assert "ghost.ini" in caplog.text
 
 
@@ -324,12 +327,28 @@ def test_load_continues_with_the_files_after_the_failure(tmp_path, make_ini, cap
     register_file(DefaultNamespace, str(tmp_path / "ghost.ini"))
     register_file(DefaultNamespace, str(last))
 
-    with caplog.at_level(logging.ERROR, logger="albuswall.configue.configue"):
+    with caplog.at_level(logging.WARNING, logger="albuswall.configue.configue"):
         assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 2}
 
     assert get_value(DefaultNamespace, str(first), ("s", "a")) == "1"
     assert get_value(DefaultNamespace, str(last), ("s", "c")) == "3"
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+def test_load_reports_a_broken_file_as_an_error_with_its_traceback(
+        tmp_path, caplog):
+    """读得出的坏文件仍是 ERROR：只有"文件不在"才降级成警告。"""
+    cfg = Configue()
+    broken = tmp_path / "broken.json"
+    broken.write_text('{"a": ', encoding="utf-8")
+    register_file(DefaultNamespace, str(broken))
+
+    with caplog.at_level(logging.WARNING, logger="albuswall.configue.configue"):
+        assert load(cfg) == {DEFAULT_NAMESPACE_NAME: 0}
+
     assert [r.levelname for r in caplog.records] == ["ERROR"]
+    assert caplog.records[0].exc_info is not None
+    assert "could not be loaded" in caplog.text
 
 
 def test_load_error_callback_receives_label_key_and_exception(tmp_path):

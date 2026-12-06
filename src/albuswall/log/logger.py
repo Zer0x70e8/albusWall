@@ -1,7 +1,7 @@
 #
-""""""
 
 from logging import getLogger as _getLogger
+from typing import Any, cast
 
 from .common import TRACE
 from .type import Logger
@@ -9,6 +9,10 @@ from .type import Logger
 
 # noinspection pep8-naming, bad-assignment
 def getLogger(name: str | None = None) -> Logger:
-    logger: Logger = _getLogger(name)
-    logger.trace = lambda msg, *args: logger.log(TRACE, msg, *args)
+    logger = cast(Logger, _getLogger(name))
+
+    def _trace(msg: object, *args: object, **kwargs: Any) -> None:
+        logger.log(TRACE, msg, *args, **kwargs)
+
+    logger.trace = _trace
     return logger

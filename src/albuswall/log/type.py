@@ -1,19 +1,15 @@
-#
-""""""
+"""日志类型：``logging.Logger`` + ``trace()``。
 
-from typing import Protocol
+只做类型标注用：``trace`` 是 ``getLogger()`` 在实例上挂出来的，所以这里声明成
+可调用的**类变量**（方法在实例上不可重新赋值，声明成 ``def trace(...)`` 会让
+``logger.trace = ...`` 报 reportAttributeAccessIssue）。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
 
 
-# noinspection pep8-naming
-class Logger(Protocol):
-    def log(self, level, msg, *args): ...
-
-    def trace(self, msg, *args, **kwargs): ...
-    def debug(self, msg, *args, **kwargs): ...
-    def info(self, msg, *args, **kwargs): ...
-    def exception(self, msg, *args, **kwargs): ...
-    def warning(self, msg, *args, **kwargs): ...
-    def error(self, msg, *args, **kwargs): ...
-    def critical(self, msg, *args, **kwargs): ...
-
-    def addHandler(self, handler): ...
+class Logger(logging.Logger):
+    trace: Callable[..., None]

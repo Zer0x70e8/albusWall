@@ -47,7 +47,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from albuswall.__about__ import __author__, __config_file_name__, __title__
+from albuswall.__about__ import (
+    __author__,
+    __config_file_name__,
+    __title__,
+    __ui_config_file_name__,
+)
 from albuswall.utils import platform_path
 
 from .configue import DEFAULT_NAMESPACE_NAME, Configue
@@ -55,11 +60,16 @@ from .loader import set_base_dir
 from .models import DEFAULTS, ConfigItem, Namespace
 from .registry import (
     DefaultNamespace,
+    delete_value,
     get_item,
     get_value,
+    is_deleted,
+    is_loaded,
     new_namespace,
     register_file,
     register_item,
+    require_value,
+    set_value,
 )
 from .types import _MISSING, _NOT_GIVEN, MAIN_FILE, ConfigFile, NodeKey
 
@@ -75,9 +85,23 @@ __all__ = [
     "CONFIG_SPEC_KEY",
     "CONFIGUE_KEY",
     "ConfigSpec",
+    "Files",
     "PATH_BUILDERS",
+    "Paths",
     "SHIPPED_ITEMS",
+    "SHIPPED_UI_ITEMS",
     "STATE_NAMESPACE_NAME",
+    "UI_FILE",
+    "UI_LEGACY_ITEMS",
+    "UI_MIRROR_FILE",
+    "UI_MIRROR_ITEMS",
+    "UiSelection",
+    "adopt_legacy_ui_rows",
+    "is_ui_mirror",
+    "DETAIL_KEY_DEFAULTS",
+    "DETAIL_SECTION",
+    "VIEWER_KEY_DEFAULTS",
+    "VIEWER_SECTION",
     "declare_config",
     "registry_config",
     "setup_config",
@@ -143,9 +167,226 @@ SHIPPED_ITEMS: tuple[tuple[NodeKey, str], ...] = (
     (("files", "search_button"), "search_button.svg"),
     (("files", "more_button"), "more_button.svg"),
     (("files", "favorite_icon"), "favorite_icon.svg"),
+)
+
+#: The interface-preferences file: ``[ui]`` lives in its own file
+#: (:data:`albuswall.__about__.__ui_config_file_name__`), not in the main config.
+#:
+#: 拆分只动了**偏好**：``[ui]``（语言 / 主题 / 图标组合式）是用户会改的东西，
+#: 和 ``[path]`` / ``[files]`` / ``[log]`` 这些"装配接线"分开，于是重置偏好不会
+#: 顺手动到接线，反之亦然。它和主配置在**同一个命名空间**里，所以两边都是普通
+#: 声明、同一个加载/落盘链路，设置页看到的仍是同一张表。
+UI_FILE: ConfigFile = __ui_config_file_name__
+
+#: Rows the shipped ``ui.ini`` writes: the ``[ui]`` entries of the packaged
+#: template. Same contract as :data:`SHIPPED_ITEMS`, one file over — declared
+#: before the first read so a user's ``[ui]`` row is not "undeclared" on boot.
+SHIPPED_UI_ITEMS: tuple[tuple[NodeKey, str], ...] = (
     (("ui", "language"), "en_US"),
     (("ui", "theme"), "default"),
     (("ui", "ui"), "builtin"),
+)
+
+#: File the **interpolation mirrors** are declared on: the main config.
+UI_MIRROR_FILE: ConfigFile = CONFIG_FILE_NAME
+
+#: Mirror rows: declared on the main config only so that ``${...}`` references
+#: located there keep resolving after the real row moved to :data:`UI_FILE`.
+#:
+#: 为什么需要它：``${name}`` 的可见范围是"值所在文件 + ``main_file``"
+#: （见 :func:`albuswall.configue.registry._interpolation_layers`），文件之间不
+#: 互相引用。主配置里的 ``[path] icons`` 是 ``${path:theme}/${ui:theme}/icons``，
+#: 而 ``[ui] theme`` 已经搬到 :data:`UI_FILE` —— 不给主配置留一条同名行，
+#: 那条组合式就永远展开不出主题名。
+#:
+#: 于是主配置里有一条 ``[ui] theme`` 的**镜像行**：值由界面层在启动时、以及每次
+#: 切主题后从 :data:`UI_FILE` 抄过来（内存里，**不标脏**，所以永远不落盘）；
+#: 它只服务插值，不是一条设置 —— :func:`is_ui_mirror` 是"这一行别当真"的唯一
+#: 判据，设置页据此把它挡掉，写回链路据此跳过它（否则同名两行会写到错的文件）。
+UI_MIRROR_ITEMS: tuple[NodeKey, ...] = (("ui", "theme"),)
+
+#: Rows that were declared on the main config **before** ``[ui]`` moved to
+#: :data:`UI_FILE`, and may still be sitting in a user's ``config.ini``.
+#:
+#: 主配置里这两行是拆分之前写的（:data:`SHIPPED_UI_ITEMS` 里前两条的前身）。用户
+#: 的 ``config.ini`` 我们从不改写，所以旧文件里那两条会一直在——不声明它们，每次
+#: 读盘都会被报成 "not declared; skipped" 然后丢掉；声明了又当成普通设置，就成了
+#: 「同名两行、写回写错文件」。
+#:
+#: 所以它们走**镜像行**的同一条通道：只在主配置上声明，:func:`is_ui_mirror` 一律
+#: 回答 True（不是设置、不参与按名字查找、不落盘），真值在 :data:`UI_FILE` 上。
+#: 与镜像不同的是它们会被**搬一次家**：读盘之后 :func:`adopt_legacy_ui_rows` 把
+#: 旧值抄进偏好文件、再把主配置那条登记成"删除"，于是下一次写回就把它从
+#: ``config.ini`` 里拿掉——迁移只发生一次，之后文件里只剩真值那一条。
+UI_LEGACY_ITEMS: tuple[NodeKey, ...] = (("ui", "language"), ("ui", "ui"))
+
+
+def is_ui_mirror(
+        file: ConfigFile,
+        path: NodeKey,
+        namespace: Namespace | None = None,
+) -> bool:
+    """这一行是不是「主配置上的同名行」——镜像行，或者搬家前的遗留行。
+
+    判据是「文件 + 路径」**且**偏好文件里同时声明了同名行：这两种行之所以存在，
+    都是因为真行搬去了 :data:`UI_FILE`（镜像为了 ``${ui:theme}`` 还能展开，遗留行
+    是旧文件里没搬走的那一条）。所以：
+
+    * 文件不是主配置，或路径不在 :data:`UI_MIRROR_ITEMS` / :data:`UI_LEGACY_ITEMS`
+      里 → 不是；
+    * 给了 ``namespace`` 时还要看偏好文件那边有没有这一行 —— 没有就说明这个
+      装配里根本不存在"两份同名行"，主配置那一条就是普通设置（单测里只注册
+      ``config.ini`` 的装配就是这样）；
+    * 不给 ``namespace`` → 按静态名单回答（只看文件 + 路径）。
+
+    两种行对调用方是一个意思：**主配置上的这一条别当真，真值在偏好文件里**。
+    """
+    if str(file) != UI_MIRROR_FILE:
+        return False
+    if tuple(path) not in UI_MIRROR_ITEMS and tuple(path) not in UI_LEGACY_ITEMS:
+        return False
+    if namespace is None:
+        return True
+    return get_item(namespace, UI_FILE, path) is not None
+
+
+def adopt_legacy_ui_rows(
+        namespace: Namespace | None = None,
+        *,
+        file: ConfigFile = CONFIG_FILE_NAME,
+        ui_file: ConfigFile = UI_FILE,
+) -> list[NodeKey]:
+    """把旧 ``config.ini`` 里的 :data:`UI_LEGACY_ITEMS` 搬进偏好文件。
+
+    调用时机是**读盘之后**（:func:`setup_config` 里）：那时候才知道旧文件里到底写
+    了什么。规则对每一条遗留行都成立：
+
+    1. 主配置里**没有**这一条 → 什么都不做（绝大多数用户：新播种的 ``config.ini``
+       里根本没有 ``[ui]`` 段）；
+    2. 主配置里有 → 主配置那条登记成删除（下一次写回把这一行从旧文件里拿掉）；
+    3. 顺手把**值**交给偏好文件，但只在它还没说过话的时候：偏好文件里没有这一行，
+       或者那一行还是随包模板的默认文本（升级路径上 ``ui.ini`` 是这次才播种出来
+       的，那里的 ``en_US`` 不是用户的意图），旧值就是用户的意图，抄过去；
+    4. 偏好文件里已经是一个**别的**值 → 它赢（那才是真值所在，用户也可能在设置页
+       改过），旧值丢弃并记一条 WARNING，不静默丢东西。
+
+    写盘不在这里做：本函数只登记（值写进偏好文件、旧行登记成删除），
+    :func:`setup_config` 紧接着调 :func:`_flush_moved_rows` 把它落盘——晚一步就
+    会被界面阶段那次 ``reload()`` 从旧文件里读回来。函数本身因此可以随便重跑：
+    搬过的那一条带着删除标记（:func:`~.registry.is_deleted`），再跑就是空转。
+
+    Args:
+        namespace: 命名空间；``None`` → :data:`~.registry.DefaultNamespace`。
+        file: 遗留行所在的主配置文件。
+        ui_file: 真值所在的偏好文件。
+
+    Returns:
+        真的处理过的遗留路径（按 :data:`UI_LEGACY_ITEMS` 的顺序）。
+    """
+    ns = DefaultNamespace if namespace is None else namespace
+    migrated: list[NodeKey] = []
+    for path in UI_LEGACY_ITEMS:
+        # 主配置里没有这一条：没有要搬的东西，也没有要删的行。
+        # 已经登记过删除的也不再碰：搬过一次了，这一行只是还等着写回。
+        if get_item(ns, file, path) is None or is_deleted(ns, file, path):
+            continue
+        if not is_loaded(ns, file, path):
+            continue
+        legacy = get_value(ns, file, path)
+        text = "" if legacy is _MISSING else str(legacy).strip()
+        if text and get_item(ns, ui_file, path) is not None:
+            kept = "" if not is_loaded(ns, ui_file, path) else str(
+                get_value(ns, ui_file, path) or "").strip()
+            if kept == text:
+                pass                                  # 两边一致，删掉旧行就行
+            elif kept in ("", dict(SHIPPED_UI_ITEMS).get(tuple(path), "")):
+                # 偏好文件还没说过话（或只是模板的默认文本）：旧值就是意图。
+                set_value(ns, ui_file, path, text)
+                _logger.info(
+                    "%s [%s] %s = %r moved to %s",
+                    file, path[0], path[1], text, ui_file,
+                )
+            else:
+                _logger.warning(
+                    "%s [%s] %s = %r ignored: %s holds %r; "
+                    "the preferences file wins",
+                    file, path[0], path[1], text, ui_file, kept,
+                )
+        delete_value(ns, file, path)      # write-back drops the old entry
+        migrated.append(tuple(path))
+    return migrated
+
+
+#: Section of the detail page's own keys (``[viewer]``).
+#:
+#: Declared **before** ``load()`` on purpose: the UI package is imported in the
+#: plugin phase, i.e. after the first read, so a ``[viewer]`` row a user wrote
+#: would otherwise be reported as "not declared" and skipped on that first read
+#: (and only picked up by the UI's re-read). Declaring here keeps one boot with no
+#: noise — the row exists, the file fills it.
+#:
+#: The annotation is the **string** ``"KeyBindings"``: ``albuswall.configue`` must
+#: not import the UI (Qt), and every annotation reaches the configurator as a
+#: string anyway. The UI registers that name with
+#: :func:`albuswall.ui.keymap.register_key_value_types`, so a read converts the
+#: text into a **set** of ``SingleKey`` / ``Shortcut`` / ``KeyChord`` values
+#: (one action, several keys; ``[]`` unbinds it).
+VIEWER_SECTION: str = "viewer"
+
+#: ``(key, default text)`` of the ``[viewer]`` rows, in declaration order.
+#:
+#: The defaults live here so the early declaration and
+#: :class:`albuswall.ui.presenter.viewer_presenter.ViewerConf` — the same rows,
+#: declared again by the presenter that owns them — cannot drift apart: a second
+#: declaration with a different default is a ``RedeclarationError``.
+VIEWER_KEY_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("next_asset", "Ctrl+Alt+N"),
+    ("previous_asset", "Ctrl+Alt+P"),
+    ("first_asset", "Ctrl+Alt+Home"),
+    ("last_asset", "Ctrl+Alt+End"),
+    ("zoom_in", "Ctrl++"),
+    ("zoom_out", "Ctrl+-"),
+    ("reset_zoom", "Ctrl+0"),
+)
+
+#: Section of the **detail page's own key layer** (``[detail]``).
+#:
+#: Same reason as ``[viewer]``: the rows must be declared before the first read,
+#: because the UI package (which owns the action names) is imported later. The
+#: annotation is the string ``"KeyBindings"`` — a **collection**: one action may
+#: hold several keys (``["Left", "H"]``), and an empty list unbinds it.
+DETAIL_SECTION: str = "detail"
+
+#: ``(action, default text)`` of the ``[detail]`` rows, in declaration order.
+#:
+#: The action names are the ones
+#: :data:`albuswall.ui.window.detail.DEFAULT_KEY_BINDINGS` /
+#: :data:`~albuswall.ui.window.detail.DEFAULT_EDIT_ACTION_BINDINGS` use; the
+#: texts here are the same defaults, written in the JSON-list notation
+#: :class:`albuswall.ui.keymap.KeyBindings` reads. Keeping them here lets the
+#: early declaration and the view's own defaults be compared (a drift is caught
+#: by ``tests/test_ui/test_detail_keys.py``).
+DETAIL_KEY_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("previous", '["Left", "Up", "PgUp", "H", "K"]'),
+    ("next", '["Right", "Down", "PgDown", "L", "J"]'),
+    ("first", '["Home", "G"]'),
+    ("last", '["End", "Shift+G"]'),
+    ("zoom_in", '["+", "="]'),
+    ("zoom_out", '["-"]'),
+    ("zoom_fit", '["0"]'),
+    ("organize", '["V"]'),
+    ("edit", '["E"]'),
+    ("information", '["I"]'),
+    ("favorite", '["F"]'),
+    ("trash", '["X"]'),
+    ("tag_input", '["T"]'),
+    ("album", '["A"]'),
+    ("close", '["Q"]'),
+    ("crop", '["C"]'),
+    ("rotate", '["R"]'),
+    ("adjust", '["A"]'),
+    ("filter", '["F"]'),
+    ("save", '["S"]'),
 )
 
 #: Name of the state namespace inside a facade, next to ``"default"``.
@@ -164,6 +405,112 @@ CONFIGUE_KEY: str = "configue"
 
 #: Container key of the :class:`ConfigSpec` phase 1 hands to phase 2.
 CONFIG_SPEC_KEY: str = "config_spec"
+
+
+# ---------------------------------------------------------------------------
+# the class views over the built-in sections (``[path]`` / ``[files]`` / ``[ui]``)
+# ---------------------------------------------------------------------------
+
+#: The file the section views read from: the last one :func:`declare_config` saw.
+#:
+#: The views are **thin readers**, not ``@configclass`` declarations: the rows are
+#: already declared by :func:`declare_config` (with the platform directory as the
+#: default), and a second ``@configclass`` on the same ``(file, path)`` would have
+#: to restate that default — which it cannot, because the directories depend on the
+#: app identity and are computed there. Reading the registry directly keeps one
+#: declaration and gives callers the same ``Paths().data`` shape.
+_VIEW_FILE: ConfigFile = MAIN_FILE
+
+
+class _SectionView:
+    """Base of the three section views: attribute → a declared row's value.
+
+    A field reads the row through :func:`albuswall.configue.registry.require_value`
+    (the strict read: no such row, or no value for it, is an error), so a typo in a
+    caller surfaces immediately instead of returning ``None``. On a *class*, the
+    same names answer through ``Cls.current(name, default)``.
+    """
+
+    #: Section the view covers (``"path"`` / ``"files"`` / ``"ui"``).
+    _section: str = ""
+    #: File this section lives in; ``None`` → the main config
+    #: (:data:`_VIEW_FILE`, i.e. whatever :func:`declare_config` registered).
+    #: ``[ui]`` overrides it: preferences moved to :data:`UI_FILE`.
+    _file: ConfigFile | None = None
+
+    @classmethod
+    def _file_of(cls) -> ConfigFile:
+        """This view's file: its own override, else the main config."""
+        return _VIEW_FILE if cls._file is None else cls._file
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return require_value(
+            DefaultNamespace, type(self)._file_of(), (self._section, name))
+
+    @classmethod
+    def current(cls, name: str, default: object = None) -> object:
+        """``dict.get`` semantics: no such row / no value → ``default``."""
+        value = get_value(
+            DefaultNamespace, cls._file_of(), (cls._section, name))
+        return default if value is _MISSING else value
+
+    @classmethod
+    def require(cls, name: str) -> object:
+        """Strict twin of :meth:`current`: a missing row / value raises."""
+        return require_value(
+            DefaultNamespace, cls._file_of(), (cls._section, name))
+
+
+class Paths(_SectionView):
+    """``[path]``: the application's directories plus the user theme directories.
+
+    ``theme`` / ``icons`` are the two shipped combination-string rows
+    (``${path:preference}/theme``, ``${path:theme}/${ui:theme}/icons``); they read
+    back as text, so a caller wanting a directory does ``Path(Paths().theme)``.
+
+    Example (after the boot):
+
+        from albuswall.configue.bootstrap import Paths
+
+        db_file = Paths().data / "db.db"
+        theme_dir = Path(Paths().theme) / "default"
+    """
+
+    _section = "path"
+
+
+class Files(_SectionView):
+    """``[files]``: file names, relative to ``[path]``."""
+
+    _section = "files"
+
+
+class UiSelection(_SectionView):
+    """``[ui]``: the section whose ``theme`` row every combination string needs.
+
+    Only ``theme`` is declared before the UI package is imported — the rest of
+    ``[ui]`` belongs to :class:`albuswall.ui.bootstrap.UIConf`.
+
+    It reads :data:`UI_FILE` (the preferences file), not the main config: that is
+    where the real ``[ui]`` rows live. The main file keeps ``[ui] theme`` only as
+    an interpolation mirror (:data:`UI_MIRROR_ITEMS`), which is *not* what this
+    view answers — ``UiSelection().theme`` is the user's row.
+    """
+
+    _section = "ui"
+    _file = UI_FILE
+
+
+def _declare_section_views(file: ConfigFile) -> None:
+    """Point the section views at the file ``declare_config`` just declared.
+
+    No row is registered here (``declare_config`` already did that); this only
+    records which file the thin readers should read.
+    """
+    global _VIEW_FILE
+    _VIEW_FILE = file
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +592,22 @@ def state_namespace(namespace: object = _NOT_GIVEN) -> Namespace:
     return DEFAULTS.state_namespace
 
 
+def _mirror_default(
+        namespace: Namespace,
+        source_file: ConfigFile,
+        path: NodeKey,
+) -> str:
+    """镜像行的默认值：真行**声明**的默认文本（此刻文件还没读，只能拿到这份）。
+
+    读盘之后界面层会把它覆盖成 ``[ui] theme`` 的实际值（见
+    :func:`albuswall.ui.presenter.theme.mirror_ui_theme`），所以这里只需要一个
+    在"第一版配置还没读"时也说得通的文本。
+    """
+    item = get_item(namespace, source_file, path)
+    default = getattr(item, "default", _MISSING)
+    return "" if default is _MISSING else str(default)
+
+
 def declare_config(
     namespace: Namespace | None = None,
     *,
@@ -254,6 +617,10 @@ def declare_config(
     author: str | None = None,
     builders: Iterable[tuple[str, Callable[..., Path]]] = PATH_BUILDERS,
     shipped: Iterable[tuple[NodeKey, str]] = SHIPPED_ITEMS,
+    ui_file: ConfigFile | None = UI_FILE,
+    ui_shipped: Iterable[tuple[NodeKey, str]] = SHIPPED_UI_ITEMS,
+    viewer_keys: Iterable[tuple[str, str]] = VIEWER_KEY_DEFAULTS,
+    detail_keys: Iterable[tuple[str, str]] = DETAIL_KEY_DEFAULTS,
     base: ConfigFile | None = None,
     state: Namespace | None = None,
 ) -> Namespace:
@@ -269,6 +636,24 @@ def declare_config(
       file only has to *fill* them: a read never invents a row, a missing entry
       falls back to the shipped default, and the ${...} references in those
       defaults are expanded on read like any other value;
+    - ``ui_file`` (:data:`UI_FILE`, the preferences file) is registered and read
+      the same way, and ``ui_shipped`` (:data:`SHIPPED_UI_ITEMS`) declares its
+      ``[ui]`` rows. It stays in the **same namespace**, so the rows are ordinary
+      declarations of the one table — only the file changed. ``[path] icons``
+      still expands ``${ui:theme}``, so :data:`UI_MIRROR_ITEMS` declares that one
+      row on ``file`` as well (an interpolation mirror the UI keeps in sync, never
+      written to disk), and :data:`UI_LEGACY_ITEMS` declares the ``[ui]`` rows that
+      moved out of ``file`` so an old copy of it is not reported as undeclared
+      (both are the "do not take this main-file row seriously" channel,
+      :func:`is_ui_mirror`); ``None`` for either argument means "no preferences
+      file";
+    - ``viewer_keys`` (:data:`VIEWER_KEY_DEFAULTS`) are declared the same way but
+      annotated ``"KeyBinding"``: the detail page's keys are values, not text, and
+      declaring them here keeps a user's ``[viewer]`` rows from being skipped as
+      undeclared on the first read (the UI is imported later);
+    - ``detail_keys`` (:data:`DETAIL_KEY_DEFAULTS`) are the detail page's **own**
+      key layer, annotated ``"KeyBindings"``: one action per row, each holding a
+      *set* of keys (one-to-many; an empty list unbinds the action);
     - the file whose items also answer ``${name}`` for every other file (the
       interpolation default layer, see
       :func:`albuswall.configue.registry.get_value`) is recorded as the namespace's
@@ -301,6 +686,10 @@ def declare_config(
     register_file(ns, file, force=True)
     if layer != file:                       # a separate default layer is read too
         register_file(ns, layer, force=True)
+    if ui_file is not None and str(ui_file) != str(file):
+        # The preferences file joins the same namespace: registered explicitly,
+        # so load() reads it and flush() writes it back like the main one.
+        register_file(ns, ui_file, force=True)
     ns.main_file = layer
 
     # Built once: the items and the two bases below share the same values.
@@ -329,6 +718,69 @@ def declare_config(
             ConfigItem(path=path, file=file, annotation=str, default=value),
         )
 
+    # ``[ui]``: the preferences file's own rows, plus the interpolation mirrors on
+    # the main file (see UI_MIRROR_ITEMS — ``[path] icons`` composes ${ui:theme}
+    # and a reference cannot cross files).
+    if ui_file is not None:
+        ui_target = file if str(ui_file) == str(file) else ui_file
+        for path, value in ui_shipped:
+            if get_item(ns, ui_target, path) is not None:
+                continue
+            register_item(
+                ns,
+                ConfigItem(path=path, file=ui_target, annotation=str,
+                           default=value),
+            )
+        # A mirror only makes sense when the real row lives in another file.
+        if str(ui_target) != str(file):
+            for path in UI_MIRROR_ITEMS:
+                if get_item(ns, file, path) is not None:
+                    continue
+                default = _mirror_default(ns, ui_target, path)
+                register_item(
+                    ns,
+                    ConfigItem(path=path, file=file, annotation=str,
+                               default=default),
+                )
+            # The rows that moved out of the main file may still be in a user's
+            # copy of it: declared here (same channel as the mirrors, see
+            # UI_LEGACY_ITEMS) so the first read is silent, then moved over by
+            # adopt_legacy_ui_rows.
+            for path in UI_LEGACY_ITEMS:
+                if get_item(ns, file, path) is not None:
+                    continue
+                default = _mirror_default(ns, ui_target, path)
+                register_item(
+                    ns,
+                    ConfigItem(path=path, file=file, annotation=str,
+                               default=default),
+                )
+
+    # ``[viewer]``: the detail page's keys. Declared here, before the first read,
+    # for the reason given on :data:`VIEWER_KEY_DEFAULTS` — the annotation is the
+    # name the UI registers later (``"KeyBinding"``), so a read is typed while
+    # ``configue`` still imports no Qt.
+    for name, text in viewer_keys:
+        path = (VIEWER_SECTION, name)
+        if get_item(ns, file, path) is not None:
+            continue
+        register_item(
+            ns,
+            ConfigItem(
+                path=path, file=file, annotation="KeyBindings", default=text),
+        )
+
+    # ``[detail]``: the page's own key layer — one **set** of keys per action.
+    for name, text in detail_keys:
+        path = (DETAIL_SECTION, name)
+        if get_item(ns, file, path) is not None:
+            continue
+        register_item(
+            ns,
+            ConfigItem(
+                path=path, file=file, annotation="KeyBindings", default=text),
+        )
+
     # The total base of the platform paths: the config directory, on the namespace
     # and on the process-wide default alike.
     config_path = base if base is not None else (
@@ -342,6 +794,10 @@ def declare_config(
     state_dir = paths.get("state") or platform_path.state_dir(app_name, app_author)
     state_ns = state_namespace(state)
     state_ns.base_dir = state_dir
+
+    # The class views over the three sections: declared after the rows above exist,
+    # so each field shares the row that already carries the computed default.
+    _declare_section_views(file)
 
     return ns
 
@@ -392,9 +848,11 @@ def registry_config(
        declaration just registered (the platform cache directory by default);
     4. the cache namespace: a fresh :class:`~.models.Namespace` with one manually
        registered file and the cache directory as its base;
-    5. both directories are **seeded**: the shipped ``config.ini`` /
-       ``log_config.ini`` and the cache template are copied in when missing, and an
-       existing file is never overwritten;
+    5. both directories are **seeded** (:func:`albuswall.infrastructure.seed.
+       ensure_config_files`): the shipped ``config.ini`` / ``ui.ini`` /
+       ``log_config.ini`` and the cache template are copied in when missing, an
+       existing file is never overwritten, and a directory seeded by an older config
+       *resource version* gets the files that version did not have yet;
     6. ``container.set(CONFIG_SPEC_KEY, spec)``.
 
     No config file is *read* here: the first read happens in :func:`setup_config`.
@@ -467,24 +925,6 @@ def registry_config(
 # wiring: phase 2 — build the facade, load, hand it to the container
 # ---------------------------------------------------------------------------
 
-def _report_load_failure(label: str, path: str, exc: BaseException) -> None:
-    """Report one file that could not be read.
-
-    A file that is not there yet is a **warning**: ``config.ini`` is the user's own
-    file, and a fresh install has none — the declared defaults are the whole config
-    in that case. Everything else is a real read failure and is reported as such.
-    """
-    if isinstance(exc, FileNotFoundError):
-        _logger.warning(
-            "namespace %r: file %r does not exist yet: %s", label, path, exc,
-        )
-        return
-    _logger.error(
-        "namespace %r: file %r could not be loaded: %s",
-        label, path, exc, exc_info=exc,
-    )
-
-
 def setup_config(container: Container) -> Configue:
     """Phase 2: assemble the facade over main + cache + state and read its files.
 
@@ -495,10 +935,16 @@ def setup_config(container: Container) -> Configue:
     2. the facade is built over three namespaces: ``default`` (main config),
        ``cache`` and ``state``;
     3. ``facade.load()`` reads every manually registered file; a file that cannot be
-       read is reported and skipped (:func:`_report_load_failure`), so one bad file
-       never costs the rest of the boot (after seeding, only a *deleted* file or an
-       unreadable one gets here);
-    4. the facade goes into the container under ``config`` and ``configue`` — what
+       read is reported and skipped (the facade's own reporter: a file that is not
+       on disk is a warning, everything else an error with its traceback), so one
+       bad file never costs the rest of the boot (after seeding, only a *deleted*
+       file or an unreadable one gets here);
+    4. :func:`adopt_legacy_ui_rows` moves the ``[ui]`` rows an old ``config.ini``
+       still carries into the preferences file, and the move is written back
+       **right away** (:func:`_flush_moved_rows`): a later ``reload()`` — the UI
+       package re-reads the files in the plugin phase — would otherwise find the old
+       lines still on disk and put them back;
+    5. the facade goes into the container under ``config`` and ``configue`` — what
        the ``config`` slot and every consumer read.
 
     Args:
@@ -517,8 +963,28 @@ def setup_config(container: Container) -> Configue:
         CACHE_NAMESPACE_NAME: spec.cache_namespace,
         STATE_NAMESPACE_NAME: state_namespace(),
     })
-    facade.load(on_error=_report_load_failure)
+    facade.load()
+    if adopt_legacy_ui_rows(spec.namespace):
+        _flush_moved_rows(facade)
 
     container.set(CONFIG_KEY, facade)
     container.set(CONFIGUE_KEY, facade)
     return facade
+
+
+def _flush_moved_rows(facade: Configue) -> None:
+    """写回刚搬完家的那几行（只此一次，失败只记警告）。
+
+    迁移不是"配置改坏了"，所以写不进去也不该炸启动：行还留着脏标记，进程退出时
+    那次 ``flush`` 会再试一遍，而"搬过了"这件事由 :func:`is_deleted` 记住。
+    """
+    def warn(label: str, path: str, exc: BaseException) -> None:
+        _logger.warning(
+            "namespace %r: file %r could not be written back after the [ui] move: %s",
+            label, path, exc, exc_info=exc,
+        )
+
+    try:
+        facade.flush(on_error=warn)
+    except Exception:                        # noqa: BLE001 - 迁移失败不该拦住启动
+        _logger.warning("writing back the moved [ui] rows failed", exc_info=True)

@@ -3,7 +3,9 @@
 """Two entry points, one implementation: :func:`load` is the guard (a file read
 already is left alone), :func:`reload` is the same read entered past it, and
 ``_apply_load`` is what "loading a file" *is*. Formats are pluggable through
-:func:`register_reader`.
+:func:`register_reader` and withdrawable through :func:`unregister_reader`;
+:mod:`albuswall.configue.registration` installs both halves of a parse type (read
+*and* write) in one call, which is the seam an external plugin should use.
 
 A format is a :class:`FormatSpec`: a reader plus the three facts the loader cannot
 infer — the annotation an auto-registered row gets, and which shape-dependent
@@ -16,17 +18,18 @@ from __future__ import annotations
 import logging
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, NamedTuple, Optional
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional, cast
 
 from ._path import _base_of, _full_path, as_base_dir
 from ._reader.events import Include, Raw
 from ._reader.ini import read_ini_events
 from ._reader.json_ import read_json_events
 from ._reader.transform import collect, expand, flatten
-from .models import ConfigItem, DEFAULTS, Namespace
+from .models import ConfigItem, DEFAULTS, FileRecord, Namespace
 from .registry import (
     _leaf_test,
     _write_loaded,
+    get_file,
     get_item,
     is_file_loaded,
     mark_file_loaded,
@@ -48,6 +51,7 @@ from .types import (
 __all__ = [
     "as_base_dir",
     "base_dir_of",
+    "file_format",
     "load",
     "load_ini",
     "load_json",
@@ -58,6 +62,7 @@ __all__ = [
     "resolve_path",
     "resolve_source",
     "set_base_dir",
+    "unregister_reader",
 ]
 
 #: Reported, never raised: a file left alone is worth one line.
@@ -258,6 +263,29 @@ def register_reader(
     _reindex_suffixes()
 
 
+def unregister_reader(name: str) -> bool:
+    """Withdraw a read format; returns whether a row was there.
+
+    The twin of :func:`register_reader`, and the verb a format registered by a
+    plugin's ``setup`` needs when that setup fails: the table is module state, so
+    nothing else can undo it. Withdrawing a format *gives its suffixes back* —
+    :func:`_reindex_suffixes` rebuilds the index from the remaining specs in table
+    order, so a suffix an earlier format also names returns to that format instead
+    of disappearing with the row.
+
+    Lenient about absence, like the registry's ``unregister_*`` twins: an unknown
+    name is a no-op reporting ``False``, never an error. Withdrawing
+    :data:`DEFAULT_FORMAT` itself is allowed and leaves suffix-less sources
+    unreadable — the caller asked for it. Replacing a format is
+    :func:`register_reader`'s (last wins); installing both halves of a parse type in
+    one call is :func:`albuswall.configue.registration.register_format`'s.
+    """
+    if READERS.pop(name.lower(), None) is None:
+        return False
+    _reindex_suffixes()
+    return True
+
+
 def _detect_format(source: Source) -> str:
     """Format from the suffix; non-path sources fall back to the default."""
     if isinstance(source, (str, Path)):
@@ -265,16 +293,74 @@ def _detect_format(source: Source) -> str:
     return DEFAULT_FORMAT
 
 
+def file_format(
+    namespace: Namespace,
+    file: ConfigFile | FileRecord,
+    *,
+    source: Source | None = None,
+) -> str:
+    """The format one file is read *and written* as: recorded first, suffix second.
+
+    The **one** answer to "which parse type is this file", and the reason the
+    answer is stored rather than derived twice: a suffix is a guess, and the read
+    side and the write side must not guess differently. Precedence:
+
+    1. the format the file row recorded — a ``format=`` argument to
+       :func:`load` / :func:`reload`, or a declaration through
+       :func:`albuswall.configue.registry.register_file`;
+    2. the suffix (:func:`_detect_format`), else
+       :data:`DEFAULT_FORMAT`.
+
+    ``source`` is the thing actually being read, for a caller that has one and
+    whose spelling may differ from the registered key
+    (``load(ns, "/tmp/app.kv", file="app.conf")``): the suffix of *that* is the
+    guess, because that is the file whose syntax is about to be parsed. Omit it
+    and the key's own suffix answers — which is what everyone except ``load`` and
+    ``flush`` wants.
+
+    So a ``store.dat`` registered as ``"kv"`` is read *and written* as ``kv``, and
+    a ``.json`` file a caller deliberately read as another format is written back
+    as that format — or refused with
+    :class:`~albuswall.configue.exceptions.FormatNotWritableError`, instead of being
+    silently re-encoded as JSON.
+
+    A renamed file needs no special handling: the row is keyed by the registered
+    spelling, so this answers for the key, not for whatever the path resolves to.
+    """
+    row = get_file(namespace, file)
+    return _recorded_or_detected(row if row is not None else file, source)
+
+
+def _recorded_or_detected(
+    file: ConfigFile | FileRecord,
+    source: Source | None = None,
+) -> str:
+    """The one format answer: what the row recorded, else what its suffix says.
+
+    Every caller goes through it, so a recorded format cannot mean one thing to
+    ``flush`` and another to the item table; ``source`` only overrides the *guess*
+    (:func:`file_format`).
+    """
+    if isinstance(file, FileRecord) and file.format:
+        return file.format
+    guess_at = source if source is not None else (
+        file.path if isinstance(file, FileRecord) else file
+    )
+    return _detect_format(guess_at)
+
+
 def _item_path_normalizer(
-    file: ConfigFile,
+    file: ConfigFile | FileRecord,
 ) -> PathNormalizer:
     """The spelling rule of one file's format: ``NodeKey`` -> the table's key.
 
     The registry applies it so the item table has one spelling per node. The file
-    is looked up by suffix, the way a writer is chosen, so the two never disagree
-    about what a file is; an unknown suffix falls back to the identity.
+    is identified the way a writer is chosen (:func:`_recorded_or_detected`: the
+    recorded format, else the suffix), so reading, declaring and writing cannot
+    each spell a node differently — and an unknown format is the caller's mistake,
+    not a file's (:func:`_spec_of`).
     """
-    return _spec_of(_detect_format(file)).normalize_path
+    return _spec_of(_recorded_or_detected(file)).normalize_path
 
 
 def _leaf_boundary(
@@ -317,9 +403,11 @@ def _events(
     """
     events: Iterator[Raw | Include] = spec.reader(source, root=ROOT)
     if spec.references:
-        events = expand(events)
+        events = expand(events)             # Includes inlined: Raws from here on
     if spec.flat and stop is not None:
-        events = collect(events, stop)
+        # ``collect`` gathers Raws; the stream it returns is the one ``_apply_load``
+        # reads, and that loop already skips a non-Raw event it is handed.
+        events = collect(cast("Iterable[Raw]", events), stop)
     return events
 
 
@@ -499,9 +587,14 @@ def _apply_load(
     problem to surface, not one to absorb — see :func:`load`.
     """
     resolved = resolve_source(namespace, source)
-    fmt = (format or _detect_format(resolved)).lower()
-    spec = _spec_of(fmt)
     file_path = _file_of(source, file)
+    # Explicit ``format=`` wins, then what the row already recorded, then the
+    # suffix: a ``reload`` of a file read by an explicit format must not silently
+    # switch to the suffix's format, and neither may the write-back.
+    fmt = format.lower() if format else file_format(
+        namespace, file_path, source=resolved,
+    )
+    spec = _spec_of(fmt)
     ann = annotation if annotation is not None else spec.annotation
 
     # Taken *before* the first write: the rows this load registers must not move
@@ -510,23 +603,36 @@ def _apply_load(
     events = _events(spec, resolved, stop)
     frow = register_file(namespace, file_path, force=force_file)
 
+    # The format is recorded *before* the leaves are written, because the item
+    # table spells every path with it (`registry._table_path`); a read that raises
+    # puts the row back, so a half-done read leaves the file no more marked than
+    # `mark_file_loaded` does — and a later reload may still re-establish it.
+    recorded = frow.format
+    frow.format = fmt
+
     applied = 0
     skipped: list[NodeKey] = []
-    for event in events:
-        if not isinstance(event, Raw):        # collected before it is delivered
-            continue
-        for path, value in flatten(event.path, event.value, stop):
-            # The row stands for the file from here on: same key, no re-spelling.
-            if get_item(namespace, frow, path) is None:
-                if not auto_register:
-                    skipped.append(path)
-                    continue
-                register_item(
-                    namespace,
-                    ConfigItem(path=path, file=frow.path, annotation=ann, default=default),
-                )
-            _write_loaded(namespace, frow, path, value)
-            applied += 1
+    try:
+        for event in events:
+            if not isinstance(event, Raw):    # collected before it is delivered
+                continue
+            for path, value in flatten(event.path, event.value, stop):
+                # The row stands for the file from here on: same key, no re-spelling.
+                if get_item(namespace, frow, path) is None:
+                    if not auto_register:
+                        skipped.append(path)
+                        continue
+                    register_item(
+                        namespace,
+                        ConfigItem(
+                            path=path, file=frow.path, annotation=ann, default=default,
+                        ),
+                    )
+                _write_loaded(namespace, frow, path, value)
+                applied += 1
+    except BaseException:
+        frow.format = recorded             # a read that raised records nothing
+        raise
 
     if skipped:
         _report_skipped(file_path, skipped)

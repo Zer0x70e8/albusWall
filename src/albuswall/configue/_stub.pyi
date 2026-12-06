@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 from . import bootstrap as bootstrap
+from . import choices as choices
 from . import exceptions as exceptions
 from . import loader as loader
 from . import models as models
+from . import registration as registration
 from . import registry as registry
 from . import resolver as resolver
 from . import types as types
@@ -31,10 +33,23 @@ LeafPredicate = Callable[[NodeKey], bool]
 ROOT: NodeKey
 MAIN_FILE: str
 MISSING: Any
+DELETED: Any
 
 def node_key(path: str | Iterable[str], sep: str | None = ...) -> NodeKey: ...
 def iter_lines(source: Source) -> Iterator[str]: ...
 def read_text(source: Source) -> str: ...
+def read_ini_events(
+    source: Source,
+    *,
+    root: NodeKey = ...,
+    root_name: str = ...,
+    section_sep: str = ...,
+    key_sep: str | None = ...,
+    include_key: str = ...,
+    collect_comments: bool = ...,
+    strict: bool = ...,
+    on_error: Callable[[IniParseError], None] | None = ...,
+) -> Iterator[Raw | Include]: ...
 
 # ── models ───────────────────────────────────────────────────────────────
 class ConfigItem:
@@ -54,8 +69,17 @@ class ItemState:
     value: Any
     loaded: bool
     dirty: bool
+    raw: bool
+    text: str | None
+    deleted: bool
     def __init__(
-        self, value: Any = ..., loaded: bool = ..., dirty: bool = ...
+        self,
+        value: Any = ...,
+        loaded: bool = ...,
+        dirty: bool = ...,
+        raw: bool = ...,
+        text: str | None = ...,
+        deleted: bool = ...,
     ) -> None: ...
 
 class FileRecord:
@@ -65,6 +89,7 @@ class FileRecord:
     manual: bool
     absolute: bool
     loaded: bool
+    format: str | None
     def __init__(
         self,
         id: int,
@@ -73,19 +98,29 @@ class FileRecord:
         manual: bool = ...,
         absolute: bool = ...,
         loaded: bool = ...,
+        format: str | None = ...,
     ) -> None: ...
 
 class FieldSpec:
     default: Any
     default_factory: Callable
+    choices: Any
     def __init__(
-        self, default: Any = ..., default_factory: Callable = ...
+        self,
+        default: Any = ...,
+        default_factory: Callable = ...,
+        choices: Any = ...,
     ) -> None: ...
     @property
     def has_default(self) -> bool: ...
+    @property
+    def has_choices(self) -> bool: ...
 
 def field(
-    *, default: Any = ..., default_factory: Callable = ...
+    *,
+    default: Any = ...,
+    default_factory: Callable = ...,
+    choices: Any = ...,
 ) -> FieldSpec: ...
 
 class Namespace:
@@ -98,6 +133,7 @@ class Namespace:
     main_file: ConfigFile | None
     converters: dict[Any, Any]
     factories: dict[str, Any]
+    item_choices: dict[ItemKey, Any]
     def __init__(
         self,
         id: int = ...,
@@ -109,6 +145,7 @@ class Namespace:
         main_file: ConfigFile | None = ...,
         converters: dict[Any, Any] = ...,
         factories: dict[str, Any] = ...,
+        item_choices: dict[ItemKey, Any] = ...,
     ) -> None: ...
     def new_file_id(self) -> int: ...
     def clear(self) -> None: ...
@@ -233,6 +270,10 @@ def declare_config(
     author: str | None = ...,
     builders: Iterable[tuple[str, Callable[..., Path]]] = ...,
     shipped: Iterable[tuple[NodeKey, str]] = ...,
+    ui_file: ConfigFile | None = ...,
+    ui_shipped: Iterable[tuple[NodeKey, str]] = ...,
+    viewer_keys: Iterable[tuple[str, str]] = ...,
+    detail_keys: Iterable[tuple[str, str]] = ...,
     base: ConfigFile | None = ...,
     state: Namespace | None = ...,
 ) -> Namespace: ...
@@ -275,6 +316,7 @@ def register_file(
     *,
     meta: dict | None = ...,
     force: bool = ...,
+    format: str | None = ...,
 ) -> FileRecord: ...
 def get_file(namespace: Namespace, path: ConfigFile) -> FileRecord | None: ...
 def unregister_file(
@@ -307,9 +349,17 @@ def require_value(namespace: Namespace, file: ConfigFile, path: NodeKey) -> Any:
 def set_value(
     namespace: Namespace, file: ConfigFile, path: NodeKey, value: Any
 ) -> None: ...
+def set_text(
+    namespace: Namespace, file: ConfigFile, path: NodeKey, text: str
+) -> None: ...
+def delete_value(
+    namespace: Namespace, file: ConfigFile, path: NodeKey
+) -> None: ...
 def is_file_loaded(namespace: Namespace, file: ConfigFile) -> bool: ...
 def is_loaded(namespace: Namespace, file: ConfigFile, path: NodeKey) -> bool: ...
 def is_dirty(namespace: Namespace, file: ConfigFile, path: NodeKey) -> bool: ...
+def is_raw(namespace: Namespace, file: ConfigFile, path: NodeKey) -> bool: ...
+def is_deleted(namespace: Namespace, file: ConfigFile, path: NodeKey) -> bool: ...
 def mark_file_loaded(namespace: Namespace, file: ConfigFile) -> bool: ...
 def iter_dirty(
     namespace: Namespace, file: ConfigFile | None = ...
@@ -369,6 +419,9 @@ def configclass(
 
 # ── loader ───────────────────────────────────────────────────────────────
 def as_base_dir(value: Any) -> Path | None: ...
+def file_format(
+    namespace: Namespace, file: ConfigFile, *, source: Source | None = ...
+) -> str: ...
 def base_dir_of(namespace: Namespace) -> Path | None: ...
 def set_base_dir(base_dir: Any) -> Path | None: ...
 def resolve_source(namespace: Namespace, source: Source) -> Source: ...
@@ -387,6 +440,7 @@ def register_reader(
     flat: bool = ...,
     normalize_path: Callable[[NodeKey], NodeKey] = ...,
 ) -> None: ...
+def unregister_reader(name: str) -> bool: ...
 def load(
     namespace: Namespace,
     source: Source,
@@ -409,6 +463,7 @@ Writer = Callable[..., str]
 def register_writer(
     name: str, writer: Writer, *, flat: bool = ...
 ) -> None: ...
+def unregister_writer(name: str) -> bool: ...
 def flush(namespace: Namespace, file: ConfigFile) -> int: ...
 def reload(
     namespace: Namespace,
@@ -443,9 +498,56 @@ def convert(
 def register_converter(
     namespace: Namespace, target: Any, converter: Callable[[Any], Any]
 ) -> None: ...
+def unregister_converter(namespace: Namespace, target: Any) -> bool: ...
 def register_factory(
     namespace: Namespace, name: str, factory: Callable[..., Any]
 ) -> None: ...
+def unregister_factory(namespace: Namespace, name: str) -> bool: ...
+
+# ── choices: the candidates a chooser may offer for one item ────────────
+#: ``provider() -> Iterable[candidate]``: asked again on every read.
+ChoiceProvider = Callable[[], Iterable[Any]]
+
+def register_choices(
+    namespace: Namespace, file: ConfigFile, path: NodeKey, choices: Any
+) -> Any: ...
+def unregister_choices(
+    namespace: Namespace, file: ConfigFile, path: NodeKey
+) -> bool: ...
+def declared_choices(
+    namespace: Namespace, file: ConfigFile, path: NodeKey
+) -> Any: ...
+def get_choices(
+    namespace: Namespace, file: ConfigFile, path: NodeKey
+) -> tuple[Any, ...] | None: ...
+
+# ── registration: a parse type declared, installed and withdrawn ────────
+class Format:
+    name: str
+    reader: Callable[..., Iterator[Raw | Include]]
+    suffixes: tuple[str, ...]
+    annotation: Any
+    references: bool
+    flat: bool
+    normalize_path: Callable[[NodeKey], NodeKey]
+    writer: Writer | None
+    writer_flat: bool
+    def __init__(
+        self,
+        name: str,
+        reader: Callable[..., Iterator[Raw | Include]],
+        suffixes: tuple[str, ...] = ...,
+        annotation: Any = ...,
+        references: bool = ...,
+        flat: bool = ...,
+        normalize_path: Callable[[NodeKey], NodeKey] = ...,
+        writer: Writer | None = ...,
+        writer_flat: bool = ...,
+    ) -> None: ...
+
+def register_format(format: Format) -> Format: ...
+def unregister_format(name: str) -> bool: ...
+def registered_formats() -> dict[str, Format]: ...
 
 # ── facade ───────────────────────────────────────────────────────────────
 DEFAULT_NAMESPACE_NAME: str

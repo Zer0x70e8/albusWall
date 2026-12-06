@@ -11,14 +11,17 @@
 管理              :class:`PluginManager`（**实例级**）收集插件、拓扑排序、
                   跑三阶段 ``setup`` / ``start`` / ``stop``
 上下文            :class:`PluginContext` 是插件唯一需要的 API：记录
-                  ``provide`` / ``on`` 的产物，供 setup 失败时回滚
+                  ``provide`` / ``on`` / ``provide_format`` 的产物，
+                  供 setup 失败时回滚
 ===============  ==========================================================
 
 设计边界（刻意的选择，不是遗漏）：
 
 * **不做权限围墙**：``ctx.container`` / ``ctx.app`` 直接给出真实对象，插件绕
   过 ``ctx.provide`` 直接 ``container.register`` 也允许——代价是回滚时不会被
-  撤销（见 ``docs/plugin-author-guide.md``「hook 撤销」一节）。
+  撤销（见 ``docs/plugin-author-guide.md``「hook 撤销」一节）。配置器的类型表
+  同理：走 ``ctx.provide_format`` / ``provide_converter`` / ``provide_factory``
+  才记进回滚账本，直接调 ``register_format`` 等不记。
 * **不做 ServiceProxy**、**不做静态急切加载检测**：只在 ``setup_all`` 里量每
   个插件的 setup 耗时，超过 ``setup_slow_threshold_ms`` 打 warning。
 * **工厂签名统一**为 ``Callable[[Container], Any]``：永远收容器，不看
@@ -332,8 +335,13 @@ class PluginContext:
     """交给插件的上下文：最小 API，不做权限围墙。
 
     字段 ``container`` / ``app`` 是**真实对象**，插件可以直接操作；``provide``
-    / ``on`` 只是「顺手记一笔」，让 ``PluginManager`` 在 setup 失败时能撤销这
-    个插件自己新增的东西。
+    / ``on`` / ``provide_format`` 等只是「顺手记一笔」，让 ``PluginManager`` 在
+    setup 失败时能撤销这个插件自己新增的东西。
+
+    配置器的类型表（格式 / 转换器 / 工厂）是另一类：格式表是**模块级全局状
+    态**，插件直接往 ``loader.READERS`` 里写一行，回滚够不着。所以有
+    ``provide_format`` / ``provide_converter`` / ``provide_factory`` 三个动词：
+    它们把注册记在本对象里，setup 失败时随 ``_rollback`` 一起撤掉。
 
     Attributes:
         name: 本插件名。
@@ -349,6 +357,19 @@ class PluginContext:
         default_factory=list[tuple[str, Callable[..., Any]]],
     )
     _slot_candidates: list[tuple[str, str]] = field(default_factory=list)
+    #: 配置器类型表的新增项（见 ``provide_format`` / ``provide_converter`` /
+    #: ``provide_factory``）：全局表回滚不到，只能由记录下它们的这里撤。
+    #: 每项都带着「注册前那一行」，所以撤销是**复原**而不是「删掉」——一个插件
+    #: setup 失败不该顺手删掉另一个插件注册的格式。
+    _registered_formats: list[tuple[str, Any]] = field(
+        default_factory=list[tuple[str, Any]],
+    )
+    _registered_converters: list[tuple[Any, Any, Any]] = field(
+        default_factory=list[tuple[Any, Any, Any]],
+    )
+    _registered_factories: list[tuple[Any, str, Any]] = field(
+        default_factory=list[tuple[Any, str, Any]],
+    )
 
     # ---------------- 注册 ----------------
     def provide(
@@ -416,7 +437,7 @@ class PluginContext:
 
     # ---------------- 回滚 ----------------
     def _rollback(self) -> None:
-        """撤销本插件通过 ``provide`` / ``on`` / ``register`` 新增的东西。
+        """撤销本插件通过 ``provide*`` / ``on`` / ``register`` 新增的东西。
 
         仅供 :class:`PluginManager` 在 setup 失败时调用；幂等（记录会被消费）。
         **只删自己新增的**：已存在的同名依赖被覆盖后不会「复原」，容器
@@ -448,6 +469,9 @@ class PluginContext:
                     "plugin %r failed to revoke slot %r/%r",
                     self.name, slot_name, cand)
 
+        # 配置器的类型表：全局/命名空间状态，只能靠本对象记的账撤回来。
+        self._undo_types()
+
     def provide_slot(
             self,
             slot_name: str,
@@ -465,6 +489,108 @@ class PluginContext:
             slot_name, name, factory,
             priority=priority, source=f"plugin:{self.name}")
         self._slot_candidates.append((slot_name, name))
+
+    # ---------------- 注册：配置器的类型表 ----------------
+    def provide_format(self, format: Any) -> None:
+        """登记一个解析类型，并记为「本插件新增」，setup 失败时撤回。
+
+        参数是 :class:`albuswall.configue.Format`，与
+        :func:`albuswall.configue.register_format` 同一张表；区别只在于这里记了
+        一笔，所以 ``_rollback`` 能用 ``unregister_format`` 把读、写两半一起撤
+        掉。登记前该名字若已有行，撤销时那一行会被**放回去**，而不是被删掉。
+
+        .. code-block:: python
+
+            ctx.provide_format(Format(name="kv", reader=read_kv,
+                                      suffixes=(".kv",), writer=write_kv))
+
+        直接调 ``register_format`` 也允许（回滚不管它）——这就是「不做权限围墙」
+        的同一条边界，只是代价写在文档里。
+        """
+        from albuswall.configue import register_format, registered_formats
+
+        previous = registered_formats().get(format.name)
+        register_format(format)
+        self._registered_formats.append((format.name, previous))
+
+    def provide_converter(
+            self,
+            namespace: Any,
+            target: Any,
+            converter: Callable[[Any], Any],
+    ) -> None:
+        """登记一个转换器，并记为「本插件新增」。
+
+        与 :func:`albuswall.configue.register_converter` 同一张表（``namespace``
+        私有，所以跨库不会互相看见）。回滚时把注册前的那一行放回去：没有前一行
+        就调 ``unregister_converter``，它会把被覆写的**内置**转换器还回去，所以
+        撤掉一个 ``int`` 覆写不会让 ``int`` 字段失去转换能力。
+        """
+        from albuswall.configue import register_converter
+
+        previous = namespace.converters.get(target)
+        register_converter(namespace, target, converter)
+        self._registered_converters.append((namespace, target, previous))
+
+    def provide_factory(
+            self,
+            namespace: Any,
+            name: str,
+            factory: Callable[..., Any],
+    ) -> None:
+        """登记一个命名工厂，并记为「本插件新增」；回滚时复原注册前的那一行。"""
+        from albuswall.configue import register_factory
+
+        previous = namespace.factories.get(name)
+        register_factory(namespace, name, factory)
+        self._registered_factories.append((namespace, name, previous))
+
+    def _undo_types(self) -> None:
+        """撤销 :meth:`provide_format` 等登记的类型表行，逐类后进先出。
+
+        单独一个方法，只为了让 :meth:`_rollback` 保持「一类资源一段循环」的形
+        状：这里要拿回注册前的那一行，多一步还原，读起来比塞进主流程干净。
+        """
+        from albuswall.configue import (
+            register_converter,
+            register_factory,
+            register_format,
+            unregister_converter,
+            unregister_factory,
+            unregister_format,
+        )
+
+        while self._registered_formats:
+            name, previous = self._registered_formats.pop()
+            try:
+                unregister_format(name)
+                if previous is not None:
+                    register_format(previous)      # 复原：这一行本来就在
+            except Exception:  # noinspection PyBroadException
+                logger.exception(
+                    "plugin %r failed to withdraw format %r", self.name, name)
+
+        while self._registered_converters:
+            namespace, target, previous = self._registered_converters.pop()
+            try:
+                if previous is None:
+                    unregister_converter(namespace, target)
+                else:
+                    register_converter(namespace, target, previous)
+            except Exception:  # noinspection PyBroadException
+                logger.exception(
+                    "plugin %r failed to withdraw converter %r", self.name, target)
+
+        while self._registered_factories:
+            namespace, name, previous = self._registered_factories.pop()
+            try:
+                if previous is None:
+                    unregister_factory(namespace, name)
+                else:
+                    register_factory(namespace, name, previous)
+            except Exception:  # noinspection PyBroadException
+                logger.exception(
+                    "plugin %r failed to withdraw factory %r", self.name, name)
 
 
 def _wrap_hook(event: str, fn: SimpleHook) -> Callable[..., Any]:

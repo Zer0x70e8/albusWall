@@ -12,6 +12,9 @@
    ``SystemExit(int(exit_code))``——进程退出只认 ``SystemExit`` 这一族；
 3. 本地命令（``help`` / ``version``）排在探活**之前**：本地命令不需要实例，
    用例直接让探活爆炸，证明它压根没被调用；非本地命令才需要实例。
+5. phase 6 的输出走 ``cli.render``：默认给人看（对齐的 ``key: value`` / 表格），
+   ``--json`` 才输出 JSON；``--json`` / ``--format`` 是客户端
+   显示选项，转发给实例前会被摘掉（格式写错是用法错误 64）。
 4. ``entrypoint`` 的决策树：带参数 → 客户端，裸调用 → 主实例，已有实例 + 交互
    终端 → 降级为客户端，已有实例 + 无终端无桌面 → ``SystemExit(0)``；``--cli`` /
    ``--main`` 两个开关强制指定且不参与 CLI 的 argv（``--main`` 撞上已有实例 → 报错
@@ -33,7 +36,6 @@ from pathlib import Path
 import pytest
 
 import albuswall.cli.cli as cli
-import albuswall.cli.remote as remote
 import albuswall.infrastructure.ipc as ipc
 import albuswall.infrastructure.platform as platform
 from albuswall.core import ExitCode
@@ -49,13 +51,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
 
 #: 探活成功时的元信息（形状同 ``probe_instance`` 的返回值）。
-def _last_json(text: str) -> str:
-    """取输出里最后一段「从行首 ``{`` 开始」的 JSON 文本。"""
-    lines = text.rstrip("\n").splitlines()
-    start = max(i for i, line in enumerate(lines) if line == "{")
-    return "\n".join(lines[start:])
-
-
 ALIVE = {
     "pid": 4242,
     "endpoint": "/tmp/fake-ipc.sock",
@@ -156,7 +151,8 @@ def test_internal_help_runs_locally_and_exits(probe_forbidden, capsys):
 
     assert caught.value.code == int(ExitCode.OK) == 0
     out = capsys.readouterr().out
-    assert json.loads(_last_json(out))["commands"] == ["help", "version"]
+    assert "commands" in out
+    assert "help" in out and "version" in out
     # 命中的本地命令不走 phase 5：没有远端执行那一行
     assert "no commands registered" not in out
 
@@ -168,7 +164,19 @@ def test_internal_version_reports_both_versions(probe_forbidden, capsys):
         cli.main(["version"])
 
     assert caught.value.code == 0
-    result = json.loads(_last_json(capsys.readouterr().out))
+    out = capsys.readouterr().out
+    assert "version" in out
+    assert albuswall.__version__ in out
+
+
+def test_internal_version_json(probe_forbidden, capsys):
+    """``--json`` 是客户端显示选项：本地命令也吃，输出仍是 JSON。"""
+    import albuswall
+
+    with pytest.raises(SystemExit):
+        cli.main(["version", "--json"])
+
+    result = json.loads(capsys.readouterr().out)
     assert result["version"] == albuswall.__version__
     assert result["protocol_version"]
 
@@ -179,7 +187,7 @@ def test_internal_commands_ignore_extra_arguments(probe_forbidden, capsys):
         cli.main(["help", "x", "--x=1"])
 
     assert caught.value.code == 0
-    assert json.loads(_last_json(capsys.readouterr().out))["commands"]
+    assert "commands" in capsys.readouterr().out
 
 
 def test_internal_commands_work_without_an_instance(dead, capsys):
@@ -188,7 +196,7 @@ def test_internal_commands_work_without_an_instance(dead, capsys):
         cli.main(["version"])
 
     assert caught.value.code == 0
-    assert json.loads(_last_json(capsys.readouterr().out))["version"]
+    assert "version" in capsys.readouterr().out
 
 
 def test_unknown_command_still_needs_an_instance(dead, capsys):
@@ -208,14 +216,39 @@ def test_unknown_command_is_forwarded_to_the_instance(alive, monkeypatch, capsys
         return {"from": "instance", "args": request["args"]}
 
     monkeypatch.setattr(cli.remote, "execute", fake_execute)
-    result = cli.main(["config", "list", "--x=1", "3", "-e"])
+    result = cli.main(["config", "list", "--x=1", "3", "-e", "--json"])
 
     assert result == ExitCode.OK
     assert seen["request"] == {
         "cmd": "config", "args": ["list", 3], "kwargs": {"x": 1, "e": True},
     }
     out = capsys.readouterr().out
-    assert json.loads(_last_json(out)) == {"from": "instance", "args": ["list", 3]}
+    assert json.loads(out) == {"from": "instance", "args": ["list", 3]}
+
+
+def test_output_options_are_stripped_before_the_instance(alive, monkeypatch, capsys):
+    """``--json`` / ``--format`` 只属于客户端，不转发给实例。"""
+    seen = {}
+
+    def fake_execute(request):
+        seen["request"] = request
+        return {"ok": True}
+
+    monkeypatch.setattr(cli.remote, "execute", fake_execute)
+    cli.main(["config", "list", "a", "--format=table"])
+
+    assert seen["request"] == {
+        "cmd": "config", "args": ["list", "a"], "kwargs": {},
+    }
+    assert "ok" in capsys.readouterr().out
+
+
+def test_unknown_format_is_a_usage_error(alive, capsys):
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["config", "list", "--format=yaml"])
+
+    assert caught.value.code == int(ExitCode.USAGE_ERROR) == 64
+    assert "unknown --format" in capsys.readouterr().err
 
 
 def test_local_command_table_only_has_local_commands():
@@ -251,9 +284,16 @@ def test_emit_prints_strings_as_is(capsys):
     assert capsys.readouterr().out == "plain string\n"
 
 
-def test_emit_prints_json_for_containers(capsys):
+def test_emit_defaults_to_human_output(capsys):
+    """默认给人看：``key: value`` 对齐块，不是 JSON。"""
     cli._setup_logging()
     cli._emit({"a": [1, 2], "b": "x"})
+    assert capsys.readouterr().out == 'a: 1, 2\nb: x\n'
+
+
+def test_emit_prints_json_when_asked(capsys):
+    cli._setup_logging()
+    cli._emit({"a": [1, 2], "b": "x"}, "json")
     out = capsys.readouterr().out
     assert json.loads(out) == {"a": [1, 2], "b": "x"}
 
@@ -459,7 +499,9 @@ def test_python_dash_m_cli_flag_prints_help_without_an_instance(tmp_path, argv):
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert '"commands"' in result.stdout
+    # 默认输出给人看（``key: value`` 对齐块），JSON 要显式 ``--json``
+    assert "commands" in result.stdout
+    assert "help" in result.stdout
 
 
 def test_python_dash_m_conflicting_flags_exit_64(tmp_path):
