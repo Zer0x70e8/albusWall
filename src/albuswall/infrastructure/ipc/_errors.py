@@ -27,7 +27,7 @@ class IpcRemoteError(IpcError):
       ``internal_error`` 等）时为 ``None``，由调用方用自己的默认值
 
     ``exit_code`` 是**构造参数**而不是事后挂属性：服务端在
-    ``service/command/ipc_request_service.py`` 里把业务异常的
+    ``cli/_service.py`` 里把业务异常的
     ``exit_code`` 直接传下来，客户端在 ``_client.py`` 里同样走构造参数，
     两端签名对称。
     """
