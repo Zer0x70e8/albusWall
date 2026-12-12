@@ -13,6 +13,13 @@ Nothing else in the package joins a base to a path. The tables hold *keys*
 filesystem at all); every read and write turns a key back into a location here.
 A key that froze a base would silently re-point whenever the base moved.
 
+One thing outranks all three truths: a key listed in
+:attr:`albuswall.configue.models.DEFAULTS.file_paths` has an explicitly pinned
+location, and that location *is* the answer — see :func:`pinned_path`. It is not a
+fourth base (nothing is joined to it); it is the caller saying "this file, right
+here", which is how ``--config <file>`` keeps one identity for a file that lives
+outside the namespace's base dir.
+
 ``_full_path`` is private; the public way in is
 :func:`albuswall.configue.loader.resolve_path`, which supplies the global default
 base and keeps the non-path sources of ``Source`` working.
@@ -23,12 +30,35 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional, TYPE_CHECKING
 
+from albuswall.utils.normalize import normalize_path
+
+from .models import DEFAULTS
 from .types import ConfigFile
 
 if TYPE_CHECKING:                        # static view only; never executed
     from .models import Namespace
 
-__all__ = ["as_base_dir"]
+__all__ = ["as_base_dir", "pinned_path"]
+
+
+def pinned_path(source: Any) -> Optional[Path]:
+    """The location explicitly pinned for ``source``'s key, or ``None``.
+
+    ``source`` is compared as a **key**, i.e. through
+    :func:`albuswall.utils.normalize.normalize_path` — the same lexically
+    canonical spelling :func:`albuswall.configue.registry._file_key` stores — so
+    ``./conf.ini`` and ``conf.ini`` name the same pin. Returns the pinned path
+    resolved (``strict=False``), so ``..`` / symlinks never leave two spellings of
+    one file, and ready to hand to ``open``.
+    """
+    if not isinstance(source, (str, Path)):
+        return None
+    if not DEFAULTS.file_paths:
+        return None
+    pinned = DEFAULTS.file_paths.get(normalize_path(source))
+    if pinned is None:
+        return None
+    return Path(pinned).resolve(strict=False)
 
 
 def as_base_dir(value: Any) -> Optional[Path]:
@@ -70,10 +100,11 @@ def _full_path(
 ) -> Path:
     """Full path of one config file spelling — the package's only resolver.
 
-    The three truths above, in order. An absolute spelling is returned resolved but
-    never re-based; a relative one joins the base :func:`_base_of` ranks, and with no
-    usable base stays relative because nothing is invented here — the caller's
-    ``open`` reports its own error.
+    The three truths above, in order, unless the key is pinned
+    (:func:`pinned_path`): a pinned key has one location and no base is consulted.
+    An absolute spelling is returned resolved but never re-based; a relative one
+    joins the base :func:`_base_of` ranks, and with no usable base stays relative
+    because nothing is invented here — the caller's ``open`` reports its own error.
 
     The result is resolved (``strict=False``), so ``.`` / ``..`` collapse and the file
     a read opens is the file a write-back replaces; this is the only place a symlink
@@ -82,6 +113,9 @@ def _full_path(
     :raises TypeError: ``source`` is not a path; non-path sources have no full path
         and are handled by :func:`albuswall.configue.loader.resolve_path`.
     """
+    pinned = pinned_path(source)
+    if pinned is not None:
+        return pinned
     path = Path(source)
     if path.is_absolute():
         return path.resolve(strict=False)

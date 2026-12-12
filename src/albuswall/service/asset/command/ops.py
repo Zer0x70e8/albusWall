@@ -28,10 +28,18 @@
 原因是"先分类后写"两步之间必然有窗口（并发软删 / 恢复 / 用户在另一处操作），
 而撤销栈只能记真正发生的事 —— 记多了会撤销出幻觉，记少了会留下脏数据。
 
+线程与信号
+----------
 不做线程切换：本服务只写 DB，不碰任何"属主线程状态"（对比源域的
-``TrackingState``）。``Signal`` 也没有在这里发 —— 资产域现在没有订阅方；
-等 UI 需要"资产变了"的事件时，按源域的做法加 ``SignalDescriptor`` 并在装配层
-接线，不要在各方法里到处 emit。
+``TrackingState``）。
+
+写成功之后发一个 :attr:`assets_changed`（契约 ``cb(sender: AssetOpsService,
+*, asset_uuids: tuple[str, ...], kind: str)``）：``kind`` 取
+``favorite`` / ``trash`` / ``restore`` / ``album_add`` / ``album_remove`` /
+``album_move`` / ``purge``。载荷只含**真正发生变化**的资产 uuid（以仓储返回
+为准，不信输入），订阅方（内容网格 / 详情页 / 相册封面）据此重读。
+这样"界面自己改自己刷新"与"命令行 / IPC 改了界面没反应"的区别消失了：
+两者都只是"服务发了信号 → 界面刷新"。
 """
 
 from __future__ import annotations
@@ -42,25 +50,34 @@ from uuid import UUID
 from albuswall.dto.asset.events import (
     ClassifiedAssets,
     FavoriteResult,
+    HiddenResult,
     MembershipResult,
     MoveResult,
     PurgeReport,
     RestoreConflict,
-    RestoreConflictReason,
     RestoreResult,
-    SkipReason,
     SkippedAsset,
+    SkipReason,
     TrashResult,
 )
-from albuswall.dto.utils import to_uuid
+from albuswall.dto.utils import UUIDLike, to_uuid
+from albuswall.dto.visibility import ALLOW_ALL
 from albuswall.log import Logger, getLogger
 from albuswall.service.errors import (
     AlbumNotFound,
-    AssetNotFound,
     BatchAtomicityError,
     NotAMutableAlbum,
-    NotAVisibleAsset,
 )
+from albuswall.service.shared import (
+    Described,
+    dedupe_uuids,
+    emit_quietly,
+    ensure_mutable_album,
+    restore_conflict_uuid,
+    to_restore_conflict_reason,
+    uuid_set,
+)
+from albuswall.utils.signals import SignalDescriptor
 
 if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配顺序依赖
     from albuswall.repositories.asset import AssetRepository
@@ -68,8 +85,6 @@ if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配�
     from albuswall.service.asset.trash import TrashService
 
 __all__ = ["AssetOpsService"]
-
-_UUIDLike = UUID | str
 
 _logger: Logger = getLogger(__name__)
 
@@ -89,60 +104,13 @@ _MOVE_SKIP_REASON_MAP = {
     "not_in_source": SkipReason.ASSET_NOT_IN_SOURCE,
 }
 
-#: 恢复冲突原因 → 领域枚举（未知一律降级 ``UNKNOWN``，不让恢复整体失败）。
-_CONFLICT_REASON_MAP = {
-    "path_conflict": RestoreConflictReason.PATH_CONFLICT,
-    "unique_constraint": RestoreConflictReason.UNIQUE_CONSTRAINT,
-    "invalid_state": RestoreConflictReason.INVALID_STATE,
-}
-
-
-# ======================================================================
-# 模块内工具
-# ======================================================================
-def _dedupe(uuids: Iterable[_UUIDLike]) -> tuple[UUID, ...]:
-    """归一化为 ``UUID`` 并去重，保持首次出现顺序。
-
-    去重放在**归一化之后**：``UUID`` 对象与同一个 uuid 的字符串输入会合并，
-    否则同一资产会被写两次、在结果里出现两项。
-    """
-    return tuple(dict.fromkeys(to_uuid(u) for u in uuids))
-
-
-def _as_uuid_set(values: Iterable[Any] | None) -> set[UUID]:
-    """把仓储返回的 uuid 容器（UUID 或 str 混排）归一化为 set。"""
-    if not values:
-        return set()
-    return {to_uuid(v) for v in values}
-
-
-def _to_conflict_reason(raw: Any) -> RestoreConflictReason:
-    """把底层冲突原因（枚举 / 字符串 / None）翻译成领域枚举（永不抛）。"""
-    if isinstance(raw, RestoreConflictReason):
-        return raw
-    if raw is None:
-        return RestoreConflictReason.UNKNOWN
-    return _CONFLICT_REASON_MAP.get(str(raw), RestoreConflictReason.UNKNOWN)
-
-
-def _conflict_uuid(conflict: Any) -> Any:
-    """从底层 conflict 对象取 uuid（兼容 ``asset_uuid`` / ``uuid``）。
-
-    不认 ``asset_id``：数字 id 在 uuid 面无法表达，静默转换会把"某条冲突"
-    变成"另一条资产的冲突"，比失败危险。
-    """
-    for attr in ("asset_uuid", "uuid"):
-        value = getattr(conflict, attr, None)
-        if value is not None:
-            return value
-    raise NotImplementedError(
-        "restore 冲突项既无 asset_uuid 也无 uuid：回收站层应返回 uuid 面结果"
-        "（TrashService.restore_by_uuids）"
-    )
-
-
-class AssetOpsService:
+class AssetOpsService(Described):
     """资产写用例编排（被动服务）。"""
+
+    #: 资产变更（类属性 → ``SignalDescriptor``，lazy 且实例间共享）。
+    #: 契约：``cb(sender: AssetOpsService, *, asset_uuids: tuple[str, ...],
+    #: kind: str)``
+    assets_changed = SignalDescriptor("assets_changed")
 
     def __init__(
             self,
@@ -157,21 +125,24 @@ class AssetOpsService:
         # 预留：将来批量打标签时组合 AssetTagService，而不是抄它的仓储调用。
         self._tag_service = tag_service
 
-    def describe(self, *, verbose: bool = False) -> str:
-        base = "AssetOpsService()"
+    def _emit(self, asset_uuids: Iterable[UUIDLike], kind: str) -> None:
+        """广播 :attr:`assets_changed`；空集合不发（没有变化就没有事件）。"""
+        uuids = tuple(str(u) for u in asset_uuids)
+        if not uuids:
+            return
+        emit_quietly(self.assets_changed, self, asset_uuids=uuids, kind=kind)
+
+    def _describe_fields(self, *, verbose: bool):
         if verbose:
-            base = base[:-1] + (
-                f"asset={type(self._asset_repo).__name__}, "
-                f"view={type(self._view_repo).__name__}, "
-                f"trash={type(self._trash_service).__name__})"
-            )
-        return base
+            yield f"asset={type(self._asset_repo).__name__}"
+            yield f"view={type(self._view_repo).__name__}"
+            yield f"trash={type(self._trash_service).__name__}"
 
     # ------------------------------------------------------------------ #
     # 守卫与分类
     # ------------------------------------------------------------------ #
     def classify_assets(
-            self, asset_uuids: Iterable[_UUIDLike],
+            self, asset_uuids: Iterable[UUIDLike],
     ) -> ClassifiedAssets:
         """一次批量查出 visible / deleted / missing 三类资产。
 
@@ -180,7 +151,7 @@ class AssetOpsService:
         非原子：只是只读快照，不保证与后续写操作之间没有并发变化；写接口
         因此始终以仓储的"实际变化返回值"记账。
         """
-        uuids = _dedupe(asset_uuids)
+        uuids = dedupe_uuids(asset_uuids)
         if not uuids:
             return ClassifiedAssets()
 
@@ -216,27 +187,11 @@ class AssetOpsService:
             missing=tuple(missing),
         )
 
-    def ensure_asset_visible(self, asset_uuid: _UUIDLike) -> None:
-        """确保资产存在且可见。
-
-        Raises:
-            AssetNotFound: uuid 不存在。
-            NotAVisibleAsset: 存在但不可见（已软删 / 源已下线），``reason``
-                是底层状态字符串。
-        """
-        uuid = to_uuid(asset_uuid)
-        state = (self._view_repo.classify_by_uuids([uuid]) or {}).get(str(uuid))
-        if state is None:
-            raise AssetNotFound(uuid)
-        if str(state) not in _VISIBLE_STATES:
-            raise NotAVisibleAsset(uuid, reason=str(state))
-
-    def ensure_mutable_album(self, album_uuid: _UUIDLike) -> None:
+    def ensure_mutable_album(self, album_uuid: UUIDLike) -> None:
         """确保相册存在且不是系统 / 回收站相册。
 
-        顺序是刻意的：**先判回收站、再判系统相册、最后才判存在性**。
-        虚拟相册（All / Trash）不落 ``albums`` 表，若先查存在性会把 Trash
-        误判成 ``AlbumNotFound``，丢掉更具体的 ``reason="trash"``。
+        实现与 ``AlbumService`` **共用** ``service.shared`` 的那一份
+        （顺序：先回收站、再系统相册、最后存在性）。
 
         Raises:
             NotAMutableAlbum: 回收站相册（``reason="trash"``）或其它系统相册
@@ -246,19 +201,13 @@ class AssetOpsService:
         注意：本方法**不**检查普通相册是否可见（已软删）；那由各写接口转成
         逐项 ``skipped(TARGET_ALBUM_NOT_VISIBLE)``。
         """
-        uuid = to_uuid(album_uuid)
-        if self._view_repo.is_trash_album(uuid):
-            raise NotAMutableAlbum(uuid, reason="trash")
-        if self._view_repo.is_system_album(uuid):
-            raise NotAMutableAlbum(uuid, reason="system")
-        if not self._view_repo.album_exists(uuid):
-            raise AlbumNotFound(uuid)
+        ensure_mutable_album(self._view_repo, album_uuid)
 
-    def is_system_album(self, album_uuid: _UUIDLike) -> bool:
+    def is_system_album(self, album_uuid: UUIDLike) -> bool:
         """相册是否为系统相册（All / Trash 等虚拟相册）。"""
         return bool(self._view_repo.is_system_album(to_uuid(album_uuid)))
 
-    def is_trash_album(self, album_uuid: _UUIDLike) -> bool:
+    def is_trash_album(self, album_uuid: UUIDLike) -> bool:
         """相册是否为回收站相册。"""
         return bool(self._view_repo.is_trash_album(to_uuid(album_uuid)))
 
@@ -266,18 +215,18 @@ class AssetOpsService:
     # 核心写操作
     # ------------------------------------------------------------------ #
     def set_favorite(
-            self, asset_uuid: _UUIDLike, favorite: bool,
+            self, asset_uuid: UUIDLike, favorite: bool,
     ) -> FavoriteResult:
         """设置 / 取消资产收藏。
 
         读旧值 → 相同则**不写库** → 不同则写。返回的 ``outcome`` 区分
         ``updated``（``previous_value`` 供撤销）/ ``noop`` / ``not_found``。
 
-        前置条件：无 —— 收藏对已软删资产同样合法（回收站里也能取消收藏），
-        所以这里用 ``include_deleted=True`` 读。
+        前置条件：无 —— 收藏对已软删 / 已隐藏 / 源离线资产同样合法（写路径
+        不该被可见性挡住），所以这里用 ``ALLOW_ALL`` 读。
         """
         uuid = to_uuid(asset_uuid)
-        asset = self._view_repo.get_asset(uuid, include_deleted=True)
+        asset = self._view_repo.get_asset(uuid, visibility=ALLOW_ALL)
         if asset is None:
             return FavoriteResult(asset_uuid=uuid, outcome="not_found")
 
@@ -290,13 +239,49 @@ class AssetOpsService:
             )
 
         self._asset_repo.set_favorite(uuid, bool(favorite))
+        self._emit((uuid,), "favorite")
         return FavoriteResult(
             asset_uuid=uuid,
             outcome="updated",
             previous_value=current,
         )
 
-    def trash(self, asset_uuids: Iterable[_UUIDLike]) -> TrashResult:
+    def set_hidden(
+            self, asset_uuids: Iterable[UUIDLike], hidden: bool = True,
+    ) -> HiddenResult:
+        """批量设置 / 取消「用户主动隐藏」。
+
+        隐藏与软删的分工（这两个动作都让资产"看不见"，但语义不同）：
+
+        * **软删**（``trash``）：进回收站，有保留期，最终会被物理清掉；
+        * **隐藏**（本方法）：**不删、不进回收站**，只是从默认读路径里消失，
+          随时 ``unhide`` 回来，数据与文件一行没动。
+
+        口径：只返回**真的变了**的 uuid（幂等 —— 重复隐藏同一张不算变更），
+        与 ``trash`` / ``restore`` 的返回契约一致，撤销栈可以直接用。
+
+        前置条件：无 —— 资产可以处于任何状态（软删 / 离线）而被隐藏；
+        不存在的 uuid 归进 ``missing``。
+        """
+        uuids = dedupe_uuids(asset_uuids)
+        if not uuids:
+            return HiddenResult()
+
+        changed = {to_uuid(u) for u in
+                   self._asset_repo.set_hidden_by_uuids(uuids, bool(hidden))}
+        missing = tuple(u for u in uuids if u not in changed
+                        and self._view_repo.get_asset(
+                            u, visibility=ALLOW_ALL) is None)
+        self._emit(changed, "hidden" if hidden else "unhidden")
+        return HiddenResult(
+            hidden=bool(hidden),
+            changed=tuple(sorted(changed, key=str)),
+            unchanged=tuple(
+                u for u in uuids if u not in changed and u not in missing),
+            missing=missing,
+        )
+
+    def trash(self, asset_uuids: Iterable[UUIDLike]) -> TrashResult:
         """批量软删资产到回收站。
 
         三列**互斥**：
@@ -309,52 +294,55 @@ class AssetOpsService:
         软删**不**清缩略图（回收站预览要用），文件与 DB 列的清理在
         ``TrashService`` 的保留期到期清理 / 清空回收站里发生。
         """
-        uuids = _dedupe(asset_uuids)
+        uuids = dedupe_uuids(asset_uuids)
         if not uuids:
             return TrashResult()
 
         classified = self.classify_assets(uuids)
         changed: set[UUID] = set()
         if classified.visible:
-            changed = _as_uuid_set(
+            changed = uuid_set(
                 self._asset_repo.soft_delete_by_uuids(classified.visible)
             )
 
+        self._emit(changed, "trash")
         return TrashResult(
             changed=tuple(u for u in classified.visible if u in changed),
             already_deleted=classified.deleted,
             missing=classified.missing,
         )
 
-    def restore(self, asset_uuids: Iterable[_UUIDLike]) -> RestoreResult:
+    def restore(self, asset_uuids: Iterable[UUIDLike]) -> RestoreResult:
         """从回收站恢复一批资产。
 
         冲突（唯一索引 ``idx_assets_source_file_path_active``）走结果而不抛
         异常；**逐条处理，不整批回滚** —— 一条冲突不影响其它条恢复成功。
         """
-        uuids = _dedupe(asset_uuids)
+        uuids = dedupe_uuids(asset_uuids)
         if not uuids:
             return RestoreResult()
 
         outcome = self._trash_service.restore_by_uuids(uuids)
         conflicts = tuple(
             RestoreConflict(
-                asset_uuid=to_uuid(_conflict_uuid(c)),
-                reason=_to_conflict_reason(getattr(c, "reason", None)),
+                asset_uuid=to_uuid(restore_conflict_uuid(c)),
+                reason=to_restore_conflict_reason(getattr(c, "reason", None)),
                 detail=getattr(c, "detail", None),
             )
             for c in (getattr(outcome, "conflicts", None) or ())
         )
+        restored = dedupe_uuids(getattr(outcome, "restored", None) or ())
+        self._emit(restored, "restore")
         return RestoreResult(
-            restored=_dedupe(getattr(outcome, "restored", None) or ()),
-            not_found=_dedupe(getattr(outcome, "not_found", None) or ()),
+            restored=restored,
+            not_found=dedupe_uuids(getattr(outcome, "not_found", None) or ()),
             conflicts=conflicts,
         )
 
     def add_to_album(
             self,
-            album_uuid: _UUIDLike,
-            asset_uuids: Iterable[_UUIDLike],
+            album_uuid: UUIDLike,
+            asset_uuids: Iterable[UUIDLike],
     ) -> MembershipResult:
         """把一批资产加入目标相册（只加不删）。
 
@@ -368,7 +356,7 @@ class AssetOpsService:
         目标相册**不可见**（已软删）时不抛，全部
         ``skipped(TARGET_ALBUM_NOT_VISIBLE)``。
         """
-        uuids = _dedupe(asset_uuids)
+        uuids = dedupe_uuids(asset_uuids)
         if not uuids:
             return MembershipResult()
 
@@ -395,8 +383,10 @@ class AssetOpsService:
         if to_add:
             # 批量版：仓储返回"真正新增"的 uuid 集合（``rowcount`` 反推不出是
             # 哪一个）。单条 ``add_to_album`` 只服务"一条资产"的调用点。
-            added = _as_uuid_set(self._asset_repo.add_many_to_album(album, to_add))
+            added = uuid_set(self._asset_repo.add_many_to_album(album, to_add))
 
+        self._emit(
+            (u for u in to_add if u in added), "album_add")
         return MembershipResult(
             added=tuple(u for u in to_add if u in added),
             existing=tuple(u for u in classified.visible if u in existing),
@@ -405,8 +395,8 @@ class AssetOpsService:
 
     def remove_from_album(
             self,
-            album_uuid: _UUIDLike,
-            asset_uuids: Iterable[_UUIDLike],
+            album_uuid: UUIDLike,
+            asset_uuids: Iterable[UUIDLike],
     ) -> MembershipResult:
         """把一批资产从目标相册移除（只删不加）。
 
@@ -419,7 +409,7 @@ class AssetOpsService:
         Raises:
             AlbumNotFound / NotAMutableAlbum: 同 :meth:`add_to_album`。
         """
-        uuids = _dedupe(asset_uuids)
+        uuids = dedupe_uuids(asset_uuids)
         if not uuids:
             return MembershipResult()
 
@@ -450,10 +440,12 @@ class AssetOpsService:
 
         removed: set[UUID] = set()
         if to_remove:
-            removed = _as_uuid_set(
+            removed = uuid_set(
                 self._asset_repo.remove_many_from_album(album, to_remove)
             )
 
+        self._emit(
+            (u for u in to_remove if u in removed), "album_remove")
         return MembershipResult(
             removed=tuple(u for u in to_remove if u in removed),
             not_present=tuple(not_present),
@@ -464,9 +456,9 @@ class AssetOpsService:
 
     def move_between_albums(
             self,
-            src_album_uuid: _UUIDLike,
-            dst_album_uuid: _UUIDLike,
-            asset_uuids: Iterable[_UUIDLike],
+            src_album_uuid: UUIDLike,
+            dst_album_uuid: UUIDLike,
+            asset_uuids: Iterable[UUIDLike],
     ) -> MoveResult:
         """把一批资产从源相册移动到目标相册（**真原子**）。
 
@@ -485,7 +477,7 @@ class AssetOpsService:
             BatchAtomicityError: 仓储事务失败，**整批已回滚**（``cause`` 保留
                 原始异常）。
         """
-        uuids = _dedupe(asset_uuids)
+        uuids = dedupe_uuids(asset_uuids)
         if not uuids:
             return MoveResult()
 
@@ -514,9 +506,11 @@ class AssetOpsService:
             )
             for item in (getattr(outcome, "skipped", None) or ())
         )
+        moved = dedupe_uuids(getattr(outcome, "moved", None) or ())
+        self._emit(moved, "album_move")
         return MoveResult(
-            moved=_dedupe(getattr(outcome, "moved", None) or ()),
-            already_in_target=_dedupe(
+            moved=moved,
+            already_in_target=dedupe_uuids(
                 getattr(outcome, "already_in_target", None) or (),
             ),
             skipped=skipped,
@@ -524,8 +518,8 @@ class AssetOpsService:
 
     def copy_into_album(
             self,
-            album_uuid: _UUIDLike,
-            asset_uuids: Iterable[_UUIDLike],
+            album_uuid: UUIDLike,
+            asset_uuids: Iterable[UUIDLike],
     ) -> MembershipResult:
         """把一批资产复制到目标相册。
 
@@ -548,13 +542,15 @@ class AssetOpsService:
         关闭等 ``sqlite3.ProgrammingError``）按设计穿透。
         """
         report = self._trash_service.empty_trash()
+        purged = dedupe_uuids(getattr(report, "purged", None) or ())
+        self._emit(purged, "purge")
         return PurgeReport(
-            purged=_dedupe(getattr(report, "purged", None) or ()),
+            purged=purged,
             thumb_failures=tuple(
                 getattr(report, "thumb_failures", None) or (),
             ),
             requested=int(getattr(report, "requested", 0) or 0),
-            skipped=_dedupe(getattr(report, "skipped", None) or ()),
+            skipped=dedupe_uuids(getattr(report, "skipped", None) or ()),
             completed=bool(getattr(report, "completed", True)),
             error=getattr(report, "error", None),
             count_after=int(getattr(report, "count_after", 0) or 0),

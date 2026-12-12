@@ -34,8 +34,9 @@ from typing import TYPE_CHECKING, Optional, Sequence
 from uuid import UUID
 
 from albuswall.dto.tag.query import TagAlias
-from albuswall.dto.utils import normalize_tag_name, to_uuid
+from albuswall.dto.utils import UUIDLike, normalize_tag_name, to_uuid
 from albuswall.log import Logger, getLogger
+from albuswall.service.shared import Described
 
 from .errors import TagError, TagNotFound, TagParentNotFound
 
@@ -43,8 +44,6 @@ if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配�
     from albuswall.repositories.tag import TagRepository
 
 __all__ = ["AliasService", "AliasCycle"]
-
-_UUIDLike = UUID | str
 
 _logger: Logger = getLogger(__name__)
 
@@ -67,7 +66,7 @@ class AliasCycle(TagError):
         self.target_uuid = target_uuid
 
 
-class AliasService:
+class AliasService(Described):
     """别名编排（被动服务：无后台行为、无信号）。
 
     线程语义：纯 DB 读写，不做线程切换；调用方（UI 写路径 / 命令层）自己
@@ -77,11 +76,9 @@ class AliasService:
     def __init__(self, repo: "TagRepository") -> None:
         self._repo = repo
 
-    def describe(self, *, verbose: bool = False) -> str:
-        base = "AliasService()"
+    def _describe_fields(self, *, verbose: bool):
         if verbose:
-            base = base[:-1] + f"repo={type(self._repo).__name__})"
-        return base
+            yield f"repo={type(self._repo).__name__}"
 
     # ---------------------------------------------------------------- #
     # 读
@@ -91,20 +88,20 @@ class AliasService:
         return self._repo.list_aliases()
 
     def list_of_parent(
-            self, parent_uuid: Optional[_UUIDLike] = None,
+            self, parent_uuid: Optional[UUIDLike] = None,
     ) -> list[TagAlias]:
         """某层下的别名；``parent_uuid=None`` 表示根层。"""
         if parent_uuid is None:
             return self._repo.list_root_aliases()
         return self._repo.list_aliases(parent_uuid)
 
-    def get(self, alias_uuid: _UUIDLike) -> TagAlias:
+    def get(self, alias_uuid: UUIDLike) -> TagAlias:
         alias = self._repo.get_alias(alias_uuid)
         if alias is None:
             raise TagNotFound(str(alias_uuid))
         return alias
 
-    def resolve(self, alias_uuid: _UUIDLike) -> UUID:
+    def resolve(self, alias_uuid: UUIDLike) -> UUID:
         """把别名解析成规范标签 uuid。
 
         仓储层的 ``JOIN tags AS tgt`` 已保证目标存在于 ``tags``，所以这里
@@ -119,8 +116,8 @@ class AliasService:
     def create(
             self,
             name: str,
-            target_uuid: _UUIDLike,
-            parent_uuid: Optional[_UUIDLike] = None,
+            target_uuid: UUIDLike,
+            parent_uuid: Optional[UUIDLike] = None,
     ) -> UUID:
         """创建别名。
 
@@ -163,7 +160,7 @@ class AliasService:
             )
         return new_uuid
 
-    def delete(self, alias_uuid: _UUIDLike) -> bool:
+    def delete(self, alias_uuid: UUIDLike) -> bool:
         """删别名；返回是否真的删掉（不存在返回 False，幂等）。"""
         return self._repo.delete_alias(alias_uuid)
 

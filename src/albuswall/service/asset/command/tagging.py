@@ -13,22 +13,29 @@
 过滤标签，把 0 行翻译成结构化结果（``added`` / ``existing`` / ``skipped_uuids``），
 让撤销栈与 UI 都能如实记账。
 
-资产存在性走 ``ViewRepository.get_asset(include_deleted=False)``（仓储层没有
+资产存在性走 ``ViewRepository.get_asset()`` 的默认口径（仓储层没有
 ``exists`` 方法，而"可见性"本来就是 view 侧的口径）；标签存在性走
 ``TagRepository.exists``（默认过滤软删）。
+
+信号
+----
+绑定真的变了才发 :attr:`tags_changed`（契约 ``cb(sender: AssetTagService, *,
+asset_uuid: str, kind: str)``，``kind`` 取 ``added`` / ``removed``）：标签栏与
+内容网格据此重读。没变（``added == 0`` / ``removed == 0``）不发 —— 幂等调用
+不该制造刷新；``set`` 由内部的 ``add`` / ``remove`` 各自广播，不额外补一发。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
-from uuid import UUID
 
-from albuswall.dto.album import Asset
 from albuswall.dto.tag.query import Tag
-from albuswall.log import Logger, getLogger
+from albuswall.dto.utils import UUIDLike
 from albuswall.repositories.utils.types import UuidKeyed
 from albuswall.service.errors import AssetNotFound, AssetOpsError
+from albuswall.service.shared import Described, emit_quietly
+from albuswall.utils.signals import SignalDescriptor
 
 if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配顺序依赖
     from albuswall.repositories.asset import AssetRepository
@@ -42,10 +49,6 @@ __all__ = [
     "SetTagsResult",
 ]
 
-_UUIDLike = UUID | str
-
-_logger: Logger = getLogger(__name__)
-
 #: 服务层异常基类的别名。``AssetNotFound`` 是 ``AssetOpsError`` 的子类，
 #: 因此 ``except AssetTagError`` 能同时捕获两者（与 AssetOpsService 共用一份
 #: 定义，见 ``service/errors.py``）。
@@ -58,7 +61,7 @@ class AddTagsResult:
 
     added: int
     existing: int  # 已存在绑定（幂等跳过）
-    skipped_uuids: tuple[_UUIDLike, ...]  # 不存在或软删的标签
+    skipped_uuids: tuple[UUIDLike, ...]  # 不存在或软删的标签
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,16 +71,20 @@ class SetTagsResult:
     added: int
     removed: int
     existing: int
-    skipped_uuids: tuple[_UUIDLike, ...]
+    skipped_uuids: tuple[UUIDLike, ...]
 
 
-class AssetTagService:
+class AssetTagService(Described):
     """资产 × 标签的绑定编排（被动服务：只写 ``asset_tags``，不启动任何后台行为）。
 
     线程语义：本服务不做线程切换 —— 它只写 ``asset_tags``，而资产/标签的
     可见性判定是纯读；没有"属主线程状态"需要保护（对比 ``TrackingState``）。
     需要跨线程安全的调用方直接调用即可。
     """
+
+    #: 资产↔标签绑定变更（``SignalDescriptor``：lazy 且实例间共享）。
+    #: 契约：``cb(sender: AssetTagService, *, asset_uuid: str, kind: str)``
+    tags_changed = SignalDescriptor("tags_changed")
 
     def __init__(
             self,
@@ -89,23 +96,25 @@ class AssetTagService:
         self._tag = tag_repo
         self._view = view_repo
 
-    def describe(self, *, verbose: bool = False) -> str:
-        base = "AssetTagService()"
+    def _emit(self, asset_uuid: object, kind: str, changed: int) -> None:
+        """绑定真的变了才广播 :attr:`tags_changed`。"""
+        if changed <= 0:
+            return
+        emit_quietly(self.tags_changed, self, asset_uuid=str(asset_uuid), kind=kind)
+
+    def _describe_fields(self, *, verbose: bool):
         if verbose:
-            base = base[:-1] + (
-                f"asset={type(self._asset).__name__}, "
-                f"tag={type(self._tag).__name__}, "
-                f"view={type(self._view).__name__})"
-            )
-        return base
+            yield f"asset={type(self._asset).__name__}"
+            yield f"tag={type(self._tag).__name__}"
+            yield f"view={type(self._view).__name__}"
 
     # ---------------------------------------------------------------- #
     # 写
     # ---------------------------------------------------------------- #
     def add(
             self,
-            asset_uuid: _UUIDLike,
-            tag_uuids: Sequence[_UUIDLike],
+            asset_uuid: UUIDLike,
+            tag_uuids: Sequence[UUIDLike],
     ) -> AddTagsResult:
         """给资产打标签。
 
@@ -114,12 +123,12 @@ class AssetTagService:
 
         返回：实际新增 / 已存在 / 被跳过的数量与 uuid。
         """
-        if self._view.get_asset(asset_uuid, include_deleted=False) is None:
+        if self._view.get_asset(asset_uuid) is None:
             raise AssetNotFound(str(asset_uuid))
 
         unique = list(dict.fromkeys(tag_uuids))
-        valid: list[_UUIDLike] = []
-        skipped: list[_UUIDLike] = []
+        valid: list[UUIDLike] = []
+        skipped: list[UUIDLike] = []
         for u in unique:
             if self._tag.exists(u):
                 valid.append(u)
@@ -132,6 +141,7 @@ class AssetTagService:
             )
 
         added = self._asset.add_tags_to_asset(asset_uuid, valid)
+        self._emit(asset_uuid, "added", added)
         return AddTagsResult(
             added=added,
             existing=len(valid) - added,
@@ -140,23 +150,25 @@ class AssetTagService:
 
     def remove(
             self,
-            asset_uuid: _UUIDLike,
-            tag_uuids: Sequence[_UUIDLike],
+            asset_uuid: UUIDLike,
+            tag_uuids: Sequence[UUIDLike],
     ) -> int:
         """移除绑定；软删标签的绑定保留（与 repo 语义一致）。"""
-        return self._asset.remove_tags_from_asset(asset_uuid, tag_uuids)
+        removed = self._asset.remove_tags_from_asset(asset_uuid, tag_uuids)
+        self._emit(asset_uuid, "removed", removed)
+        return removed
 
     def set(
             self,
-            asset_uuid: _UUIDLike,
-            tag_uuids: Sequence[_UUIDLike],
+            asset_uuid: UUIDLike,
+            tag_uuids: Sequence[UUIDLike],
     ) -> SetTagsResult:
         """全量设置：按当前绑定 diff 出新增和移除。
 
         非原子（add / remove 各自带事务），但整体**幂等**：中途失败后重试会
         收敛到目标状态。
         """
-        if self._view.get_asset(asset_uuid, include_deleted=False) is None:
+        if self._view.get_asset(asset_uuid) is None:
             raise AssetNotFound(str(asset_uuid))
 
         # repo 返回 UUID；UI 传来的可能是 str。统一成 canonical str 再 diff。
@@ -173,6 +185,8 @@ class AssetTagService:
         )
         removed = self.remove(asset_uuid, to_remove) if to_remove else 0
 
+        # 不额外发 ``set``：``add`` / ``remove`` 已经各自广播过真正变化的条数，
+        # 再发一次只会让订阅方连刷三遍同一件事。
         return SetTagsResult(
             added=add_result.added,
             removed=removed,
@@ -183,30 +197,16 @@ class AssetTagService:
     # ---------------------------------------------------------------- #
     # 读（转发，方便 presenter 只注一个 service）
     # ---------------------------------------------------------------- #
-    def list_of_asset(self, asset_uuid: _UUIDLike) -> list[Tag]:
+    def list_of_asset(self, asset_uuid: UUIDLike) -> list[Tag]:
         """资产挂了哪些标签（不含软删标签）。"""
         return self._tag.get_tags_of_asset(asset_uuid)
 
-    def count_for_tag(self, tag_uuid: _UUIDLike) -> int:
+    def count_for_tag(self, tag_uuid: UUIDLike) -> int:
         """某个标签下有多少资产。"""
         return self._tag.count_assets(tag_uuid)
 
     def count_for_tags(
-            self, tag_uuids: Sequence[_UUIDLike],
+            self, tag_uuids: Sequence[UUIDLike],
     ) -> UuidKeyed[int]:
         """批量版（一次查询，避免 N+1）。"""
         return self._tag.count_assets_bulk(tag_uuids)
-
-    def list_assets_of_tag(
-            self,
-            tag_uuid: _UUIDLike,
-            offset: int = 0,
-            limit: int = 100,
-    ) -> list[Asset]:
-        """标签下的资产列表（分页）。
-
-        注意：这里返回的是资产 DTO，**不**广播 ``ViewService.assets_viewed``
-        —— 缩略图的按需请求由 UI 侧在读 ``ViewService`` 时触发；标签页如果
-        需要缩略图，会在拿到资产后自己调 ``ThumbnailService.request_bulk``。
-        """
-        return self._tag.list_assets(tag_uuid, offset, limit)

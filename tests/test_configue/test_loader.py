@@ -27,6 +27,7 @@ from albuswall.configue import (
     FileAlreadyRegisteredError,
     Include,
     Origin,
+    MAIN_FILE,
     Raw,
     base_dir_of,
     configclass,
@@ -51,6 +52,9 @@ from albuswall.configue import (
     resolve_path,
     resolve_source,
     set_base_dir,
+    set_file_path,
+    clear_file_path,
+    file_path_of,
 )
 
 
@@ -1168,6 +1172,74 @@ def test_unusable_base_dir_error_comes_from_path():
     """Neither base_dir usable: nothing is defaulted, ``Path()`` raises through."""
     with pytest.raises(TypeError):
         set_base_dir(object())
+
+
+# ---------------------------------------------------------------------------
+# set_file_path: a key pinned to an explicit location
+# ---------------------------------------------------------------------------
+
+def test_set_file_path_outranks_both_bases(tmp_path):
+    """A pin is a location, not a base: no base is consulted, none is joined."""
+    pinned = tmp_path / "elsewhere" / "config.ini"
+    base = tmp_path / "base"
+
+    assert set_file_path(MAIN_FILE, pinned) == pinned
+    assert resolve_path(MAIN_FILE, new_namespace(base_dir=base)) == pinned
+    assert resolve_path(MAIN_FILE, new_namespace(), tmp_path / "default") == pinned
+
+
+def test_a_pin_is_keyed_by_the_normalized_spelling(tmp_path):
+    """``./config.ini`` and ``config.ini`` are one key, so one pin answers both."""
+    pinned = tmp_path / "pinned.ini"
+    set_file_path(f"./{MAIN_FILE}", pinned)
+
+    assert resolve_path(MAIN_FILE, new_namespace(base_dir=tmp_path)) == pinned
+    assert file_path_of(MAIN_FILE) == pinned
+
+
+def test_a_relative_pin_is_made_absolute_against_the_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "here.ini").write_text("[s]\n", encoding="utf-8")
+
+    assert set_file_path(MAIN_FILE, "here.ini") == (tmp_path / "here.ini").resolve()
+
+
+def test_a_blank_pin_is_rejected():
+    with pytest.raises(ValueError, match="blank path"):
+        set_file_path(MAIN_FILE, "   ")
+
+
+def test_clear_file_path_puts_the_key_back_on_its_base(tmp_path):
+    set_file_path(MAIN_FILE, tmp_path / "pinned.ini")
+
+    clear_file_path(MAIN_FILE)
+
+    assert file_path_of(MAIN_FILE) is None
+    assert resolve_path(MAIN_FILE, new_namespace(base_dir=tmp_path)) == (
+        tmp_path / MAIN_FILE)
+
+
+def test_clearing_an_unpinned_key_is_a_no_op(tmp_path):
+    clear_file_path(MAIN_FILE)
+
+    assert resolve_path(MAIN_FILE, new_namespace(base_dir=tmp_path)) == (
+        tmp_path / MAIN_FILE)
+
+
+def test_the_pinned_file_is_the_one_read_and_written(tmp_path):
+    """Read and write-back agree: both go through the resolver, so both hit the pin."""
+    pinned = tmp_path / "pinned.ini"
+    pinned.write_text("[s]\na = from-pin\n", encoding="utf-8")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / MAIN_FILE).write_text("[s]\na = from-base\n", encoding="utf-8")
+
+    namespace = new_namespace(base_dir=base)
+    register_file(namespace, MAIN_FILE)
+    set_file_path(MAIN_FILE, pinned)
+
+    assert load_ini(namespace, MAIN_FILE, force_file=True) == 1
+    assert get_value(namespace, MAIN_FILE, ("s", "a")) == "from-pin"
 
 
 # ===========================================================================

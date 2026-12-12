@@ -11,7 +11,8 @@ PATH_ALIASES = {
     "sql": "sql",                                  # 文件夹
     "i18n": "i18n",                                # 文件夹：翻译文件 (.ts/.qm)
     "qss": "themes/default/main_window.qss",       # 文件
-    "schema": "sql/media_library_schema.sql",       # 文件
+    "schema": "sql/media_library_schema.sql",       # 文件：主库（用户数据）建表脚本
+    "cache_schema": "sql/cache_schema.sql",         # 文件：缓存库（派生数据）建表脚本
     "app_icon": "icons/albuswall.svg",              # 文件：应用图标(窗口/桌面集成)
     "shortcuts": "config/shortcuts.ini",            # 文件：默认快捷键绑定表
     "default_config": "config/conf.ini",            # 文件：随包默认主配置（首次启动复制）

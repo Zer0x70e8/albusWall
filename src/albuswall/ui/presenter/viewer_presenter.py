@@ -43,8 +43,8 @@ from albuswall.configue.bootstrap import (
     VIEWER_KEY_DEFAULTS,
     VIEWER_SECTION,
 )
+from albuswall.dto.visibility import VISIBLE, AssetVisibility
 from albuswall.log import getLogger
-from albuswall.service.view.service import SCOPE_DELETED
 from albuswall.ui.model import NavigationModel
 
 from ..keymap import (
@@ -293,13 +293,19 @@ class ViewerContext:
     Attributes:
         album_uuid: 当前所在相册的 uuid（物理 / 虚拟均可）。
         current_asset_uuid: 要展示资产的 uuid。
-        include_deleted: 是否连同软删资产一起查询（回收站场景）。
-            ``open()`` 内部会与 ``ViewService.get_scope`` 取或。
+        include_deleted: 是否放行回收站那批（回收站场景）。
+            ``open()`` 内部会与 ``ViewService.get_scope`` 取或，最终翻译成
+            一个 :class:`~albuswall.dto.visibility.AssetVisibility`
+            （:meth:`visibility`），下游只认那个对象。
     """
 
     album_uuid: Any
     current_asset_uuid: str
     include_deleted: bool = False
+
+    def visibility(self) -> AssetVisibility:
+        """本上下文的基础可见性口径（``include_deleted`` 的唯一翻译点）。"""
+        return AssetVisibility.TRASH if self.include_deleted else VISIBLE
 
 
 class ViewerPresenter(Presenter):
@@ -366,15 +372,13 @@ class ViewerPresenter(Presenter):
         d.multiple_choice_requested.connect(self._on_edit_requested)
         # 相册归属：弹层要数据时现推（相册随时可能新建 / 改名），选中即搬
         d.album_picker_open_requested.connect(self.refresh_album_choices)
-        d.album_move_requested.connect(self.move_current_to_album)
+        d.album_membership_requested.connect(self.apply_album_membership)
 
         if self._loader is not None:
             self._loader.full_loaded.connect(self._on_full_loaded)
             self._loader.thumb_loaded.connect(self._on_thumb_loaded)
             self._loader.load_failed.connect(self._on_load_failed)
-        if self._thumb_service is not None:
-            self._thumb_service.thumbnail_ready.connect(
-                self._on_thumbnail_ready)
+        self._bind_backend()
 
         self.reload_shortcuts()
 
@@ -391,12 +395,73 @@ class ViewerPresenter(Presenter):
                     signal.disconnect(slot)
                 except (RuntimeError, TypeError):
                     pass
-        if self._thumb_service is not None:
-            try:
-                self._thumb_service.thumbnail_ready.disconnect(
-                    self._on_thumbnail_ready)
-            except (RuntimeError, TypeError):
-                pass
+
+    # ------------------------------------------------------------------ #
+    # 服务信号（UI 状态同步）
+    # ------------------------------------------------------------------ #
+    def _bind_backend(self) -> None:
+        """订阅缩略图就绪与资产写操作（缺服务时静默降级）。
+
+        * ``ThumbnailService.thumbnail_ready`` —— **工作线程**发射，直连等于
+          在 worker 线程里动导航条模型；这里统一排队回主线程；
+        * ``AssetOpsService.assets_changed`` —— 详情页打开期间别处（网格 /
+          命令行 / 回收站）改了这张资产：重读一遍元信息与状态，不切图、
+          不打断翻页；
+        * ``SourceService.source_deleted`` / ``SourceTrashService.sources_changed``
+          —— 源被删 / 恢复 / 硬清，旗下资产整批进出现（可见性是"资产自己没删
+          且源没删"，见 ``repositories/utils/visibility``）。正在看的那张如果
+          就此消失，跟着翻页或收起详情页，别停在一张已经不存在的图上。
+        """
+        self.subscribe(
+            self._thumb_service, "thumbnail_ready",
+            self._on_thumbnail_ready, queued=True)
+        self.subscribe(
+            self._asset_ops, "assets_changed",
+            self._on_backend_assets_changed, queued=True)
+        for name, service in (
+                ("source_deleted", "source_service"),
+                ("sources_changed", "source_trash_service"),
+        ):
+            self.subscribe(
+                self.service(service), name,
+                self._on_backend_sources_changed, queued=True)
+
+    def _on_backend_assets_changed(self, **kwargs: Any) -> None:
+        """资产写操作落库：命中当前展示项就追平数据面。"""
+        asset_uuids = {str(u) for u in (kwargs.get("asset_uuids") or ())}
+        current = self.current_asset_uuid
+        if current is None or str(current) not in asset_uuids:
+            return
+        logger.debug(
+            "viewer presenter: current asset %s changed (%s) -> refresh",
+            current, kwargs.get("kind"))
+        self.refresh()
+
+    def _on_backend_sources_changed(self, **kwargs: Any) -> None:
+        """源变了：当前展示项还在不在？
+
+        * 还在 —— 追平数据面即可（源改名之类不影响这张图）；
+        * 不在了 —— 当成「这张图被删掉」处理：翻到邻居，没有邻居就收起
+          详情页（与 :meth:`_on_trash_requested` 的收尾一致，语义都是
+          "你正在看的东西不在当前集合里了"）。
+        """
+        if self._ctx is None or self._view_service is None:
+            # 没有读服务就判断不了"还在不在"：宁可不动，也不误收起详情页。
+            return
+        asset_uuid = str(self._ctx.current_asset_uuid)
+        visibility = self._resolve_visibility(self._ctx)
+        if self._load_asset(asset_uuid, visibility) is not None:
+            self.refresh()
+            return
+
+        neighbour = self._next_uuid or self._prev_uuid
+        logger.debug(
+            "viewer presenter: asset %s vanished with its source (%s); "
+            "next=%s", asset_uuid, kwargs.get("kind"), neighbour)
+        if neighbour:
+            self.navigate(neighbour)
+        else:
+            self._detail.close_requested.emit()
 
     # ------------------------------------------------------------------ #
     # 键位（``[viewer]`` → QShortcut）
@@ -477,11 +542,11 @@ class ViewerPresenter(Presenter):
     def open(self, ctx: ViewerContext) -> bool:
         """进入详情页并展示 ``ctx`` 指定的资产，返回是否同步命中图片缓存。"""
         self._ctx = ctx
-        include_deleted = self._resolve_include_deleted(ctx)
+        visibility = self._resolve_visibility(ctx)
         asset_uuid = str(ctx.current_asset_uuid)
         logger.trace(
-            "flow: viewer.open album=%s asset=%s (include_deleted=%s)",
-            ctx.album_uuid, asset_uuid, include_deleted)
+            "flow: viewer.open album=%s asset=%s (visibility=%s)",
+            ctx.album_uuid, asset_uuid, visibility.describe())
         # 打开 / 翻页都走这里：先广播「当前资产」，让标签栏等跟随切换
         self.asset_changed.emit(asset_uuid)
 
@@ -489,32 +554,32 @@ class ViewerPresenter(Presenter):
             ctx.album_uuid, asset_uuid)
         self._prev_uuid, self._next_uuid = prev_uuid, next_uuid
 
-        asset = self._load_asset(asset_uuid, include_deleted)
-        full_path = self._load_full_path(asset_uuid, include_deleted)
+        asset = self._load_asset(asset_uuid, visibility)
+        full_path = self._load_full_path(asset_uuid, visibility)
 
         self._push_metadata(asset)
         self._push_states(asset)
         self._detail.show_information(False)
         self._push_navigation(ctx.album_uuid, asset_uuid)
-        self._push_album_name(ctx.album_uuid)
+        self._push_album_names()
 
         loaded_sync = self._load_full_image(full_path)
-        self._prefetch_neighbours(prev_uuid, next_uuid, include_deleted)
+        self._prefetch_neighbours(prev_uuid, next_uuid, visibility)
         return loaded_sync
 
     def refresh(self, *, reload_image: bool = False) -> None:
         """不切换资产，把当前资产的数据面从服务层重新拉一遍。"""
         if self._ctx is None:
             return
-        include_deleted = self._resolve_include_deleted(self._ctx)
+        visibility = self._resolve_visibility(self._ctx)
         asset_uuid = str(self._ctx.current_asset_uuid)
 
-        asset = self._load_asset(asset_uuid, include_deleted)
+        asset = self._load_asset(asset_uuid, visibility)
         self._push_metadata(asset)
         self._push_states(asset)
         if reload_image:
             self._load_full_image(
-                self._load_full_path(asset_uuid, include_deleted))
+                self._load_full_path(asset_uuid, visibility))
 
     def navigate(self, asset_uuid: str) -> bool:
         """在当前相册内切换到指定资产。
@@ -669,10 +734,10 @@ class ViewerPresenter(Presenter):
     # 相册归属（整理态「相册」按钮 / ``a`` 键）
     # ------------------------------------------------------------------ #
     def album_choices(self) -> list[tuple[str, str]]:
-        """可以搬进去的相册：``[(标识, 标题)]``。
+        """可以勾选的相册：``[(标识, 标题)]``。
 
         只列**可写**的物理相册：虚拟相册（全部 / 回收站 / 系统相册）由
-        :meth:`ViewService.get_scope` 判定，搬进去会被服务层的守卫拒绝，
+        :meth:`ViewService.get_scope` 判定，写进去会被服务层的守卫拒绝，
         所以干脆不展示。
         """
         if self._view_service is None:
@@ -688,7 +753,7 @@ class ViewerPresenter(Presenter):
             text = str(album_uuid)
             try:
                 if self._view_service.get_scope(album_uuid) is not None:
-                    continue          # 虚拟 / 系统相册：不是合法的搬入目标
+                    continue          # 虚拟 / 系统相册：不是合法的写入目标
                 album = self._view_service.get_album(album_uuid)
             except Exception:  # noqa: BLE001 - 单条坏了不毁整个列表
                 logger.exception(
@@ -698,101 +763,189 @@ class ViewerPresenter(Presenter):
             out.append((text, title))
         return out
 
+    def album_membership(self) -> list[str]:
+        """当前资产**已经属于**的相册标识（服务层反向查询）。
+
+        ``album_assets`` 是多对多表，所以这里是一组而不是一个；
+        ``ViewService.list_asset_album_uuids`` 只返回物理相册，正好就是
+        :meth:`album_choices` 的那批，可以直接当勾选集用。
+        """
+        asset_uuid = self.current_asset_uuid
+        service = self._view_service
+        if asset_uuid is None or service is None:
+            return []
+        query = getattr(service, "list_asset_album_uuids", None)
+        if query is None:          # 旧装配 / 精简替身：当作"不知道"
+            return []
+        try:
+            return [str(u) for u in query(asset_uuid)]
+        except Exception:  # noqa: BLE001 - 读不到就当没归属，不挡住详情页
+            logger.exception("viewer presenter: list_asset_album_uuids failed")
+            return []
+
     def refresh_album_choices(self) -> list[tuple[str, str]]:
-        """把相册列表推给详情页的相册浮层（当前相册设为选中行）。"""
+        """把相册列表推给详情页的相册浮层（含当前已有的勾选）。"""
         choices = self.album_choices()
         current = None if self._ctx is None else str(self._ctx.album_uuid)
-        self._detail.set_album_choices(choices, current=current)
+        self._detail.set_album_choices(
+            choices, current=current, members=self.album_membership())
         return choices
 
-    def move_current_to_album(self, album_uuid: str) -> bool:
-        """把当前资产搬到 ``album_uuid``；返回真的搬了没有。
+    def apply_album_membership(self, album_uuids: list) -> bool:
+        """把当前资产的相册归属改成 ``album_uuids``（勾中的那一组）。
 
-        搬走之后这张图就不在当前相册里了：跟着翻到下一张（没有就收起详情页），
-        与「移入回收站」同一套收尾，避免停在一张已经不在列表里的图上。
+        差量写：多出来的 ``add_to_album``，少掉的 ``remove_from_album``。
+        **不再**用 ``move_between_albums`` —— 那是"换相册"，与"一张图可以
+        同时属于多个相册"的多对多事实相冲突。
+
+        收尾：只有当前浏览的**物理**相册被取消勾选时，这张图才真的离开这次
+        浏览，才跟着翻页 / 收起详情页；在「全部」这类聚合视图里加减归属不影响
+        这次浏览，原地不动。
+
+        Returns:
+            ``True`` = 至少有一处改动落库；``False`` = 无服务 / 无资产 / 没变化 / 全部失败。
         """
         if not self.is_detail_open or self._ctx is None:
             return False
-        target = str(album_uuid or "").strip()
-        source = str(self._ctx.album_uuid or "").strip()
         asset_uuid = self.current_asset_uuid
-        if not target or target == source or asset_uuid is None:
+        if asset_uuid is None:
             return False
         if self._asset_ops is None:
-            logger.warning("viewer: move_to_album without a service")
+            logger.warning("viewer: apply_album_membership without a service")
             self.error.emit(self.tr("The album service is unavailable"))
             return False
 
-        neighbour = self._next_uuid or self._prev_uuid
-        try:
-            result = self._asset_ops.move_between_albums(
-                source, target, [asset_uuid])
-        except Exception as exc:  # noqa: BLE001 - 服务层错误 = 一句提示
-            logger.exception("viewer presenter: move_between_albums failed")
-            self.error.emit(str(exc))
+        want = list(dict.fromkeys(
+            str(u).strip() for u in (album_uuids or [])
+            if str(u or "").strip()))
+        have = self.album_membership()
+        to_add = [u for u in want if u not in have]
+        to_remove = [u for u in have if u not in want]
+        if not to_add and not to_remove:
+            logger.trace("flow: viewer.membership no-op asset=%s", asset_uuid)
             return False
 
-        moved = [str(u) for u in (getattr(result, "moved", ()) or ())]
+        failures: list[str] = []
+        for target in to_add:
+            try:
+                self._asset_ops.add_to_album(target, [asset_uuid])
+            except Exception as exc:  # noqa: BLE001 - 服务层错误 = 一句提示
+                logger.exception(
+                    "viewer presenter: add_to_album failed: %s", target)
+                failures.append(str(exc))
+        for target in to_remove:
+            try:
+                self._asset_ops.remove_from_album(target, [asset_uuid])
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "viewer presenter: remove_from_album failed: %s", target)
+                failures.append(str(exc))
+
+        if len(failures) == len(to_add) + len(to_remove):
+            self.error.emit(failures[0] if failures
+                            else self.tr("Nothing was changed"))
+            return False
+
         logger.trace(
-            "flow: viewer.move asset=%s %s -> %s moved=%d",
-            asset_uuid, source, target, len(moved))
-        if not moved:
-            self.error.emit(self.tr("Nothing was moved"))
-            return False
-
-        self.assets_changed.emit(moved)
-        self.notice.emit(self.tr("Moved to another album"))
-        if neighbour:
-            self.navigate(neighbour)
+            "flow: viewer.membership asset=%s +%d -%d (failed=%d)",
+            asset_uuid, len(to_add), len(to_remove), len(failures))
+        self.assets_changed.emit([asset_uuid])
+        self._push_album_names()
+        self.refresh_album_choices()
+        if failures:
+            self.error.emit(failures[0])
         else:
-            self._detail.close_requested.emit()
+            self.notice.emit(self.tr("Albums updated"))
+
+        # 只有"离开当前浏览的物理相册"才需要跟着翻走
+        current = str(self._ctx.album_uuid or "")
+        if current and current not in want and self._current_album_is_physical():
+            neighbour = self._next_uuid or self._prev_uuid
+            if neighbour:
+                self.navigate(neighbour)
+            else:
+                self._detail.close_requested.emit()
         return True
 
-    def _push_album_name(self, album_uuid: Any) -> None:
-        """把「当前在哪个相册」推进详情页（按钮文案 / tooltip）。"""
-        name = ""
-        if self._view_service is not None and album_uuid is not None:
-            try:
-                album = self._view_service.get_album(album_uuid)
-            except Exception:  # noqa: BLE001
-                logger.exception("viewer presenter: get_album failed")
-                album = None
-            name = str(getattr(album, "title", "") or "")
-        self._detail.set_album_name(name)
-
-    # ------------------------------------------------------------------ #
-    # 数据面
-    # ------------------------------------------------------------------ #
-    def _resolve_include_deleted(self, ctx: ViewerContext) -> bool:
-        if ctx.include_deleted:
-            return True
-        if self._view_service is None:
+    def _current_album_is_physical(self) -> bool:
+        """当前浏览的是不是物理相册（虚拟相册没有成员关系可脱离）。"""
+        if self._ctx is None or self._view_service is None:
             return False
         try:
-            return self._view_service.get_scope(ctx.album_uuid) == SCOPE_DELETED
+            return self._view_service.get_scope(self._ctx.album_uuid) is None
         except Exception:  # noqa: BLE001
             logger.exception("viewer presenter: get_scope failed")
             return False
 
-    def _load_asset(self, asset_uuid: str, include_deleted: bool) -> Any | None:
+    def _push_album_names(self) -> None:
+        """把「这张图在哪些相册里」推进详情页（按钮文案 / tooltip）。"""
+        uuids = self.album_membership()
+        if not uuids and self._current_album_is_physical() and self._ctx:
+            # 反查拿不到（旧装配 / 数据不一致）时退回"当前相册"，别让按钮空着
+            uuids = [str(self._ctx.album_uuid)]
+        names: list[str] = []
+        for album_uuid in uuids:
+            title = self._album_title(album_uuid)
+            if title:
+                names.append(title)
+        self._detail.set_album_names(names)
+
+    def _album_title(self, album_uuid: Any) -> str:
+        """相册标题（取不到就用 uuid 字符串兜底，取不到相册就返回空串）。"""
+        if self._view_service is None or album_uuid is None:
+            return ""
+        try:
+            album = self._view_service.get_album(album_uuid)
+        except Exception:  # noqa: BLE001
+            logger.exception("viewer presenter: get_album failed")
+            return ""
+        if album is None:
+            return ""
+        text = str(album_uuid)
+        return str(getattr(album, "title", "") or text)
+
+    # ------------------------------------------------------------------ #
+    # 数据面
+    # ------------------------------------------------------------------ #
+    def _resolve_visibility(self, ctx: ViewerContext) -> AssetVisibility:
+        """上下文 + 相册 scope → 详情页的可见性口径。
+
+        口径**问服务要**（``ViewService.scope_visibility``）：回收站放行"删除"、
+        「未挂载」切片放行"拔盘"、「被隐藏」切片放行"隐藏"。详情页再自己判一遍
+        就会出现"格子里有、点开空白"—— 尤其「未挂载」页：那些资产本来就在
+        离线源下，按默认口径取详情必然是 None。
+        """
+        if ctx.include_deleted:
+            return AssetVisibility.TRASH
+        if self._view_service is None:
+            return ctx.visibility()
+        try:
+            return self._view_service.scope_visibility(ctx.album_uuid)
+        except Exception:  # noqa: BLE001
+            logger.exception("viewer presenter: scope_visibility failed")
+        return ctx.visibility()
+
+    def _load_asset(
+            self, asset_uuid: str, visibility: AssetVisibility,
+    ) -> Any | None:
         if self._view_service is None:
             return None
         try:
             return self._view_service.get_asset(
-                asset_uuid, include_deleted=include_deleted)
+                asset_uuid, visibility=visibility)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "viewer presenter: get_asset failed: %s", asset_uuid)
             return None
 
     def _load_full_path(
-            self, asset_uuid: str, include_deleted: bool,
+            self, asset_uuid: str, visibility: AssetVisibility,
     ) -> str | None:
         if self._view_service is None:
             return None
         try:
             return self._view_service.get_asset_full_path(
-                asset_uuid, include_deleted=include_deleted)
+                asset_uuid, visibility=visibility)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "viewer presenter: get_asset_full_path failed: %s", asset_uuid)
@@ -885,8 +1038,10 @@ class ViewerPresenter(Presenter):
         try:
             self._thumb_service.request(
                 asset_uuid,
-                include_deleted=self._resolve_include_deleted(
-                    self._ctx) if self._ctx is not None else False,
+                visibility=(
+                    self._resolve_visibility(self._ctx)
+                    if self._ctx is not None else VISIBLE
+                ),
             )
         except Exception:  # noqa: BLE001
             logger.exception("viewer presenter: nav thumb request failed")
@@ -919,7 +1074,7 @@ class ViewerPresenter(Presenter):
             self,
             prev_uuid: str | None,
             next_uuid: str | None,
-            include_deleted: bool,
+            visibility: AssetVisibility,
     ) -> None:
         """进入详情后预取上/下一张原图（best-effort，失败无影响）。"""
         if self._loader is None:
@@ -927,7 +1082,7 @@ class ViewerPresenter(Presenter):
         for neighbour_uuid in (prev_uuid, next_uuid):
             if neighbour_uuid is None:
                 continue
-            path = self._load_full_path(neighbour_uuid, include_deleted)
+            path = self._load_full_path(neighbour_uuid, visibility)
             if path:
                 self._loader.prefetch_full(path)
 
@@ -954,7 +1109,7 @@ class ViewerPresenter(Presenter):
             self._nav_model.set_pixmap_for(
                 asset_uuid, square_pixmap(pixmap, edge=NAV_EDGE))
 
-    def _on_thumbnail_ready(self, _sender: object, *, asset_uuid: str) -> None:
+    def _on_thumbnail_ready(self, *, asset_uuid: str) -> None:
         """缩略图生成完成：导航条上那一格补一次解码。"""
         asset_uuid = str(asset_uuid)
         if asset_uuid not in self._nav_uuids or self._loader is None:

@@ -105,9 +105,13 @@ class Asset:
     exif: Optional[dict[str, Any]] = None
 
     is_favorite: bool = False
+    # 用户主动隐藏（持久形态，与 ``is_deleted`` 平行；语义见
+    # ``common/enums/visibility.HiddenReason``）
+    is_hidden: bool = False
+    hidden_at: Optional[str] = None
     # 生命周期态（软删除）
-    # include_deleted=False 时正常查询永远是 False/None；
-    # include_deleted=True（Trash / 恢复流程）时才会拿到真实值。
+    # 默认可见性下正常查询永远是 False/None；
+    # 放行 ``HiddenReason.DELETED``（Trash / 恢复流程）时才会拿到真实值。
     is_deleted: bool = False
 
     deleted_at: Optional[str] = None
@@ -153,6 +157,8 @@ class Asset:
             city=data.get("city"),
             exif=exif,
             is_favorite=bool(data.get("is_favorite", 0)),
+            is_hidden=bool(data.get("is_hidden", 0)),
+            hidden_at=data.get("hidden_at"),
             is_deleted=bool(data.get("is_deleted", 0)),
             deleted_at=data.get("deleted_at"),
             created_at=data.get("created_at"),

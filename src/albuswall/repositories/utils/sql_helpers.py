@@ -1,37 +1,51 @@
 #
 """SQL 辅助工具函数，纯函数、无状态。
 
-三条契约：
+四条契约：
 
 * ``placeholders``  —— 生成 ``?, ?, ?`` 占位符，空集合必须由调用方短路；
 * ``chunked``       —— 按 ``IN (...)`` 参数上限切片，批量写读统一走它；
+* ``unique_batch``  —— 去重 + 单条查询的变量上限校验（超限抛错，不截断）；
 * ``as_uuid_str``   —— UUID 绑定到 SQL 参数前的唯一转换点（sqlite3
   没有默认 ``UUID`` adapter，直接绑定会抛 ``ProgrammingError``）。
 """
 
 from __future__ import annotations
 
-from typing import Final, Iterator, Sequence, TypeVar, Union
-from uuid import UUID
+from typing import Final, Iterator, Sequence, TypeVar
+
+from albuswall.dto.utils import UUIDLike
 
 __all__ = [
     "IN_CLAUSE_CHUNK",
+    "MAX_PATHS_PER_QUERY",
     "as_uuid_str",
     "build_set_clause",
     "chunked",
     "filter_dict",
     "placeholders",
+    "unique_batch",
 ]
 
 T = TypeVar("T")
-
-_UUIDLike = Union[UUID, str]
 
 IN_CLAUSE_CHUNK: Final[int] = 900
 """单条 ``IN (...)`` 的最大参数个数。
 
 低于 SQLite 默认 ``SQLITE_MAX_VARIABLE_NUMBER = 999``，兼顾旧版上限，
 同时给同一条语句的其它参数留出余量。
+"""
+
+MAX_PATHS_PER_QUERY: Final[int] = 998
+"""单条「``source_id`` + 一批 path」查询能带的最大个数。
+
+SQLite 默认 ``SQLITE_MAX_VARIABLE_NUMBER = 999``；这类查询固定占用 1 个变量
+（``source_id``），所以单批最多 998 个 path 占位符。
+
+扫描侧（``service/source/runtime/scanning.SCAN_BATCH_SIZE``）依赖它在导入时断言
+批次大小，防止有人调大扫描批次后在运行期撞上 SQLite 的变量上限。两个仓储
+（``ImportRepository`` 查 assets，``CandidateRepository`` 查候选缓存）用同一条
+上限——它们是同一次扫描的两半，必须能吃到同一批路径。
 """
 
 
@@ -59,13 +73,47 @@ def chunked(
         yield values[start:start + size]
 
 
-def as_uuid_str(value: _UUIDLike) -> str:
+def as_uuid_str(value: UUIDLike) -> str:
     """写路径 / 绑定路径：``UUID`` → ``str``，``str`` 原样返回。
 
     契约：DTO 对外统一用 ``UUID``（见 ``dto/CONVENTIONS.md`` · UUID 统一），
     SQL 绑定只接受 ``str``；所有把 uuid 塞进 SQL 参数的地方都必须过本函数。
     """
     return value if isinstance(value, str) else str(value)
+
+
+def unique_batch(
+        values: Sequence[T],
+        *,
+        limit: int = MAX_PATHS_PER_QUERY,
+        what: str = "batch",
+) -> list[T]:
+    """去重（保持首次出现顺序）并校验「单条查询的变量上限」。
+
+    ``IN (...)`` 一类语句的入参必须先过这里，否则会把 SQLite 的
+    ``SQLITE_MAX_VARIABLE_NUMBER`` 变成运行期 ``OperationalError``。契约是
+    **抛错而不是静默截断**：少查了几个 path 等于"哪些被跳过了"没人知道。
+
+    两个仓储（``ImportRepository`` 查 assets、``CandidateRepository`` 查候选
+    缓存）吃的是同一次扫描的同一批路径，上限与报错文案因此只在这里维护一份。
+
+    Args:
+        values: 待去重的入参（可以是任意可哈希序列，通常是 path 或 uuid）。
+        limit: 单条查询允许的最大个数，默认 :data:`MAX_PATHS_PER_QUERY`。
+        what: 报错时描述这批入参的名字。
+
+    Raises:
+        ValueError: 去重后的个数超过 ``limit``。
+    """
+    unique = list(dict.fromkeys(values))
+    if len(unique) > limit:
+        raise ValueError(
+            "{} has {} unique entries, exceeding the SQLite per-query "
+            "variable limit ({}). Split into batches before calling.".format(
+                what, len(unique), limit
+            )
+        )
+    return unique
 
 
 def filter_dict(data: dict, allowed_keys: set) -> dict:

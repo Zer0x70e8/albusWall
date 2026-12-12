@@ -755,10 +755,57 @@ QRadioButton::indicator:checked {
     border-radius: 7px;
 }
 
+/* —— 四态：悬停 / 按下 / 焦点 / 禁用 ——
+ * 勾选（check）与三态里的半选（indeterminate）是两种"已选"，前者实心蓝、
+ * 后者蓝底浅一档 —— 一眼能分出"全选"和"部分选中"。 */
+QCheckBox::indicator:checked:hover,
+QRadioButton::indicator:checked:hover {
+    background-color: rgba(0, 122, 255, 1.0);
+    border: 1px solid rgba(120, 200, 255, 0.95);
+}
+
+QCheckBox::indicator:pressed,
+QRadioButton::indicator:pressed {
+    background-color: rgba(255, 255, 255, 0.22);
+    border: 1px solid rgba(0, 122, 255, 0.90);
+}
+
+QCheckBox::indicator:checked:pressed,
+QRadioButton::indicator:checked:pressed {
+    background-color: rgba(0, 98, 214, 0.98);
+    border: 1px solid rgba(0, 122, 255, 1.0);
+}
+
+QCheckBox::indicator:indeterminate {
+    background-color: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(0, 122, 255, 0.95);
+}
+
+QCheckBox::indicator:indeterminate:hover {
+    background-color: rgba(0, 122, 255, 0.70);
+}
+
+QCheckBox::indicator:focus,
+QRadioButton::indicator:focus {
+    border: 1px solid rgba(0, 122, 255, 0.90);
+}
+
+QCheckBox::indicator:checked:disabled,
+QRadioButton::indicator:checked:disabled {
+    background-color: rgba(0, 122, 255, 0.35);
+    border: 1px solid rgba(0, 122, 255, 0.45);
+}
+
 QCheckBox::indicator:disabled,
 QRadioButton::indicator:disabled {
     border: 1px solid rgba(80, 80, 80, 0.50);
     background-color: rgba(30, 30, 30, 0.30);
+}
+
+/* 整行的禁用（勾选框旁的文字也跟着灰掉） */
+QCheckBox:disabled,
+QRadioButton:disabled {
+    color: rgba(160, 160, 160, 0.55);
 }
 
 
@@ -947,7 +994,9 @@ LayerTreePopup {
 /* ---------------------------------------------------------------------------
  *  1.12  Transparent Container  ·  完全透明的容器 / 滚动区
  * ---------------------------------------------------------------------------
- *  凡是需要外层卡片或磨砂层透出的容器都归此组。
+ *  凡是需要外层卡片（§1.13）或磨砂层透出的容器都归此组。
+ *  ⚠️ 五块"浮岛"表面**不**在这里：相册网格 / 回收站列表 / 采集源列表 /
+ *     采集源表单 / 设置表单 —— 它们的底由 §1.13 给。
  * --------------------------------------------------------------------------- */
 
 #WindowBackGroundScreenArea,
@@ -959,12 +1008,9 @@ LayerTreePopup {
 #AlbumHover,
 #AlbumScrollArea,
 #AlbumScrollArea > QWidget > QWidget,
-#AlbumAlbumView,
-#AlbumTrashView,
 #IngestSourceSplitter,
 #IngestSourceDetailContainer,
 #IngestSourceDetailWidgetContainer,
-#IngestSourceDetailWidget,
 #IngestSourceScrollArea,
 #IngestSourceScrollArea > QWidget > QWidget,
 #DetailOverlay,
@@ -979,6 +1025,85 @@ TagBar,
 #ColumnListView {
     background: transparent;
     border: none;
+}
+
+/* ⚠️ #ColumnListView 上面这条只给"没有浮岛底"的场合兜底；§1.13 用同名的
+   更靠后规则把它的底换成浮岛卡片（它的 paintEvent 自己接管绘制，见
+   widgets/view/column_list_view.py 的 _paint_island_background）。 */
+
+
+/* ---------------------------------------------------------------------------
+ *  1.13  Island Surface  ·  浮岛卡片（相册 / 采集源 / 设置三页的表单与列表）
+ * ---------------------------------------------------------------------------
+ *  「原子岛」语言：一块**淡灰玻璃**浮在板块上 —— 圆角 16、1px 细描边、
+ *  22% 灰底（与 CollapsibleGroupBox 同一档），四周留 8px 内边距让里面的
+ *  格子 / 行不贴着边。
+ *
+ *  共享这层的五个表面（改观感只改这一段）：
+ *    #AlbumAlbumView            相册网格
+ *    #AlbumTrashView            相册页底栏（回收站 / 未挂载 / 被隐藏）
+ *    #ColumnListView            采集源页左侧卡片列表
+ *    #IngestSourceDetailWidget  采集源页右侧表单
+ *    #SettingSetting            设置页表单（SettingView，已开 WA_StyledBackground）
+ *
+ *  状态：
+ *    :hover  描边提亮一档（鼠标在这块板上操作时给一点回应）；
+ *    :focus  描边换成 Apple Blue（键盘操作时能看出"当前板"是这块）。
+ *            只有**自己吃焦点**的两块（相册网格 / 采集源列表）会进这个状态；
+ *            两块表单的焦点在子控件上（搜索框 / 行内编辑器），板不抢焦点 ——
+ *            QSS 没有 :focus-within，强行高亮会让"看着亮着但其实没焦点"。
+ *  ⚠️ 表格里的行 / 格子另有各自主色（§2.8 的 item 规则、GRID_QSS 的选中行），
+ *     这里的底只是"板"，不参与选中语义。
+ * --------------------------------------------------------------------------- */
+
+#AlbumAlbumView,
+#AlbumTrashView,
+#ColumnListView,
+#IngestSourceDetailWidget,
+#SettingSetting {
+    background-color: rgba(96, 96, 96, 0.22);
+    border: 1px solid rgba(80, 80, 80, 0.70);
+    border-radius: 16px;
+    padding: 8px;
+}
+
+#AlbumAlbumView:hover,
+#AlbumTrashView:hover,
+#ColumnListView:hover,
+#IngestSourceDetailWidget:hover,
+#SettingSetting:hover {
+    border: 1px solid rgba(160, 160, 160, 0.85);
+}
+
+#AlbumAlbumView:focus,
+#AlbumTrashView:focus,
+#ColumnListView:focus,
+#IngestSourceDetailWidget:focus,
+#SettingSetting:focus {
+    outline: none;
+    border: 1px solid rgba(0, 122, 255, 0.65);
+}
+
+/* 回收站列表的高度由代码按行数钉死（Album._sync_trash_height），上下不能再
+   吃内边距 —— 只留左右那道 6px，避免最后一行被裁掉。 */
+#AlbumTrashView {
+    padding: 0 6px;
+}
+
+/* 两块表单不吃 padding：它们内部的布局本来就有 9px 边距，而 QSS 的 padding
+   对「自带布局」的 QWidget / QFrame **不生效**（实测布局边距仍是 9）—— 这里
+   显式写 0，免得有人以为改那个 8 能挪动表单内容。 */
+#IngestSourceDetailWidget,
+#SettingSetting {
+    padding: 0;
+}
+
+/* 视图的滚动视口必须透明：不然 QSS 的底会被视口的调色板底色盖掉一块，
+   圆角也就白画了。 */
+#AlbumAlbumView::viewport,
+#AlbumTrashView::viewport,
+#ColumnListView::viewport {
+    background: transparent;
 }
 
 
@@ -1348,27 +1473,10 @@ OverlayPage {
 
 /* ---------------------------------------------------------------------------
  *  2.8  Album Page  ·  相册页（网格 / 回收站）
+ * ---------------------------------------------------------------------------
+ *  两个视图各自的「浮岛」底 ↳ §1.13（圆角 / 描边 / hover / focus 都在那边）；
+ *  这里只剩格子自己怎么画。
  * --------------------------------------------------------------------------- */
-
-#AlbumAlbumView {
-    border-top: 1px solid rgba(80, 80, 80, 0.70);
-    border-bottom-left-radius: 16px;
-    border-bottom-right-radius: 16px;
-}
-
-#AlbumAlbumView:hover {
-    border-top: 1px solid rgba(160, 160, 160, 0.85);
-}
-
-/* 回收站：单行列表，行高由委托决定（TrashAlbumDelegate.row_height，默认 40px） */
-#AlbumTrashView {
-    border-top: 1px dashed rgba(80, 80, 80, 0.70);
-    padding-top: 4px;
-}
-
-#AlbumTrashView:hover {
-    border-top: 1px dashed rgba(160, 160, 160, 0.85);
-}
 
 /* 相册 / 回收站格子：选中态只描边，不铺底色
  * 相册格子没有文字行（标题画在封面的渐变上），默认的 item 高亮仍会铺满整个
@@ -1377,7 +1485,6 @@ OverlayPage {
  *   AlbumCoverDelegate._draw_selection → 贴着封面的圆角蓝色描边；
  *   TrashAlbumDelegate._draw_background → 单行的圆角底色 + 左侧强调条。 */
 #AlbumAlbumView::item,
-#AlbumAlbumView::item:hover,
 #AlbumAlbumView::item:selected,
 #AlbumTrashView::item,
 #AlbumTrashView::item:hover,
@@ -1386,24 +1493,53 @@ OverlayPage {
     border: none;
 }
 
+/* 网格格子的 hover：一层很淡的白 + 与封面同档圆角（只有 hover 例外，选中
+   仍交给委托的蓝色描边）。 */
+#AlbumAlbumView::item:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+}
+
+/* ⚠️ 不要给 ``#AlbumAlbumView::item:focus`` 再加一圈描边：当前格同时也是选中格，
+   而鼠标 / 键盘焦点会随选中一起过来 —— 于是委托那条蓝色圆角描边外面又会多出
+   一条 QSS 的描边，两块蓝叠在一起。焦点指示交给委托的 ``_draw_selection``。 */
+
 
 /* ---------------------------------------------------------------------------
  *  2.9  IngestSource Page  ·  采集源页
  * ---------------------------------------------------------------------------
  *  页框 ↳ 由 2.5（OverlayPage）统一给；顶栏按钮 ↳ 1.5.1；
- *  内部透明 ↳ 1.12；Splitter ↳ 1.8；滚动条 ↳ 1.2。
- *  这里只剩「左侧卡片列表」自己的 item 形态。
+ *  内部透明 ↳ 1.12；左侧卡片列表的浮岛底 ↳ 1.13；Splitter ↳ 1.8；
+ *  滚动条 ↳ 1.2。这里只剩「左侧卡片列表」自己的 item 形态。
  * --------------------------------------------------------------------------- */
 
+/* 卡片的外观（底 / 描边 / 圆角 / hover / 选中）全部由委托自绘，见
+ * ui/delegate/source_card_delegate.py；item 这一层只负责"别再有第二层底"。
+ *
+ * 委托的四个强度参数从**视图属性**读（ColumnListView 的 qproperty-*，见
+ * widgets/view/column_list_view.py）：这里把浮岛里的卡片调成"岛中岛" —— 圆角
+ * 略小、hover 看得出来、选中偏蓝。
+ * ⚠️ 只写委托真正读的那几个；``borderAlpha`` / ``hoverBorderAlpha`` /
+ *    ``chipBgAlpha`` 目前是视图侧的备用属性，委托不取，改了没有效果。 */
 #ColumnListView::item {
     background: transparent;
     border: none;
+}
+
+#ColumnListView {
+    qproperty-cardRadius: 12;
+    qproperty-cardPadding: 12;
+    qproperty-cardGap: 8;
+    qproperty-hoverAlpha: 20;
+    qproperty-selectAlpha: 45;
 }
 
 
 /* ---------------------------------------------------------------------------
  *  2.10  IngestSource Detail Form  ·  采集源详情表单
  * ---------------------------------------------------------------------------
+ *  表单根（#IngestSourceDetailWidget）的浮岛底 ↳ §1.13；这里只剩分组卡片。
  *  命名空间（auto_set_object_names）：
  *    #IngestSourceDetailWidget                          → 表单根
  *    …GrpMeta / GrpSource / GrpTriggers                 → 三个分组
@@ -1451,10 +1587,12 @@ OverlayPage {
 /* ============================================================================
  *  3. SETTING  ·  设置界面（只读配置项表单）
  * ============================================================================
- *  版式：页框（2.5）→ 搜索行 → 配置项栅格 → 页脚。
- *  说明：整块表单**没有卡片底** —— SettingView 是裸 QWidget 子类，QSS 背景
- *  对它无效（v2 那条浅色渐变从来没画出来过）。这里只负责能画出来的部分：
- *  搜索框、重读按钮、栅格容器、页脚，以及经 §1.1 生效的右键菜单。
+ *  版式：页框（2.5）→ 浮岛卡片（1.13，`#SettingSetting` 自己就是那块板）
+ *        → 搜索行 → 配置项栅格 → 页脚。
+ *  说明：SettingView 是 QWidget 子类，v2 那条浅色渐变从来画不出来正是因为它
+ *  没开 WA_StyledBackground —— 现在开了（ui/setting/view.py），于是 §1.13 的
+ *  底能落到它身上。这里只负责卡片以内的零件：搜索框、重读按钮、栅格容器、
+ *  页脚，以及经 §1.1 生效的右键菜单。
  *  行内配色（名字 / 值 / 段标题 / 选中底）住在 ui/setting/grid_style.py 的
  *  GRID_QSS 里 —— 那边是唯一来源，别在这里再写一份。
  * ============================================================================ */

@@ -55,6 +55,7 @@ from typing import Any
 import pytest
 
 from albuswall.configue import DefaultNamespace
+from albuswall.configue.bootstrap import Files, Paths
 from albuswall.core import Application, ExitCode, Runtime, hooks_map
 from albuswall.core.main_loop import HeadlessMainLoop
 from albuswall.log.handlers import MemoryCacheHandler
@@ -223,6 +224,14 @@ def test_project_bootstrap() -> None:
     assert isinstance(slot.resolved, BoundedHeadlessLoop)
     assert slot.resolved.code == ExitCode.OK
     assert slot.started is True
+
+    # the two databases are two files in two directories: user data under
+    # ``[path] data``, the deletable cache under ``[path] cache``
+    main_db = Path(Paths().data) / Files().db
+    cache_db = Path(Paths().cache) / Files().cache_db
+    assert main_db.is_file()
+    assert cache_db.is_file()
+    assert main_db.parent != cache_db.parent
 
     # the exit hooks ran (``Runtime`` + ``app.finally_``): ours was called once
     assert exits == ["exit"]

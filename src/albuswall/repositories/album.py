@@ -28,7 +28,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Optional, Sequence, cast
+from typing import Sequence, cast
 from uuid import UUID
 
 from albuswall.dto.album.command import AlbumCreate, AlbumUpdate
@@ -38,16 +38,14 @@ from albuswall.log import Logger, getLogger
 
 from .base import BaseRepository
 from .utils.sql_helpers import as_uuid_str
-from .utils.visibility import active_asset_where
+from .utils.visibility import lifecycle_asset_where
 
 __all__ = ["AlbumRepository"]
-
-_UUIDLike = UUID | str
 
 _logger: Logger = getLogger(__name__)
 
 #: 「可见资产」条件（别名 ``asset``）；设封面时用它过滤。
-_ACTIVE_ASSET_WHERE = active_asset_where("asset")
+_ACTIVE_ASSET_WHERE = lifecycle_asset_where("asset")
 
 
 def _int_param(value: object) -> int:
@@ -95,7 +93,7 @@ class AlbumRepository(BaseRepository):
             )
         return to_uuid(new_uuid)
 
-    def update(self, album_uuid: _UUIDLike, patch: AlbumUpdate) -> bool:
+    def update(self, album_uuid: UUIDLike, patch: AlbumUpdate) -> bool:
         """PATCH 相簿；空 patch 或目标不存在（含已软删）返回 False。
 
         ``cover_uuid`` 三态：``UNSET`` 不动 / ``None`` 清空 / uuid 设为该资产
@@ -130,7 +128,7 @@ class AlbumRepository(BaseRepository):
                     f"WHERE asset.uuid = ? AND {_ACTIVE_ASSET_WHERE})"
                 )
                 # 三态过后只剩 ``UUID | str``（DTO 字段声明只有 ``object``）。
-                params.append(as_uuid_str(cast(_UUIDLike, patch.cover_uuid)))
+                params.append(as_uuid_str(cast(UUIDLike, patch.cover_uuid)))
 
         params.append(as_uuid_str(album_uuid))
         cursor = self._execute(
@@ -140,15 +138,7 @@ class AlbumRepository(BaseRepository):
         )
         return cursor.rowcount > 0
 
-    def set_cover(
-            self, album_uuid: _UUIDLike, cover_uuid: Optional[_UUIDLike],
-    ) -> bool:
-        """只改封面（``None`` = 清空）。返回目标相簿是否存在且可见。"""
-        return self.update(
-            album_uuid, AlbumUpdate(cover_uuid=cover_uuid),
-        )
-
-    def reorder(self, album_uuids: Sequence[_UUIDLike]) -> int:
+    def reorder(self, album_uuids: Sequence[UUIDLike]) -> int:
         """按给定顺序重写 ``sort_order``（第 i 个 → i），返回更新的行数。
 
         整个重排在一个事务里：中途失败时不会留下"一半新序一半旧序"。
@@ -170,7 +160,7 @@ class AlbumRepository(BaseRepository):
     # ==================================================================
     # 软删 / 恢复
     # ==================================================================
-    def soft_delete(self, album_uuid: _UUIDLike, *, cascade: bool = False) -> bool:
+    def soft_delete(self, album_uuid: UUIDLike, *, cascade: bool = False) -> bool:
         """软删相簿。
 
         ``cascade=False``（默认）只标相簿自身；``album_assets`` 行**保留**，
@@ -198,7 +188,7 @@ class AlbumRepository(BaseRepository):
                 )
         return True
 
-    def restore(self, album_uuid: _UUIDLike) -> bool:
+    def restore(self, album_uuid: UUIDLike) -> bool:
         """撤销软删；未软删 / 不存在 → False。"""
         cursor = self._execute(
             "UPDATE albums SET is_deleted = 0 "
@@ -211,7 +201,7 @@ class AlbumRepository(BaseRepository):
     # 读（写路径需要的少量判定，避免绕去 ViewRepository）
     # ==================================================================
     def exists(
-            self, album_uuid: _UUIDLike, *, include_deleted: bool = False,
+            self, album_uuid: UUIDLike, *, include_deleted: bool = False,
     ) -> bool:
         """相簿行是否存在（``include_deleted`` 控制是否连同软删一起算）。"""
         where = "uuid = ?" if include_deleted else "uuid = ? AND is_deleted = 0"
@@ -221,7 +211,7 @@ class AlbumRepository(BaseRepository):
         )
         return row is not None
 
-    def count_members(self, album_uuid: _UUIDLike) -> int:
+    def count_members(self, album_uuid: UUIDLike) -> int:
         """相簿成员数（**不过滤资产可见性**，用于"这个相簿空了吗"的判定）。"""
         row = self._fetchone(
             """

@@ -3,7 +3,10 @@
 
 归属（``dto/CONVENTIONS.md`` · DTO 归属与命名）：本文件只有 **Command** 侧 DTO
 （``AssetCandidateCache`` / ``AssetCreate``），只由命令路径消费
-（``ImportService`` → 进程池 → ``ImportRepository`` 写方法）。
+（``ImportService`` → 进程池 → 仓储写方法）。注意两者落在**不同的库**：
+``AssetCandidateCache`` 是缓存库的 ``asset_candidate_cache``（
+``repositories.candidate``），``AssetCreate`` 是主库的 ``assets``
+（``repositories.import_``）。
 
 ``AssetCandidateCache`` 同时提供 ``from_row``（命令侧事务内回读），属已登记的例外；
 它仍带 ``to_insert_params()``，写模型身份不变。
@@ -28,7 +31,7 @@ __all__ = ["AssetCreate", "AssetCandidateCache"]
 class AssetCandidateCache:
     """asset_candidate_cache 表的数据传输对象。
 
-    路径语义（与 media_library_schema.sql 一致）：
+    路径语义（与 cache_schema.sql 一致）：
         path 为相对 ingest_source.source_path 的相对路径。
     """
 

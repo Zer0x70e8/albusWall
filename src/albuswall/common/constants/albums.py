@@ -21,8 +21,11 @@ import ``dto`` / ``repositories`` / ``services``。
 from uuid import UUID
 
 __all__ = [
+    "LIBRARY_ALBUM_UUIDS",
     "TRASH_ALBUM_UUIDS",
     "VIRTUAL_ALBUM_ALL_UUID",
+    "VIRTUAL_ALBUM_HIDDEN_UUID",
+    "VIRTUAL_ALBUM_OFFLINE_UUID",
     "VIRTUAL_ALBUM_TRASH_UUID",
     "VIRTUAL_ALBUM_UUIDS",
 ]
@@ -37,9 +40,26 @@ VIRTUAL_ALBUM_ALL_UUID: UUID = UUID("00000000-0000-0000-0000-000000000001")
 VIRTUAL_ALBUM_TRASH_UUID: UUID = UUID("00000000-0000-0000-0000-000000000002")
 """回收站虚拟相册 uuid（scope = ``deleted``）。同样是派生视图，不落库。"""
 
+VIRTUAL_ALBUM_OFFLINE_UUID: UUID = UUID("00000000-0000-0000-0000-000000000003")
+"""「未挂载」虚拟相册 uuid（scope = ``offline``）。
+
+内容 = **源此刻离线**（拔盘 / 挂载失败 / 目录消失）的那些资产。它不是一个
+生命周期状态，而是"现在读不出来"的集合 —— 见
+:class:`~albuswall.common.enums.visibility.HiddenReason`。
+"""
+
+VIRTUAL_ALBUM_HIDDEN_UUID: UUID = UUID("00000000-0000-0000-0000-000000000004")
+"""「被隐藏」虚拟相册 uuid（scope = ``hidden``）。
+
+内容 = 用户**主动隐藏**（``assets.is_hidden``）的那些资产。隐藏不删数据、
+不进回收站，只让它们从默认读路径里消失。
+"""
+
 VIRTUAL_ALBUM_UUIDS: frozenset[UUID] = frozenset({
     VIRTUAL_ALBUM_ALL_UUID,
     VIRTUAL_ALBUM_TRASH_UUID,
+    VIRTUAL_ALBUM_OFFLINE_UUID,
+    VIRTUAL_ALBUM_HIDDEN_UUID,
 })
 """全部系统相册（虚拟相册）uuid。
 
@@ -49,3 +69,15 @@ VIRTUAL_ALBUM_UUIDS: frozenset[UUID] = frozenset({
 
 TRASH_ALBUM_UUIDS: frozenset[UUID] = frozenset({VIRTUAL_ALBUM_TRASH_UUID})
 """回收站相册 uuid 集合（当前只有 Trash 一个，为将来多 trash 视图留位）。"""
+
+LIBRARY_ALBUM_UUIDS: frozenset[UUID] = frozenset({
+    VIRTUAL_ALBUM_TRASH_UUID,
+    VIRTUAL_ALBUM_OFFLINE_UUID,
+    VIRTUAL_ALBUM_HIDDEN_UUID,
+})
+"""「库视图」虚拟相册：界面上**不占相册网格**、单独列在相册页底部的那一栏。
+
+判定口径是 **scope 而不是 uuid 列表**（见 ``ViewService.get_scope``）：
+物理相册的 scope 是 ``None``，只有虚拟相册才有 scope。这里留一份集合是为了
+给需要"这几个是库视图"的调用方（命令层 / 诊断）一个稳定参照。
+"""

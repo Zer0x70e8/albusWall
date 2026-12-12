@@ -10,6 +10,7 @@ from __future__ import annotations
 from PySide6.QtCore import (
     QAbstractItemModel,
     QEvent,
+    QItemSelectionModel,
     QModelIndex,
     QPoint,
     QTimer,
@@ -274,18 +275,68 @@ class IngestSource(OverlayPage):
         self.splitter.setSizes([card_width, width - card_width])
 
     def _on_close_detail(self) -> None:
-        if self._detail_mode:
-            self._detail_mode = False
-            self._form_machine.go("list")
-            logger.trace("source: %s", self.dump_state())
-            self.view.set_column_count(2)
-            self.detail_container.hide()
-            self.view.clearSelection()
+        self.close_detail()
+
+    def close_detail(self, *, emit: bool = True) -> None:
+        """收起右侧表单，**保留左侧选中**。
+
+        左边那一项仍然高亮：收起表单是「暂时不看细节」，不是「这条源不存
+        在了」。所以这里不再 ``clearSelection()`` —— 由 presenter 决定收起之后
+        光标落到哪一行（见 ``SourcePresenter._drop_selection``）。
+
+        :param emit: 是否发 ``detail_closed``。presenter 自己发起的收起传
+            ``False``，否则会绕回来再处理一遍"详情被关"。
+        """
+        if not self._detail_mode:
+            return
+        self._detail_mode = False
+        self._form_machine.go("list")
+        logger.trace("source: %s", self.dump_state())
+        self.view.set_column_count(2)
+        self.detail_container.hide()
+        if emit:
             self.detail_closed.emit()
 
     def open_card(self, index: QModelIndex) -> None:
         """外部主动进入详情模式用（例如新建草稿后）。"""
         self._on_card_clicked(index)
+
+    # ------------------------------------------------------------------ #
+    # 选中（不打开表单）
+    # ------------------------------------------------------------------ #
+    def current_row(self) -> int:
+        """左侧列表的光标行号；没有光标时 ``-1``。"""
+        index = self.view.currentIndex()
+        return int(index.row()) if index.isValid() else -1
+
+    def select_row(self, row: int) -> bool:
+        """把左侧列表的光标 / 高亮放到第 ``row`` 行，**不打开右侧表单**。
+
+        相邻项补选、模型重建后的光标归位都走这里：``clicked`` / ``activated``
+        才会打开表单，``setCurrentIndex`` 不会，所以选上卡片不会把右侧拽出来。
+
+        行号越界（列表为空 / 只剩更少的行）时**不改动**，返回 ``False``。
+        """
+        model = self.model
+        if model is None:
+            return False
+        try:
+            row = int(row)
+        except (TypeError, ValueError):
+            return False
+        if not 0 <= row < model.rowCount():
+            return False
+        index = model.index(row, 0)
+        self.view.setCurrentIndex(index)
+        selection = self.view.selectionModel()
+        if selection is not None:
+            selection.select(
+                index,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+        self.view.scrollTo(index)
+        return True
 
     def dump_state(self) -> str:
         """一行状态摘要（列表 / 表单），供日志与排错。"""

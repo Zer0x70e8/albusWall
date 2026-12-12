@@ -29,6 +29,16 @@
 ``QApplication``，无显示服务器时请配 ``QT_QPA_PLATFORM=offscreen``；
 **完全不要 Qt** 的场景应该禁用 ``builtin_ui`` 插件（主循环回落 headless）。
 
+目录与配置文件
+==============
+
+主实例的「配置在哪」由 :mod:`albuswall.startup` 的开关决定：``--config <file>``
+（主配置文件）、``--config-name <name>``（配目录形式用）、``--path <name>=<dir>``
+（任意一个平台目录）。它们和 ``--main`` / ``--headless`` 一样由
+:func:`dispatch_argv` 摘掉，所以客户端永远看不到它们；与 ``--main`` /
+``--headless`` 不同的是：没有那两个开关时它们**完全不生效**（``--path`` 可能是
+某条客户端命令的 kwargs）。拼错的路径在这里就报用法错误，不会先探活再失败。
+
 环境版开关
 ==========
 
@@ -46,6 +56,8 @@ import sys
 
 from albuswall.core import ExitCode
 from albuswall.log import getLogger
+
+from .startup import Startup, StartupError, parse as parse_startup, present
 
 _logger = getLogger(__name__)
 
@@ -113,8 +125,23 @@ def should_launch_main(argv: list[str] | None = None) -> bool:
     """
     tokens = list(sys.argv[1:] if argv is None else argv)
 
+    # 启动覆盖项（--config / --config-name / --path）先校验：主实例的开关拼错
+    # 了应该当场报用法错误，而不是先去探活、再在装配到一半时才发现。
+    startup(tokens)
+
     forced = _forced_mode(tokens)
     headless = is_headless(tokens)
+    if forced == MODE_CLI:
+        # 客户端没有配置目录可换：这些开关在这里只会变成没人认识的 kwargs。
+        misfits = present(tokens)
+        if misfits:
+            _logger.error(
+                "conflicting entry flags: %s; these are main-instance options "
+                "(they point an instance at other config files and "
+                "directories), so they cannot be combined with %s",
+                " ".join(misfits), MODE_CLI,
+            )
+            raise SystemExit(int(ExitCode.USAGE_ERROR))
     if forced == MODE_CLI and headless:
         _logger.error(
             "conflicting entry flags: %s and %s; --headless implies a "
@@ -163,13 +190,34 @@ def should_launch_main(argv: list[str] | None = None) -> bool:
 
 
 def dispatch_argv(argv: list[str]) -> list[str]:
-    """摘掉入口开关，剩下的才是要交给命令行的参数。
+    """摘掉入口开关与启动覆盖项，剩下的才是要交给命令行的参数。
 
     ``--cli`` / ``--main`` / ``--headless`` 是给 :func:`should_launch_main` 看
     的，不是命令：``python -m albuswall --cli help`` 的客户端拿到的是
-    ``["help"]``。
+    ``["help"]``。主实例的 ``--config`` / ``--config-name`` / ``--path`` 同理
+    （见 :func:`startup`）——它们连同各自的值一起摘掉，客户端不会把开关当成
+    命令参数。
     """
-    return [token for token in argv if token not in MODE_FLAGS]
+    return [token for token in startup(argv).rest if token not in MODE_FLAGS]
+
+
+def startup(argv: list[str] | None = None) -> Startup:
+    """主实例的位置覆盖项（:mod:`albuswall.startup`），坏参数即用法错误。
+
+    ``--config`` / ``--config-name`` / ``--path`` 只在 ``--main`` /
+    ``--headless`` 出现时生效（见 :data:`albuswall.startup.MAIN_FLAGS`）；没有
+    那两个开关时它返回惰性结果，调用方拿到的 ``config_file`` 是 ``None``、
+    ``paths`` 是空的。
+
+    Raises:
+        SystemExit: 参数不合法（开关缺值、目录名不认识、指定的配置文件不存在），
+            退出码 ``int(ExitCode.USAGE_ERROR)``。
+    """
+    try:
+        return parse_startup(argv)
+    except StartupError as e:
+        _logger.error("bad startup arguments: %s", e)
+        raise SystemExit(int(ExitCode.USAGE_ERROR)) from e
 
 
 def is_headless(argv: list[str] | None = None) -> bool:

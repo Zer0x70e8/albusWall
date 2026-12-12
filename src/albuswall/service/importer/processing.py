@@ -151,7 +151,7 @@ class ProcessResult:
 
     三态语义：
 
-    * ``"ok"``   —— 产出资产，``dto`` 必填，调用方走 ``finalize_candidate``；
+    * ``"ok"``   —— 产出资产，``dto`` 必填，调用方走 ``ImportService._finalize``；
     * ``"skip"`` —— 主动跳过（路径非法 / 魔数不认识），``reason`` 说明原因，
       候选落 ``SKIPPED``，**不算失败**；
     * ``"fail"`` —— 真失败（文件消失 / 读取异常），候选落 ``FAILED``。

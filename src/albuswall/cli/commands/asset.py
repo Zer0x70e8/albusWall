@@ -7,10 +7,24 @@
 handler 直接在 IPC 工作线程调用即可 —— 与 ``source.*`` 需要回主线程不同，
 这里**不需要** ``MainLoopService``。
 
-分层边界：本模块只 ``container.require`` 四个 **service**
+分层边界：本模块只 ``container.require`` 五个 **service**
 （``view_service`` / ``asset_ops_service`` / ``asset_tag_service`` /
-``thumbnail_service``），不碰仓储与 DTO 之外的基础设施
-（``tests/test_handlers_contract.py`` 有 AST 断言）。
+``thumbnail_service`` / ``availability_service``），不碰仓储与 DTO 之外的
+基础设施（``tests/test_handlers_contract.py`` 有 AST 断言）。
+
+可见性开关（``--deleted`` / ``--hidden`` / ``--offline``）
+---------------------------------------------------------
+默认读命令与界面口径**完全一致**：软删、源删除、用户隐藏、拔盘四种原因的
+资产都不出现，按 uuid 也取不到。三种旗标分别放行对应原因（可叠加）：
+
+===========================  ==============================================
+``--deleted``                回收站那批（单张软删 + 整源软删）
+``--hidden``                 被用户主动隐藏的
+``--offline``                源此刻离线（拔盘 / 挂载失败 / 目录消失）的
+===========================  ==============================================
+
+翻译只有一处：``dto.visibility.visibility_for``。``asset.offline`` 是"离线
+影响面"的专用视图（默认口径 = 源要是在线就看得见的那批）。
 
 返回约定
 --------
@@ -29,6 +43,11 @@ from uuid import UUID
 from ..command import CommandRegistry
 from ..command.exceptions import BadRequest
 from albuswall.core import Container
+from albuswall.dto.visibility import (
+    VISIBLE_IF_ONLINE,
+    AssetVisibility,
+    visibility_for,
+)
 
 from ._namespace import register_namespace
 from ._params import as_bool, as_int, as_uuid, flag, opt, paging_params, pos
@@ -89,6 +108,17 @@ def _uuid_list(value: Any, *, field: str) -> list[UUID]:
     raise BadRequest(f"{field}: expected a uuid or a list of uuids")
 
 
+def _visibility(
+        deleted: Any, offline: Any, hidden: Any,
+) -> AssetVisibility:
+    """三个旗标 → 一个可见性过滤器（旗标语义见模块 docstring）。"""
+    return visibility_for(
+        deleted=as_bool(deleted, field="deleted"),
+        offline=as_bool(offline, field="offline"),
+        hidden=as_bool(hidden, field="hidden"),
+    )
+
+
 # ==================== 装配 ====================
 
 def setup(registry: CommandRegistry, container: Container) -> None:
@@ -97,6 +127,8 @@ def setup(registry: CommandRegistry, container: Container) -> None:
     tagging = container.require("asset_tag_service")
     # 缩略图只用来「请求 / 查路径」，不参与写路径。
     thumbs = container.require("thumbnail_service")
+    # 可用性：只用来「列离线源下的资产」与判断"要不要包含离线"。
+    availability = container.require("availability_service")
 
     # ---------------- 读 ----------------
     @registry.command(
@@ -105,17 +137,26 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(
             pos("album_uuid", help="相簿 uuid（All / Trash 也可）"),
             *paging_params(default=50),
+            flag("deleted", help="包含回收站里的资产"),
+            flag("hidden", help="包含被用户隐藏的资产"),
+            flag("offline", help="包含源当前离线（拔盘）的资产"),
         ),
     )
     def asset_list(
             album_uuid: str,
             limit: int = 50,
             offset: int = 0,
+            deleted: bool = False,
+            hidden: bool = False,
+            offline: bool = False,
     ) -> list[dict[str, Any]]:
         album = as_uuid(album_uuid, field="album_uuid")
         limit = as_int(limit, field="limit", minimum=1, maximum=500)
         offset = as_int(offset, field="offset", minimum=0)
-        return _asset_rows(view.list_assets(album, offset=offset, limit=limit))
+        return _asset_rows(view.list_assets(
+            album, offset=offset, limit=limit,
+            visibility=_visibility(deleted, offline, hidden),
+        ))
 
     @registry.command(
         "asset.get",
@@ -123,22 +164,42 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(
             pos("asset_uuid", help="资产 uuid"),
             flag("deleted", help="包含回收站里的资产"),
+            flag("hidden", help="包含被用户隐藏的资产"),
+            flag("offline", help="包含源当前离线（拔盘）的资产"),
         ),
     )
-    def asset_get(asset_uuid: str, deleted: bool = False) -> Optional[dict]:
+    def asset_get(
+            asset_uuid: str,
+            deleted: bool = False,
+            hidden: bool = False,
+            offline: bool = False,
+    ) -> Optional[dict]:
         uuid = as_uuid(asset_uuid, field="asset_uuid")
-        asset = view.get_asset(uuid, include_deleted=as_bool(
-            deleted, field="deleted"))
+        asset = view.get_asset(
+            uuid, visibility=_visibility(deleted, offline, hidden))
         return None if asset is None else _jsonable(asset)
 
     @registry.command(
         "asset.uuids",
         help_="按相册列出资产 uuid（只给导航用的轻量清单）",
-        params=(pos("album_uuid", help="相簿 uuid"),),
+        params=(
+            pos("album_uuid", help="相簿 uuid"),
+            flag("deleted", help="包含回收站里的资产"),
+            flag("hidden", help="包含被用户隐藏的资产"),
+            flag("offline", help="包含源当前离线（拔盘）的资产"),
+        ),
     )
-    def asset_uuids(album_uuid: str) -> list[str]:
+    def asset_uuids(
+            album_uuid: str,
+            deleted: bool = False,
+            hidden: bool = False,
+            offline: bool = False,
+    ) -> list[str]:
         album = as_uuid(album_uuid, field="album_uuid")
-        return [str(u) for u in view.get_asset_uuids(album)]
+        return [
+            str(u) for u in view.get_asset_uuids(
+                album, visibility=_visibility(deleted, offline, hidden))
+        ]
 
     @registry.command(
         "asset.path",
@@ -147,18 +208,23 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             pos("uuid", help="资产 uuid 或相簿 uuid"),
             flag("album", help="把 uuid 当作相簿，取封面路径"),
             flag("deleted", help="包含回收站里的资产"),
+            flag("hidden", help="包含被用户隐藏的资产"),
+            flag("offline", help="包含源当前离线（拔盘）的资产"),
         ),
     )
     def asset_path(
-            uuid: str, album: bool = False, deleted: bool = False,
+            uuid: str,
+            album: bool = False,
+            deleted: bool = False,
+            hidden: bool = False,
+            offline: bool = False,
     ) -> dict[str, Any]:
         target = as_uuid(uuid, field="uuid")
-        include_deleted = as_bool(deleted, field="deleted")
+        visibility = _visibility(deleted, offline, hidden)
         path = (
-            view.get_cover_full_path(target, include_deleted=include_deleted)
+            view.get_cover_full_path(target, visibility=visibility)
             if as_bool(album, field="album")
-            else view.get_asset_full_path(
-                target, include_deleted=include_deleted)
+            else view.get_asset_full_path(target, visibility=visibility)
         )
         return {"uuid": str(target), "path": path}
 
@@ -176,6 +242,52 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             "missing": [str(u) for u in classified.missing],
         }
 
+    @registry.command(
+        "asset.offline",
+        help_="列出源**当前离线**（拔盘）的资产：排障 / 统计专用",
+        params=(
+            opt("limit", type=int, default=200,
+                help="最多返回多少条（0 = 不设上限）"),
+            flag("deleted", help="连回收站里的资产一起算"),
+            flag("hidden", help="连被用户隐藏的资产一起算"),
+            flag("count", help="只回计数，不回明细"),
+        ),
+    )
+    def asset_offline(
+            limit: int = 200,
+            deleted: bool = False,
+            hidden: bool = False,
+            count: bool = False,
+    ) -> dict[str, Any]:
+        """离线源下的资产清单（"离线影响面"）。
+
+        这不是分页读路径：它的用途是"盘拔了，到底有多少东西看不见了"。
+        默认口径 ``VISIBLE_IF_ONLINE`` = **源要是在线就看得见的那批** ——
+        软删 / 用户隐藏本来就不该出现，拔不拔盘与它们无关。``--count`` 给
+        总量，明细默认封顶 200 条（``--limit 0`` 表示不封顶）。
+        """
+        visibility = VISIBLE_IF_ONLINE
+        if as_bool(deleted, field="deleted") or as_bool(hidden, field="hidden"):
+            visibility = _visibility(deleted, True, hidden)
+        cap = as_int(limit, field="limit", minimum=0)
+        offline_ids = availability.offline_source_ids()
+        payload: dict[str, Any] = {
+            "offline_sources": list(offline_ids),
+            "total": availability.offline_asset_count(visibility=visibility),
+        }
+        if as_bool(count, field="count"):
+            return payload
+        payload["assets"] = [
+            {
+                "uuid": str(uuid),
+                "availability": _jsonable(availability.asset_state_of(uuid)),
+            }
+            for uuid in availability.offline_asset_uuids(
+                limit=cap, visibility=visibility)
+        ]
+        payload["truncated"] = len(payload["assets"]) < payload["total"]
+        return payload
+
     # ---------------- 写 ----------------
     @registry.command(
         "asset.favorite",
@@ -188,6 +300,28 @@ def setup(registry: CommandRegistry, container: Container) -> None:
     def asset_favorite(asset_uuid: str, value: bool) -> dict[str, Any]:
         uuid = as_uuid(asset_uuid, field="asset_uuid")
         return _jsonable(ops.set_favorite(uuid, as_bool(value, field="value")))
+
+    @registry.command(
+        "asset.hide",
+        help_="隐藏一批资产（不删、不进回收站，只是默认看不见；可 unhide）",
+        params=(pos("asset_uuids", help="uuid 或 uuid 列表"),),
+    )
+    def asset_hide(asset_uuids: Any) -> dict[str, Any]:
+        return _jsonable(
+            ops.set_hidden(
+                _uuid_list(asset_uuids, field="asset_uuids"), hidden=True)
+        )
+
+    @registry.command(
+        "asset.unhide",
+        help_="取消隐藏（与 asset.hide 对称，幂等）",
+        params=(pos("asset_uuids", help="uuid 或 uuid 列表"),),
+    )
+    def asset_unhide(asset_uuids: Any) -> dict[str, Any]:
+        return _jsonable(
+            ops.set_hidden(
+                _uuid_list(asset_uuids, field="asset_uuids"), hidden=False)
+        )
 
     @registry.command(
         "asset.trash",
@@ -335,14 +469,19 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(
             pos("asset_uuids", help="uuid 或 uuid 列表"),
             flag("deleted", help="包含回收站里的资产"),
+            flag("hidden", help="连被用户隐藏的资产也排"),
+            flag("offline", help="连源当前离线（拔盘）的资产也排"),
         ),
     )
     def asset_thumbnail_request(
-            asset_uuids: Any, deleted: bool = False,
+            asset_uuids: Any,
+            deleted: bool = False,
+            hidden: bool = False,
+            offline: bool = False,
     ) -> dict[str, Any]:
         uuids = _uuid_list(asset_uuids, field="asset_uuids")
         submitted = thumbs.request_bulk(
-            uuids, include_deleted=as_bool(deleted, field="deleted"),
+            uuids, visibility=_visibility(deleted, offline, hidden),
         )
         return {"requested": len(uuids), "submitted": submitted}
 
@@ -353,9 +492,16 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             pos("asset_uuid", help="资产 uuid"),
             opt("spec", default="medium",
                 help="small / medium / large"),
+            flag("offline", help="源离线时也回旧路径（诊断用）"),
+            flag("hidden", help="被用户隐藏的资产也回路径（诊断用）"),
         ),
     )
-    def asset_thumbnail_path(asset_uuid: str, spec: str = "medium") -> dict:
+    def asset_thumbnail_path(
+            asset_uuid: str,
+            spec: str = "medium",
+            offline: bool = False,
+            hidden: bool = False,
+    ) -> dict:
         from albuswall.common.enums import ThumbSpec
 
         uuid = as_uuid(asset_uuid, field="asset_uuid")
@@ -369,7 +515,10 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         return {
             "uuid": str(uuid),
             "spec": thumb_spec.value,
-            "path": thumbs.get_thumbnail_path(str(uuid), thumb_spec),
+            "path": thumbs.get_thumbnail_path(
+                str(uuid), thumb_spec,
+                visibility=_visibility(False, offline, hidden),
+            ),
         }
 
     # ---- 命名空间入口（与 ``task`` 同一形状）----

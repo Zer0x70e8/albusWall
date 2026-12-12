@@ -5,7 +5,7 @@
 
 * ``dto.thumbnail.paths``   —— 共享值对象 ``ThumbnailPaths``（两侧都允许 import）；
 * ``dto.thumbnail.query``   —— 读路径返回的行 / 统计
-  （``MissingThumbnailRow`` / ``ThumbnailHashRow`` / ``ThumbnailStats``）；
+  （``MissingThumbnailRow`` / ``ThumbnailStats``）；
 * ``dto.thumbnail.command`` —— 命令侧输入与结果
   （``ThumbnailTaskInput`` / ``ThumbnailResult``）。
 
@@ -15,11 +15,10 @@
 
 from .command import ThumbnailResult, ThumbnailTaskInput
 from .paths import ThumbnailPaths
-from .query import MissingThumbnailRow, ThumbnailHashRow, ThumbnailStats
+from .query import MissingThumbnailRow, ThumbnailStats
 
 __all__ = [
     "MissingThumbnailRow",
-    "ThumbnailHashRow",
     "ThumbnailPaths",
     "ThumbnailResult",
     "ThumbnailStats",

@@ -129,6 +129,30 @@ class FavoriteResult:
 
 
 # ──────────────────────────────────────────────────────────────────────
+# 用户隐藏
+# ──────────────────────────────────────────────────────────────────────
+@dataclass(frozen=True, slots=True)
+class HiddenResult:
+    """``AssetOpsService.set_hidden`` 的结果。
+
+    ``changed`` / ``unchanged`` / ``missing`` 三列**互斥**，与 ``TrashResult``
+    同一契约：
+
+    * ``changed``   —— 值真的被改写的 uuid（撤销栈只认这一列）；
+    * ``unchanged`` —— 已经是目标值的（幂等：重复隐藏不算变更）；
+    * ``missing``   —— ``assets`` 里根本没有这些行。
+
+    ``hidden`` 是本次的目标值（``True`` = 隐藏，``False`` = 取消隐藏），
+    撤销时直接取反即可。
+    """
+
+    hidden: bool = True
+    changed: tuple[UUID, ...] = ()
+    unchanged: tuple[UUID, ...] = ()
+    missing: tuple[UUID, ...] = ()
+
+
+# ──────────────────────────────────────────────────────────────────────
 # 回收站
 # ──────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True, slots=True)

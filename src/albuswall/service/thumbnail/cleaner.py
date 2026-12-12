@@ -44,6 +44,7 @@ from albuswall.configue import configclass
 from albuswall.configue.bootstrap import CONFIG_FILE_NAME
 from albuswall.configue.exceptions import ConfigueError as ConfigError
 from albuswall.log import Logger, getLogger
+from albuswall.service.shared import Described
 from albuswall.utils.platform_paths import platform_cache_root
 from albuswall.utils.session_marker import SessionMarker
 from albuswall.utils.xdg_thumbnail import (
@@ -244,7 +245,7 @@ class OrphanCleanupReport:
         return sum(o.size for o in self.orphans)
 
 
-class ThumbnailCleaner:
+class ThumbnailCleaner(Described):
     """缩略图孤儿清理器。配置（含 root）通过构造参数注入。
 
     两种模式的扫描 / 清理逻辑完全相同，因为布局已经同构：
@@ -260,14 +261,11 @@ class ThumbnailCleaner:
         self._config = config
         self._log = log or _logger
 
-    def describe(self, *, verbose: bool = False) -> str:
-        base = (
-            f"ThumbnailCleaner(enabled={self._config.enabled}, "
-            f"root={self._config.root})"
-        )
+    def _describe_fields(self, *, verbose: bool):
+        yield f"enabled={self._config.enabled}"
+        yield f"root={self._config.root}"
         if verbose:
-            base = base[:-1] + f", min_age={self._config.min_age_seconds})"
-        return base
+            yield f"min_age={self._config.min_age_seconds}"
 
     # ------------------------------------------------------------------ #
     # 公共 API

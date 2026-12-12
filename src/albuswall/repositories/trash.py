@@ -71,35 +71,6 @@ class TrashRepository(BaseRepository):
             (asset_id,),
         )
 
-    def get_deleted_by_uuid(
-            self, asset_uuid: Union[UUID, str]
-    ) -> Optional[TrashedAsset]:
-        """按 uuid 取回收站里的单行（只在 ``is_deleted = 1`` 时命中）。
-
-        做什么：``SELECT ... FROM assets WHERE uuid = ? AND is_deleted = 1``。
-        返回：``TrashedAsset``（含内部 ``id``，仅供 ``TrashService`` 做
-        uuid→id 桥接使用，不对外暴露）；不在回收站 / uuid 不存在 → ``None``。
-        抛：不抛（非法 uuid → ``None``）。
-        前置条件：无。
-        原子性：单条只读查询，非事务；与后续 ``restore_batch`` 之间非原子
-        （并发恢复会让 UPDATE 变成 0 行，由调用链按"实际恢复"记账）。
-        关系：``get_deleted(asset_id)`` 的 uuid 版；前者保留给既有 id 面
-        调用点，两者不互相替代。
-        """
-        try:
-            uuid = as_uuid_str(to_uuid(asset_uuid))
-        except (ValueError, AttributeError, TypeError):
-            return None
-        return self._fetch_one_dto(
-            TrashedAsset,
-            f"""
-            SELECT {self._LIST_COLUMNS}
-              FROM assets
-             WHERE uuid = ? AND is_deleted = 1
-            """,
-            (uuid,),
-        )
-
     def list_deleted_by_uuids(
             self, asset_uuids: Sequence[Union[UUID, str]]
     ) -> List[TrashedAsset]:

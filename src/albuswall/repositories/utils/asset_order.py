@@ -7,8 +7,13 @@
 
 契约（与 schema 的排序索引对齐）::
 
-    active  : {p}taken_at IS NULL, {p}taken_at DESC, {p}id DESC
-    deleted : {p}deleted_at IS NULL, {p}deleted_at DESC, {p}id DESC
+    active            : {p}taken_at IS NULL, {p}taken_at DESC, {p}id DESC
+    offline / hidden  : 同 active（库视图按拍摄时间排，与「全部」一致）
+    deleted           : {p}deleted_at IS NULL, {p}deleted_at DESC, {p}id DESC
+
+``offline`` / ``hidden`` 是**库视图**（源离线 / 用户隐藏），它们排的是"活着的"
+资产，所以复用 active 的键 —— 同一张图在「全部」和「未被挂载」里的相对位置
+因此一致，翻页不会跳。
 
 ``{p}`` 是表别名前缀（``""`` 或 ``"a."``）。``id`` 作为 tie-break，
 保证顺序唯一确定，索引见 ``idx_assets_active_taken_id`` /
@@ -25,8 +30,14 @@ __all__ = [
     "order_by",
 ]
 
+_TAKEN_AT_ORDER: Final[str] = (
+    "{p}taken_at IS NULL, {p}taken_at DESC, {p}id DESC"
+)
+
 ASSET_ORDER_SQL: Final[dict[str, str]] = {
-    "active": "{p}taken_at IS NULL, {p}taken_at DESC, {p}id DESC",
+    "active": _TAKEN_AT_ORDER,
+    "offline": _TAKEN_AT_ORDER,
+    "hidden": _TAKEN_AT_ORDER,
     "deleted": "{p}deleted_at IS NULL, {p}deleted_at DESC, {p}id DESC",
 }
 

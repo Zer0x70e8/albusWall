@@ -160,6 +160,10 @@ class SettingView(Retranslatable, QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SettingSetting")
+        # 样式表给这一页的「浮岛卡片」底（主题 main_window.qss §1.13）。裸
+        # QWidget **不画**样式表背景 —— 没有这个属性，`#SettingSetting` 的
+        # background / border-radius 全都不落地（v2 那条浅色渐变就是这么失效的）。
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self._summary_text = ""
         #: 单条设置的例外（默认空表 = 全部照类型判断；由 :meth:`set_row_overrides` 注入）。

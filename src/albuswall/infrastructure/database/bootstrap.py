@@ -2,11 +2,10 @@
 """"""
 
 from albuswall.configue import configclass
-from albuswall.configue.bootstrap import CONFIG_FILE_NAME
-from albuswall.configue.bootstrap import Files, Paths
+from albuswall.configue.bootstrap import CONFIG_FILE_NAME, Files, Paths
 from albuswall.core import Application, Container
 
-from .connector import Connector
+from .connector import CACHE_SCHEMA_FILE, Connector
 
 
 # noinspection bad-assignment
@@ -40,6 +39,17 @@ def _settings() -> dict[str, object]:
 def register_database(
         container: Container
 ):
+    """登记两个连接器：``db``（主库）与 ``cache_db``（缓存库）。
+
+    两个库都是「[path] 目录 + [files] 文件名」拼出来的，值与其它内置项同源：
+    目录来自 ``Paths()``（``[path] data`` / ``[path] cache``），文件名来自
+    ``Files()``（``[files] db`` / ``[files] cache_db``）。所以换库位置 / 改文件名
+    是配置层的事，这里不写死任何路径。
+
+    为什么缓存库是独立文件：它的内容（导入候选）是派生数据——整份删掉只会
+    丢导入进度，不会丢用户数据。它和主库之间没有外键（跨库约束表达不出来），
+    因此也不存在"删了缓存库会破坏主库"的引用。
+    """
     def _make_connector() -> Connector:
         # 类视图读默认命名空间里的 ``[files] db`` / ``[path] data``：
         # register_database 在 _boot 的 setup_config 之后（phase 6）才调用，
@@ -49,12 +59,24 @@ def register_database(
             must_exist=bool(_settings()["must_exist"]),
         )
 
+    def _make_cache_connector() -> Connector:
+        # 缓存库落在 ``[path] cache``（"可以随时重建的派生文件"目录），
+        # 用缓存库自己的 schema；``must_exist`` 不适用：缓存库天生可缺，
+        # 缺了就当空的建出来。
+        return Connector(
+            Paths().cache / Files().cache_db,
+            schema_file=CACHE_SCHEMA_FILE,
+        )
+
     container.register("db", _make_connector, returns=Connector)
+    container.register("cache_db", _make_cache_connector, returns=Connector)
 
     @Application.on_init
     def _keep_db_alive():
         container.get("db").keep_alive()  # 主线程持锚
+        container.get("cache_db").keep_alive()
 
     @Application.on_exit
     def _release_db_alive():
+        container.get("cache_db").release_keep_alive()
         container.get("db").release_keep_alive()

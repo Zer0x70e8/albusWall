@@ -25,19 +25,17 @@ from albuswall.dto.album import Asset
 from albuswall.dto.sentinel import UNSET
 from albuswall.dto.tag.command import TagCreate, TagUpdate
 from albuswall.dto.tag.query import Tag, TagAlias
-from albuswall.dto.utils import normalize_tag_name, to_uuid
+from albuswall.dto.utils import UUIDLike, normalize_tag_name, to_uuid
 from albuswall.utils.time import now_str
 
 from .base import BaseRepository
 from .utils.asset_order import order_by
 from .utils.sql_helpers import as_uuid_str, chunked, placeholders
 from .utils.types import UuidKeyed
-from .utils.visibility import active_asset_where
-
-_UUIDLike = UUID | str
+from .utils.visibility import lifecycle_asset_where
 
 # 「可见资产」条件（含 source 可见性）；标签统计 / 标签内列表共用。
-_ACTIVE_ASSET_WHERE_A = active_asset_where("a")
+_ACTIVE_ASSET_WHERE_A = lifecycle_asset_where("a")
 
 # scope → assets（别名 a）条件；标签内列表 / 标签搜索共用。
 _TAG_SCOPE_WHERE_A = {
@@ -135,19 +133,7 @@ class TagRepository(BaseRepository):
     # 标签枚举 / 单个标签
     # ==================================================================
 
-    def list_tag_uuids(self) -> list[UUID]:
-        """所有未被软删除的标签 uuid（按 sort_order, id 排序）。"""
-        rows = self._fetchall(
-            """
-            SELECT uuid
-              FROM tags
-             WHERE is_deleted = 0
-             ORDER BY sort_order ASC, id ASC
-            """
-        )
-        return [to_uuid(row["uuid"]) for row in rows]
-
-    def get_tag(self, tag_uuid: _UUIDLike) -> Optional[Tag]:
+    def get_tag(self, tag_uuid: UUIDLike) -> Optional[Tag]:
         """按 uuid 获取未被软删除的标签 DTO。
 
         父链以 uuid 暴露（``parent_uuid``），不泄露内部 ``tags.id``；
@@ -166,7 +152,7 @@ class TagRepository(BaseRepository):
         ``parent_uuid`` 仍如实返回该软删标签的 uuid（不把孤儿伪装成根节点），
         是否可见由 service 层决定。
 
-        排序与 ``list_tag_uuids`` 一致（sort_order, id），便于对齐展示顺序。
+        排序与 ``list_tags`` 自身一致（sort_order, id），便于对齐展示顺序。
         """
         return self._fetch_all_dtos(
             Tag,
@@ -180,7 +166,7 @@ class TagRepository(BaseRepository):
             self,
             keyword: str,
             *,
-            album_uuid: Optional[_UUIDLike] = None,
+            album_uuid: Optional[UUIDLike] = None,
             scope: str = "active",
             limit: int = 20,
     ) -> list[tuple[Tag, int]]:
@@ -260,8 +246,8 @@ class TagRepository(BaseRepository):
     # 资产 <-> 标签
     # ==================================================================
 
-    def get_tag_uuids_of_asset(self, asset_uuid: _UUIDLike) -> list[UUID]:
-        """包含该资产的所有可见标签 uuid（排序同 list_tag_uuids）。"""
+    def get_tag_uuids_of_asset(self, asset_uuid: UUIDLike) -> list[UUID]:
+        """包含该资产的所有可见标签 uuid（排序同 ``list_tags``）。"""
         rows = self._fetchall(
             f"""
             SELECT t.uuid
@@ -277,7 +263,7 @@ class TagRepository(BaseRepository):
         )
         return [to_uuid(row["uuid"]) for row in rows]
 
-    def get_tags_of_asset(self, asset_uuid: _UUIDLike) -> list[Tag]:
+    def get_tags_of_asset(self, asset_uuid: UUIDLike) -> list[Tag]:
         """单资产的所有可见标签完整 DTO（详情页用）。
 
         仅返回 ``tags.is_deleted = 0`` 且资产本身可见的标签；
@@ -299,7 +285,7 @@ class TagRepository(BaseRepository):
             (as_uuid_str(asset_uuid),),
         )
 
-    def count_assets(self, tag_uuid: _UUIDLike) -> int:
+    def count_assets(self, tag_uuid: UUIDLike) -> int:
         row = self._fetchone(
             f"""
             SELECT COUNT(*) AS cnt
@@ -315,7 +301,7 @@ class TagRepository(BaseRepository):
         return int(row["cnt"]) if row else 0
 
     def count_assets_bulk(
-            self, tag_uuids: Sequence[_UUIDLike]
+            self, tag_uuids: Sequence[UUIDLike]
     ) -> UuidKeyed[int]:
         """批量统计标签下的可见资产数量。
 
@@ -357,7 +343,7 @@ class TagRepository(BaseRepository):
 
     def list_assets(
             self,
-            tag_uuid: _UUIDLike,
+            tag_uuid: UUIDLike,
             offset: int = 0,
             limit: int = 100,
     ) -> list[Asset]:
@@ -386,7 +372,7 @@ class TagRepository(BaseRepository):
 
     def list_asset_uuids_by_tag(
             self,
-            tag_uuid: _UUIDLike,
+            tag_uuid: UUIDLike,
             *,
             scope: str = "active",
     ) -> list[UUID]:
@@ -413,7 +399,7 @@ class TagRepository(BaseRepository):
 
     def list_asset_uuids_by_tags(
             self,
-            tag_uuids: Sequence[_UUIDLike],
+            tag_uuids: Sequence[UUIDLike],
             *,
             scope: str = "active",
     ) -> list[UUID]:
@@ -500,7 +486,7 @@ class TagRepository(BaseRepository):
                 return None
             raise
 
-    def update(self, tag_uuid: _UUIDLike, patch: TagUpdate) -> bool:
+    def update(self, tag_uuid: UUIDLike, patch: TagUpdate) -> bool:
         """PATCH 更新标签；空 patch 或目标不存在返回 False。
 
         改名时同步重算 ``norm_name``（派生值由 ``TagUpdate`` 提供），
@@ -542,7 +528,7 @@ class TagRepository(BaseRepository):
         return cursor.rowcount > 0
 
     def find_by_name(
-            self, parent_uuid: Optional[_UUIDLike], name: str
+            self, parent_uuid: Optional[UUIDLike], name: str
     ) -> Optional[UUID]:
         """按同层 + 名字查标签 uuid；不存在返回 None。
 
@@ -578,7 +564,7 @@ class TagRepository(BaseRepository):
     # 写：软删 / 恢复 / 移动 / 存在性
     # ==================================================================
 
-    def soft_delete(self, tag_uuid: _UUIDLike) -> bool:
+    def soft_delete(self, tag_uuid: UUIDLike) -> bool:
         """软删除单个标签（幂等：已软删返回 False）。
 
         **不做级联**，与 ``AssetRepository.soft_delete`` 保持一致：
@@ -603,7 +589,7 @@ class TagRepository(BaseRepository):
         )
         return cursor.rowcount > 0
 
-    def restore(self, tag_uuid: _UUIDLike) -> bool:
+    def restore(self, tag_uuid: UUIDLike) -> bool:
         """恢复软删标签（幂等：未删除返回 False）。
 
         **不校验父链**：若父标签仍处于软删状态，恢复后的标签会
@@ -630,8 +616,8 @@ class TagRepository(BaseRepository):
 
     def move(
             self,
-            tag_uuid: _UUIDLike,
-            new_parent_uuid: Optional[_UUIDLike],
+            tag_uuid: UUIDLike,
+            new_parent_uuid: Optional[UUIDLike],
     ) -> bool:
         """把标签移动到新父下（``new_parent_uuid is None`` 表示移到根）。
 
@@ -691,7 +677,7 @@ class TagRepository(BaseRepository):
             raise
 
     def exists(
-            self, tag_uuid: _UUIDLike, *, include_deleted: bool = False
+            self, tag_uuid: UUIDLike, *, include_deleted: bool = False
     ) -> bool:
         """标签是否存在。
 
@@ -721,7 +707,7 @@ class TagRepository(BaseRepository):
     #     None / False，由 service 翻译成显式异常。
 
     def list_aliases(
-            self, parent_uuid: Optional[_UUIDLike] = None,
+            self, parent_uuid: Optional[UUIDLike] = None,
     ) -> list[TagAlias]:
         """枚举别名；``parent_uuid`` 为 None 时返回**全部**别名。
 
@@ -743,7 +729,7 @@ class TagRepository(BaseRepository):
             _alias_sql(where="al.parent_tag_id IS NULL"))
         return [TagAlias.from_row(r) for r in rows]
 
-    def get_alias(self, alias_uuid: _UUIDLike) -> Optional[TagAlias]:
+    def get_alias(self, alias_uuid: UUIDLike) -> Optional[TagAlias]:
         """按 uuid 取单个别名（不存在返回 None）。"""
         rows = self._fetchall(
             _alias_sql(where="al.uuid = ?"), (as_uuid_str(alias_uuid),),
@@ -752,7 +738,7 @@ class TagRepository(BaseRepository):
 
     def find_alias_by_name(
             self,
-            parent_uuid: Optional[_UUIDLike],
+            parent_uuid: Optional[UUIDLike],
             name: str,
     ) -> Optional[TagAlias]:
         """同层按名称查别名（``norm_name`` 归一化后比较）。"""
@@ -772,8 +758,8 @@ class TagRepository(BaseRepository):
     def create_alias(
             self,
             name: str,
-            target_uuid: _UUIDLike,
-            parent_uuid: Optional[_UUIDLike] = None,
+            target_uuid: UUIDLike,
+            parent_uuid: Optional[UUIDLike] = None,
     ) -> Optional[UUID]:
         """创建别名，返回新 uuid；父/目标不存在或同层重名返回 None。"""
         new_uuid = str(uuid.uuid4())
@@ -814,7 +800,7 @@ class TagRepository(BaseRepository):
                 return None
             raise
 
-    def delete_alias(self, alias_uuid: _UUIDLike) -> bool:
+    def delete_alias(self, alias_uuid: UUIDLike) -> bool:
         """删别名（硬删：别名没有"软删"语义，也不承载数据）。"""
         cursor = self._execute(
             "DELETE FROM tag_aliases WHERE uuid = ?",

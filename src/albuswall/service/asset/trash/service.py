@@ -37,6 +37,14 @@ SQLite 无法持久化单调时钟，跨进程重启无意义。务实做法：
 
 这是**有意的保守**——宁可垃圾箱滞留，不可错杀。若业务可接受更激进的
 语义，调大 ``ADVANCE_PER_CYCLE`` 或放宽 ``FORWARD_SKEW``。
+
+信号
+----
+物理清除成功后发 :attr:`assets_purged`（契约 ``cb(sender: TrashService, *,
+asset_uuids: tuple[str, ...])``）：定时清理跑在调度器的线程上，界面没有别的
+办法知道"回收站里那几张已经真的没了"，只能等用户切页。用户手动清空走
+``AssetOpsService.empty_trash``（那里另有 ``assets_changed``），两条路径因此
+都能让界面追平。
 """
 
 import shutil
@@ -57,6 +65,12 @@ from albuswall.dto.asset.events import (
 )
 from albuswall.dto.utils import to_uuid
 from albuswall.log import getLogger
+from albuswall.service.shared import (
+    Described,
+    emit_quietly,
+    to_restore_conflict_reason,
+)
+from albuswall.utils.signals import SignalDescriptor
 from albuswall.utils.time import format_iso, parse_iso
 from albuswall.dto.trash import (
     CleanupReport,
@@ -76,24 +90,9 @@ from albuswall.repositories.trash import (
 
 _logger = getLogger(__name__)
 
-# 底层 ``RestoreConflict.reason`` 目前只有 ``"path_conflict"``（唯一索引
-# ``idx_assets_source_file_path_active`` 冲突）。向枚举翻译时**不裸调用**
-# ``RestoreConflictReason(raw)``——未知取值会让恢复整体抛 ``ValueError``，
-# 冲突反而变成崩溃。未知一律降级 ``UNKNOWN``。
-_CONFLICT_REASON_MAP = {
-    "path_conflict": RestoreConflictReason.PATH_CONFLICT,
-    "unique_constraint": RestoreConflictReason.UNIQUE_CONSTRAINT,
-    "invalid_state": RestoreConflictReason.INVALID_STATE,
-}
-
-
-def _to_conflict_reason(raw: object) -> RestoreConflictReason:
-    """把底层冲突原因（字符串 / 枚举 / None）翻译成领域枚举（永不抛）。"""
-    if isinstance(raw, RestoreConflictReason):
-        return raw
-    if raw is None:
-        return RestoreConflictReason.UNKNOWN
-    return _CONFLICT_REASON_MAP.get(str(raw), RestoreConflictReason.UNKNOWN)
+# 底层 ``RestoreConflict.reason`` 的翻译（字符串 → 领域枚举、未知降级
+# ``UNKNOWN``）统一走 ``service.shared``：``AssetOpsService`` 用的是同一张
+# 表、同一套规则，两处各写一份就是两份会漂移的契约。
 
 # ── 策略常量 ────────────────────────────────────────────────────────
 TRASH_GRACE = timedelta(days=30)
@@ -136,11 +135,15 @@ def utcnow() -> datetime:
 # 可直接参与 ``deleted_at <= ?`` 的字符串比较。
 
 
-class TrashService:
+class TrashService(Described):
     """垃圾箱用例编排。
 
     依赖两个 repo，不持有连接、不做事务——事务边界由 repo 层负责。
     """
+
+    #: 资产被**物理**清除（``SignalDescriptor``：lazy 且实例间共享）。
+    #: 契约：``cb(sender: TrashService, *, asset_uuids: tuple[str, ...])``
+    assets_purged = SignalDescriptor("assets_purged")
 
     def __init__(
             self,
@@ -168,19 +171,15 @@ class TrashService:
         """暴露单例水位状态，供 UI / 运维展示。"""
         return self._state.get()
 
-    def describe(self, *, verbose: bool = False) -> str:
+    def _describe_fields(self, *, verbose: bool):
         state = self.get_state()
-        base = (
-            f"TrashService(grace={TRASH_GRACE.days}d, "
-            f"watermark={state.last_observed_at})"
-        )
+        yield f"grace={TRASH_GRACE.days}d"
+        yield f"watermark={state.last_observed_at}"
         if verbose:
-            base = base[:-1] + (
-                f", trash={type(self._trash).__name__}, "
-                f"state={type(self._state).__name__}, "
-                f"clock={getattr(self._clock, '__name__', type(self._clock).__name__)})"
-            )
-        return base
+            yield f"trash={type(self._trash).__name__}"
+            yield f"state={type(self._state).__name__}"
+            clock = getattr(self._clock, "__name__", type(self._clock).__name__)
+            yield f"clock={clock}"
 
     # ────────────────────────────────────────────────────────────────
     # 恢复
@@ -251,22 +250,6 @@ class TrashService:
     # ────────────────────────────────────────────────────────────────
     # 恢复（uuid 面）
     # ────────────────────────────────────────────────────────────────
-    def restore_by_uuid(self, asset_uuid: Union[UUID, str]) -> RestoreResult:
-        """按 uuid 恢复单条资产（A4 / 原 G-R3）。
-
-        做什么：等价于 ``restore_by_uuids([asset_uuid])``——uuid→id 桥接
-        在**本层**完成，数字 id 不出 ``services/trash/``。
-        返回：``RestoreResult``（``restored`` / ``not_found`` /
-        ``conflicts``，全部是 uuid 面）。
-        抛：与 :meth:`restore` 一致（底层 sqlite 异常穿透）。
-        前置条件：资产应在回收站；不在 → 出现在 ``not_found``。
-        原子性：单条；与 ``restore`` 同——整批快路径失败时降级为逐条重试，
-        **不整批回滚**（一条冲突不影响其它条）。
-
-        关系：新包装（非替代），``restore(List[int])`` 行为不变。
-        """
-        return self.restore_by_uuids([asset_uuid])
-
     def restore_by_uuids(
             self, asset_uuids: Sequence[Union[UUID, str]]
     ) -> RestoreResult:
@@ -324,7 +307,7 @@ class TrashService:
         conflicts = tuple(
             UuidRestoreConflict(
                 asset_uuid=id_to_uuid[c.asset_id],
-                reason=_to_conflict_reason(c.reason),
+                reason=to_restore_conflict_reason(c.reason),
                 detail=c.file_path,
             )
             for c in report.conflicts
@@ -335,6 +318,20 @@ class TrashService:
             not_found=(*not_found, *vanished),
             conflicts=conflicts,
         )
+
+    # ────────────────────────────────────────────────────────────────
+    # 信号
+    # ────────────────────────────────────────────────────────────────
+    def _notify_purged(self, purged: Sequence[UUID]) -> None:
+        """广播 :attr:`assets_purged`（空清单不发：没有变化就没有事件）。"""
+        uuids = tuple(str(u) for u in purged)
+        if not uuids:
+            return
+        try:
+            emit_quietly(self.assets_purged, self, asset_uuids=uuids)
+        except Exception:  # noqa: BLE001 - 广播失败不影响已完成的清理
+            _logger.exception(
+                "emit assets_purged failed (count=%d)", len(uuids))
 
     # ────────────────────────────────────────────────────────────────
     # 定时清理（调度器周期调用，例如每小时一次）
@@ -398,6 +395,7 @@ class TrashService:
                 len(thumb_failures),
             )
 
+        self._notify_purged(purged)
         return CleanupReport(
             purged=purged,
             clock_jump=ClockJump(kind=kind, advised_cutoff=cutoff_iso),
@@ -425,6 +423,7 @@ class TrashService:
             "Trash emptied: purged=%d thumb_failures=%d",
             len(report.purged), len(report.thumb_failures),
         )
+        self._notify_purged(report.purged)
         return report
 
     # ────────────────────────────────────────────────────────────────

@@ -242,3 +242,31 @@ Shift+Esc → 一步收起
 * 高 DPI / 多显示器：所有几何都是手算 + 固定 px，`devicePixelRatio != 1` 时没验证。
 * 窗口拉伸到极小 / 极大时的表格列宽（`(w-1)//columns` 的取整在当前 12 列栅格上是否
   仍然对齐到设备像素）。
+
+---
+
+## 离线源（拔盘）的呈现
+
+服务层已经做完（**不要再改服务层来做界面效果**）：
+
+* 源可用性有唯一产地：`SourceStateService` 判定 → `AvailabilityService` 查询；
+* 资产可见性统一成一份定义（`HiddenReason`：软删 / 源删除 / 用户隐藏 / 源离线）
+  与一个参数（`AssetVisibility`），默认过滤，CLI 用
+  `--deleted` / `--hidden` / `--offline` 逐项放行；
+* 拔盘 / 插回会广播 `AvailabilityService.availability_changed`，
+  `MainPresenter._bind_backend` 已经把它接到"资产视图扇出"（网格会重拉）；
+* 相册页底栏是**库视图**：回收站 / 未挂载 / 被隐藏，各自的切片口径由
+  `ViewService.scope_visibility` 给出，界面不再自己判 scope。
+
+界面待做（按用户约定推迟）：
+
+| # | 待办 | 说明 |
+| --- | --- | --- |
+| 1 | 离线资产的**可见呈现** | 现在它们直接从网格里消失；需要一格"离线"占位（灰底 / 角标 + 源名），让用户知道"图还在，盘没插"，而不是怀疑照片丢了 |
+| 2 | ~~离线源的状态入口~~ | **已做（相册页）**：底栏三个库视图「回收站 / 未挂载 / 被隐藏」，见 `LibraryViewsSection`；还剩"导入源页显示 N 个源离线、影响 M 张"（文案与 `source.availability` 的 `summary` 同源） |
+| 3 | 打开离线资产时的解释 | 双击 / 空格应给"源已离线（UUID=… / 目录 …）"的提示，而不是静默无反应；文案可复用 `SourceAvailability` 的取值 |
+| 4 | 缩略图角标 | 缓存里的旧 PNG 仍然存在（`get_thumbnail_path(..., visibility=AssetVisibility.ALLOW_ALL)` 能拿到），画角标就用它 —— 别为了"看起来正常"把它当在线图用 |
+| 5 | 用户隐藏的入口 | 服务 / 命令 / 底栏视图都好了（`asset.hide`、`asset.unhide`、「被隐藏」视图），还缺**写入口**：网格右键菜单加"隐藏 / 取消隐藏"，以及详情页的同一动作 |
+
+数据侧兜底：这些都只是呈现问题。库里一行没删、CLI 全都能查到
+（`source.availability` / `asset.offline` / `asset.list --deleted --hidden --offline`）。

@@ -20,6 +20,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional, cast
 
+from albuswall.utils.normalize import normalize_path
+
 from ._path import _base_of, _full_path, as_base_dir
 from ._reader.events import Include, Raw
 from ._reader.ini import read_ini_events
@@ -62,6 +64,9 @@ __all__ = [
     "resolve_path",
     "resolve_source",
     "set_base_dir",
+    "set_file_path",
+    "clear_file_path",
+    "file_path_of",
     "unregister_reader",
 ]
 
@@ -169,6 +174,58 @@ def set_base_dir(base_dir: Any) -> Optional[Path]:
     """
     DEFAULTS.base_dir = as_base_dir(base_dir)
     return DEFAULTS.base_dir
+
+
+def set_file_path(file: ConfigFile, path: Any) -> Path:
+    """Pin one file key to an explicit location; returns the location.
+
+    A pin says "this **key** lives exactly here", which a base dir cannot express:
+    a base only ever joins a *relative* spelling, so a file named ``config.ini`` can
+    only be read from ``<base>/config.ini``. Applications that let a user point at a
+    config file elsewhere (``--config <file>``) keep the key — every
+    ``@configclass(file="config.ini")`` declaration, every ``${files.log}``
+    interpolation and the whole write-back chain still name the same row — and move
+    only the location through this verb.
+
+    The key side is the caller's spelling normalized
+    (:func:`albuswall.utils.normalize.normalize_path`), so ``./config.ini`` and
+    ``config.ini`` are one pin. The path side is a place, so it is made absolute
+    here — a relative spelling joins the cwd **once** (the process's path
+    namespace, the only base a location can have) and is resolved
+    (``strict=False``): after this nothing joins a base to it again, so a later
+    ``chdir`` cannot re-point it.
+
+    Args:
+        file: the file key (its registered spelling, e.g. ``"config.ini"``).
+        path: where that key reads and writes; relative to the cwd, or absolute.
+
+    Returns:
+        The pinned location (resolved). Use :func:`clear_file_path` to unpin.
+
+    Raises:
+        ValueError: ``path`` is blank. On POSIX ``""`` is the cwd, never a file.
+    """
+    if isinstance(path, str) and not path.strip():
+        raise ValueError(
+            "blank path is not a config file: on POSIX '' means the cwd"
+        )
+    location = Path(path).expanduser()
+    if not location.is_absolute():
+        location = Path.cwd() / location
+    location = location.resolve(strict=False)
+    DEFAULTS.file_paths[normalize_path(file)] = location
+    return location
+
+
+def clear_file_path(file: ConfigFile) -> None:
+    """Drop the pin on one file key (a no-op when it has none)."""
+    DEFAULTS.file_paths.pop(normalize_path(file), None)
+
+
+def file_path_of(file: ConfigFile) -> Optional[Path]:
+    """The location pinned for ``file``, or ``None`` when the key is base-bound."""
+    pinned = DEFAULTS.file_paths.get(normalize_path(file))
+    return None if pinned is None else Path(pinned)
 
 
 def resolve_path(

@@ -37,6 +37,36 @@ presenter（相册页、详情页、导入源页……）都是它的子节点�
 * ``on_start()`` / ``on_stop()`` 里抛异常：``start()`` 回滚已启动的子节点后
   把异常原样抛出（启动失败不留下半死不活的树），``stop()`` 只记日志不抛
   （退出路径不允许崩）。
+
+订阅服务信号（UI 状态同步）
+==========================
+
+业务事实（新建 / 改名 / 删除 / 导入 / 缩略图就绪）由 **service** 声明并发射，
+信号工具住在 :mod:`albuswall.utils.signals`；把「service 信号 → 主线程槽」这段
+转接交给 :class:`~albuswall.ui.utils.signal_adapter.SignalAdapter`（``ui/utils``
+的 Qt 转接工具）。presenter 只做一件事：用 :meth:`Presenter.subscribe` 把
+服务的信号挂到自己的槽上 ——
+
+.. code-block:: python
+
+    def on_start(self) -> None:
+        # 后台线程发射 → 排队回主线程执行槽
+        self.subscribe(
+            self.service("album_service"), "album_changed",
+            self._on_album_changed, queued=True)
+
+约定的三层分工：
+
+======================  ==========================================
+层                       职责
+======================  ==========================================
+service                 声明 + 发射信号（不认识 Qt）
+ui/utils                SignalAdapter：Qt / 自定义信号统一转接
+presenter               用 :meth:`subscribe` 订阅并刷新视图
+======================  ==========================================
+
+订阅的生命周期由基类统一托管：``stop()`` 结束时 :meth:`unsubscribe_all`
+断开全部连接，presenter 自己不必记句柄。
 """
 
 from __future__ import annotations
@@ -46,6 +76,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from PySide6.QtCore import QObject
+
+from albuswall.ui.utils.signal_adapter import Connection, SignalAdapter
 
 if TYPE_CHECKING:
     from albuswall.core.container import Container
@@ -88,6 +120,8 @@ class Presenter(QObject):
         #: 启动过程中（``on_start`` 里挂上的子节点由父的启动循环接手，
         #: 不在 ``add_child`` 里立刻启动 —— 那时子节点的构造还没完成）。
         self._starting = False
+        #: 服务信号转接器（懒建，见 :meth:`subscribe`）。
+        self._adapter: SignalAdapter | None = None
         if parent is not None:
             parent.add_child(self)
 
@@ -111,6 +145,81 @@ class Presenter(QObject):
         except Exception:  # noqa: BLE001 - 取依赖失败不该炸装配
             logger.exception("presenter: cannot resolve dependency %r", name)
             return None
+
+    # ------------------------------------------------------------------ #
+    # 服务信号（UI 状态同步）
+    # ------------------------------------------------------------------ #
+    @property
+    def signals(self) -> SignalAdapter:
+        """本 presenter 专属的信号转接器（懒建，``parent=self``）。
+
+        内部的中继 ``QObject`` 挂在 presenter 下，presenter 销毁时一起回收；
+        连接由 :meth:`stop` 统一断开，见 :meth:`unsubscribe_all`。
+        """
+        if self._adapter is None:
+            self._adapter = SignalAdapter(parent=self)
+        return self._adapter
+
+    def subscribe(
+            self,
+            service: Any,
+            signal_name: str,
+            slot: Callable[..., Any],
+            *,
+            queued: bool = False,
+            predicate: Callable[..., bool] | None = None,
+    ) -> Connection | None:
+        """订阅 ``service.<signal_name>``，收到触发就调 ``slot``。
+
+        服务 / 信号缺席（headless、插件裁剪、单测的空容器）时记一条 debug
+        并返回 ``None``：presenter 的设计是「缺依赖就退化」，不抛。
+
+        Args:
+            service: 服务对象（``self.service("…")`` 的返回值，可为 ``None``）。
+            signal_name: 信号名，例如 ``"album_changed"``。
+            slot: ``def slot(**kwargs)`` —— 自有 ``Signal`` 的 sender 由转接器
+                丢弃（需要 sender 时自己用 ``self.signals.connect``）。
+            queued: ``True`` = 后台线程发射时排队回主线程执行槽。**凡是可能
+                在工作线程发射的服务信号都必须打开**（``scan_finished`` /
+                ``assets_imported`` / ``thumbnail_ready`` / ``sources_changed``
+                的 ``purged`` 分支…）；只在主线程发射的写路径信号也可以开，
+                代价只是排到下一个事件循环轮次。
+            predicate: ``(*args, **kwargs) -> bool``，返回 ``False`` 丢弃本次。
+
+        Returns:
+            :class:`~albuswall.ui.utils.signal_adapter.Connection`；未接上时为
+            ``None``（调用方不需要也不应该判断，断开由基类统一负责）。
+        """
+        if service is None:
+            logger.debug(
+                "presenter: %r subscribes %r without a service; skipped",
+                self.name, signal_name)
+            return None
+        signal = getattr(service, signal_name, None)
+        if signal is None:
+            logger.debug(
+                "presenter: %s has no %r signal; %r skipped",
+                type(service).__name__, signal_name, self.name)
+            return None
+        try:
+            return self.signals.connect(
+                signal, slot, queued=queued, predicate=predicate)
+        except (TypeError, RuntimeError) as exc:
+            logger.warning(
+                "presenter: %r cannot subscribe %s.%s (%s)",
+                self.name, type(service).__name__, signal_name, exc)
+            return None
+
+    def unsubscribe_all(self) -> None:
+        """断开本 presenter 的所有服务信号连接（幂等）。"""
+        adapter = self._adapter
+        if adapter is None:
+            return
+        released = len(adapter)
+        adapter.disconnect_all()
+        if released:
+            logger.debug(
+                "presenter: %r released %d signal(s)", self.name, released)
 
     # ------------------------------------------------------------------ #
     # 父子关系
@@ -207,7 +316,7 @@ class Presenter(QObject):
         logger.debug("presenter: %r started", self.name)
 
     def stop(self) -> None:
-        """幂等停止：子节点（**逆序**）→ ``on_stop()``。"""
+        """幂等停止：子节点（**逆序**）→ ``on_stop()`` → 断开服务信号。"""
         if not self._started:
             return
         try:
@@ -218,6 +327,9 @@ class Presenter(QObject):
                 logger.exception(
                     "presenter: error while stopping %r", self.name)
         finally:
+            # 服务信号的生命周期跟着 presenter 走：不管 ``on_stop`` 是否抛，
+            # 都不能把槽留在服务的回调列表里（服务通常比 presenter 长寿）。
+            self.unsubscribe_all()
             self._started = False
         logger.debug("presenter: %r stopped", self.name)
 

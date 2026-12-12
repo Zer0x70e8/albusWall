@@ -262,8 +262,9 @@ class Detail(OverlayPage):
     edit_requested = Signal()
     #: 相册选择浮层要弹出了（外部在这时推进相册列表，见 set_album_choices）。
     album_picker_open_requested = Signal()
-    #: 要把当前资产挪到某个相册（载荷：目标相册标识）。
-    album_move_requested = Signal(str)
+    #: 要把当前资产的相册归属改成这一组（载荷：``list[str]``，勾中的全部标识）。
+    #: 空列表 = 从所有相册里移出；差量由 presenter 算，视图只报"想要的结果"。
+    album_membership_requested = Signal(list)
     #: 状态变了（载荷：``"browse"`` / ``"edit"`` / ``"organize"``）。
     state_changed = Signal(str)
     #: 编辑态占位按钮被点（载荷：动作标识，见 ``EDIT_ACTIONS``）。
@@ -329,8 +330,8 @@ class Detail(OverlayPage):
         # 进入预览前信息面板是否显示（退出预览时还原）
         self._panel_visible_before_preview: bool = False
 
-        # 当前资产所在的相册名（整理态那个「相册」按钮的文案来源）
-        self._album_name: str = ""
+        # 当前资产所属的相册名（整理态那个「相册」按钮的文案来源）
+        self._album_names: list[str] = []
 
         # 只显示图标的动作按钮：文案改放 tooltip（图标不参与翻译）
         self._icon_only: set[QPushButton] = set()
@@ -484,9 +485,10 @@ class Detail(OverlayPage):
         self.edit_button.clicked.connect(self.edit_requested.emit)
         self.information_button.toggled.connect(self._on_information_toggled)
 
-        # 相册选择浮层：只在整理态用（「这张图挪到哪个相册」）
+        # 相册选择浮层：只在整理态用（「这张图放进哪些相册」）
         self.album_picker = AlbumPickerPopup(self.overlay)
-        self.album_picker.album_chosen.connect(self.album_move_requested.emit)
+        self.album_picker.albums_confirmed.connect(
+            self.album_membership_requested.emit)
         self.album_button.clicked.connect(self.open_album_picker)
 
         # 信息面板：覆盖整个详情页，不参与主布局
@@ -1371,32 +1373,49 @@ class Detail(OverlayPage):
     # 相册归属（整理态）
     # ------------------------------------------------------------------ #
     @property
+    def album_names(self) -> list[str]:
+        """当前资产所属相册的显示名（外部推进来；空列表 = 不知道 / 不在任何相册）。"""
+        return list(self._album_names)
+
+    @property
     def album_name(self) -> str:
-        """当前资产所在相册的显示名（外部推进来；``""`` = 不知道）。"""
-        return self._album_name
+        """**第一个**所属相册名（兼容旧的单相册口径；没有时是 ``""``）。"""
+        return self._album_names[0] if self._album_names else ""
+
+    def set_album_names(self, names: Iterable[str] | None) -> None:
+        """设置「这张图在哪些相册里」（按钮文案 / tooltip / 对齐用）。
+
+        成员关系是多对多的，所以按钮上放不下全部名字：显示第一个 +
+        ``+N``（其余用 tooltip 展开）。``None`` / 空 = 不属于任何相册。
+        """
+        cleaned = [str(n) for n in (names or ()) if str(n or "").strip()]
+        self._album_names = cleaned
+        self._apply_button_text(self.album_button, self._album_button_text())
+        self.album_button.setToolTip(
+            self.tr("Albums: {name} — press a to change").format(
+                name=" / ".join(cleaned) or "-"))
 
     def set_album_name(self, name: str | None) -> None:
-        """设置「当前在哪个相册」（按钮文案 / tooltip / 对齐用）。"""
-        self._album_name = str(name or "")
-        text = self._album_button_text()
-        self._apply_button_text(self.album_button, text)
-        self.album_button.setToolTip(
-            self.tr("Album: {name} — press a to move").format(
-                name=self._album_name or "-"))
+        """单个相册名的兼容入口（等价于 ``set_album_names([name])``）。"""
+        self.set_album_names([name] if name else [])
 
     def set_album_choices(
             self,
             albums: Iterable[tuple[str, str]],
             current: str | None = None,
+            members: Iterable[str] | None = None,
     ) -> None:
         """给相册浮层灌数据：``albums`` 是 ``[(标识, 标题)]``。
 
-        视图只做展示：``current`` 用来把当前相册设成选中行，找不到就落到第一项。
+        视图只做展示：``members`` 是这张图**已经属于**的相册（勾选集），
+        ``current`` 只用来放当前行（当前所在相册），找不到就落到第一项。
         """
         items = list(albums)
+        checked = list(members or ())
         logger.trace(
-            "detail: album choices %d item(s), current=%r", len(items), current)
-        self.album_picker.set_albums(items, current=current)
+            "detail: album choices %d item(s), current=%r, members=%d",
+            len(items), current, len(checked))
+        self.album_picker.set_albums(items, current=current, members=checked)
         self.album_picker.select_first()
 
     def album_choices(self) -> list[tuple[str, str]]:
@@ -1425,9 +1444,12 @@ class Detail(OverlayPage):
 
     def _album_button_text(self) -> str:
         label = self.tr("Album")
-        if not self._album_name:
+        names = self._album_names
+        if not names:
             return label
-        return f"{label}: {self._album_name}"
+        if len(names) == 1:
+            return f"{label}: {names[0]}"
+        return f"{label}: {names[0]} +{len(names) - 1}"
 
     def set_deleted_state(self, is_deleted: bool) -> None:
         """切换 trash 按钮语义：未删 → "trash"；已删 → "recover"。"""

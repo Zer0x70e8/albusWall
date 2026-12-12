@@ -27,6 +27,14 @@ delete 语义
 会挂在软删父下变成孤儿）。已软删的标签 ``get_tag`` 返回 ``None`` → 幂等
 表现为 :class:`TagNotFound`。
 
+信号
+----
+写成功之后发 :attr:`tags_changed`（契约 ``cb(sender: TagService, *,
+tag_uuid: str, kind: str)``，``kind`` 取 ``created`` / ``renamed`` /
+``updated`` / ``moved`` / ``deleted`` / ``restored``），只带 uuid 与事实，
+不带快照 —— 订阅方（标签栏 presenter）自己重读列表，界面与命令行改出来的
+标签树因此总能对齐。
+
 别名（``tag_aliases``）不在本模块
 ---------------------------------
 别名是"路径解析的跳转"，不是标签本身：见 :mod:`albuswall.service.tag.aliases`。
@@ -43,9 +51,10 @@ from uuid import UUID
 from albuswall.dto.sentinel import UNSET, PatchField
 from albuswall.dto.tag.command import TagCreate, TagUpdate
 from albuswall.dto.tag.query import Tag, TagMatch, TagTreeNode, TagWithStats
-from albuswall.dto.utils import to_uuid
-from albuswall.log import Logger, getLogger
+from albuswall.dto.utils import UUIDLike, to_uuid
 from albuswall.repositories.utils.types import UuidKeyed
+from albuswall.service.shared import Described, emit_quietly
+from albuswall.utils.signals import SignalDescriptor
 
 from .errors import (
     TagCycle,
@@ -63,10 +72,6 @@ if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配�
 
 __all__ = ["RestoreResult", "TagService"]
 
-_UUIDLike = UUID | str
-
-_logger: Logger = getLogger(__name__)
-
 
 @dataclass(frozen=True, slots=True)
 class RestoreResult:
@@ -79,7 +84,7 @@ class RestoreResult:
     parent_visible: bool
 
 
-class TagService:
+class TagService(Described):
     """标签业务服务。
 
     孤儿策略（list_tree）：
@@ -101,14 +106,33 @@ class TagService:
         · 幂等：已软删的标签 get_tag 返回 None → TagNotFound。
     """
 
+    #: 标签树变更（类属性 → ``SignalDescriptor``，lazy 且实例间共享）。
+    #: 契约：``cb(sender: TagService, *, tag_uuid: str, kind: str)``
+    tags_changed = SignalDescriptor("tags_changed")
+
     def __init__(self, repo: "TagRepository"):
         self._repo = repo
+
+    # ---------------------------------------------------------------- #
+    # 信号
+    # ---------------------------------------------------------------- #
+    def _emit(self, tag_uuid: object, kind: str) -> None:
+        """广播 :attr:`tags_changed`；订阅方异常不影响已完成的写。"""
+        emit_quietly(
+            self.tags_changed, self,
+            tag_uuid=str(tag_uuid or ""), kind=kind,
+        )
+
+    def _describe_fields(self, *, verbose: bool):
+        # 标签服务没有可变状态；verbose 时列出被注入的仓储（排障用）。
+        if verbose:
+            yield f"repo={type(self._repo).__name__}"
 
     # ---------------------------------------------------------------- #
     # 读
     # ---------------------------------------------------------------- #
 
-    def get(self, uuid: _UUIDLike) -> Tag:
+    def get(self, uuid: UUIDLike) -> Tag:
         tag = self._repo.get_tag(uuid)
         if tag is None:
             raise TagNotFound(str(uuid))
@@ -197,7 +221,7 @@ class TagService:
             if t.parent_uuid is not None and t.parent_uuid not in visible
         ]
 
-    def ancestors(self, tag_uuid: _UUIDLike) -> list[Tag]:
+    def ancestors(self, tag_uuid: UUIDLike) -> list[Tag]:
         """从根到父的祖先链（不含自身）。父链上有软删 / 脏环就截断。"""
         tag = self._repo.get_tag(tag_uuid)
         if tag is None:
@@ -214,11 +238,7 @@ class TagService:
             cur = ancestor.parent_uuid
         return list(reversed(chain))
 
-    def breadcrumb(self, tag_uuid: _UUIDLike) -> list[Tag]:
-        """祖先 + 自身，方便 UI 直接渲染面包屑。"""
-        return self.ancestors(tag_uuid) + [self.get(tag_uuid)]
-
-    def path_label(self, tag_uuid: _UUIDLike) -> str:
+    def path_label(self, tag_uuid: UUIDLike) -> str:
         """标签的完整展示路径（``旅行/日本/京都``）；脏环安全。"""
         by_uuid = {t.uuid: t for t in self._repo.list_tags()}
         return self._path_string(to_uuid(tag_uuid), by_uuid)
@@ -227,7 +247,7 @@ class TagService:
             self,
             keyword: str,
             *,
-            album_uuid: Optional[_UUIDLike] = None,
+            album_uuid: Optional[UUIDLike] = None,
             scope: str = "active",
             limit: int = 20,
     ) -> list[TagMatch]:
@@ -263,7 +283,7 @@ class TagService:
 
     def asset_uuids(
             self,
-            tag_uuid: _UUIDLike,
+            tag_uuid: UUIDLike,
             *,
             scope: str = "active",
             include_descendants: bool = True,
@@ -345,7 +365,7 @@ class TagService:
     def create(
             self,
             name: str,
-            parent_uuid: Optional[_UUIDLike] = None,
+            parent_uuid: Optional[UUIDLike] = None,
             *,
             display_name: Optional[str] = None,
             description: Optional[str] = None,
@@ -373,9 +393,10 @@ class TagService:
         if new_uuid is None:
             # 并发兜底：查完到写之间有别人抢先建了同名标签
             raise TagNameConflict(name)
+        self._emit(new_uuid, "created")
         return new_uuid
 
-    def rename(self, tag_uuid: _UUIDLike, new_name: str) -> None:
+    def rename(self, tag_uuid: UUIDLike, new_name: str) -> None:
         new_name = new_name.strip()
         if not new_name:
             raise TagError("tag name is empty")
@@ -390,10 +411,11 @@ class TagService:
 
         if not self._repo.update(tag_uuid, TagUpdate(name=new_name)):
             raise TagNotFound(str(tag_uuid))
+        self._emit(tag.uuid, "renamed")
 
     def update(
             self,
-            tag_uuid: _UUIDLike,
+            tag_uuid: UUIDLike,
             *,
             display_name: PatchField[str] = UNSET,
             description: PatchField[str] = UNSET,
@@ -412,11 +434,12 @@ class TagService:
             return
         if not self._repo.update(tag_uuid, patch):
             raise TagNotFound(str(tag_uuid))
+        self._emit(tag_uuid, "updated")
 
     def move(
             self,
-            tag_uuid: _UUIDLike,
-            new_parent_uuid: Optional[_UUIDLike],
+            tag_uuid: UUIDLike,
+            new_parent_uuid: Optional[UUIDLike],
     ) -> None:
         tag = to_uuid(tag_uuid)
         new_parent = (
@@ -446,8 +469,9 @@ class TagService:
         if not self._repo.move(tag, new_parent):
             # 已校验过 tag 存在 / 父存在 / 无环，False 只剩「目标层重名」
             raise TagMoveConflict(str(tag), str(new_parent))
+        self._emit(tag, "moved")
 
-    def delete(self, tag_uuid: _UUIDLike, *, cascade: bool = False) -> None:
+    def delete(self, tag_uuid: UUIDLike, *, cascade: bool = False) -> None:
         """软删单个标签。
 
         cascade=False（默认）：有子标签时抛 TagHasChildren；
@@ -486,8 +510,9 @@ class TagService:
         for child in reversed(descendants):
             self._repo.soft_delete(child.uuid)
         self._repo.soft_delete(tag.uuid)
+        self._emit(tag.uuid, "deleted")
 
-    def restore(self, tag_uuid: _UUIDLike) -> RestoreResult:
+    def restore(self, tag_uuid: UUIDLike) -> RestoreResult:
         if not self._repo.exists(tag_uuid, include_deleted=True):
             raise TagNotFound(str(tag_uuid))
 
@@ -495,12 +520,14 @@ class TagService:
         if not restored:
             # 三种可能：已可见（幂等）/ 唯一冲突
             if self._repo.exists(tag_uuid, include_deleted=False):
+                # 幂等：状态没变，不发信号（界面本来就没变）
                 return RestoreResult(
                     tag=self._repo.get_tag(tag_uuid),
                     parent_visible=True,
                 )
             raise TagRestoreConflict(str(tag_uuid))
 
+        self._emit(tag_uuid, "restored")
         tag = self._repo.get_tag(tag_uuid)
         parent_visible = (
                 tag is not None

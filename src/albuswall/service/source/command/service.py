@@ -31,19 +31,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional
 
+from albuswall.common.enums import UpdateMode
+from albuswall.dto.sentinel import UNSET
 from albuswall.dto.source.command import IngestSourceCreate, IngestSourceUpdate
 from albuswall.dto.source.query import MANUAL_SOURCE_ID, IngestSource
 from albuswall.log import getLogger
 from albuswall.repositories.source import IngestSourceRepository
+from albuswall.service.shared import Described, MainThreadBound, emit_quietly
+from albuswall.utils.path import is_valid_device, is_valid_mount_point
 from albuswall.utils.signals import SignalDescriptor
 
 from ..errors import (
     SourceCreateFailed,
     SourceDeleteFailed,
+    SourceDeviceInvalid,
     SourceNotFound,
     SourcePathInvalid,
     SourceServiceClosed,
@@ -58,10 +61,72 @@ __all__ = ["SourceService"]
 
 _logger = getLogger(__name__)
 
-T = TypeVar("T")
+#: 参与"设备源配置是否成立"判定的字段（PATCH 合并时要逐字段覆盖）。
+_DEVICE_FIELDS: tuple[str, ...] = (
+    "device", "mount_point", "fs_type", "mount_options", "auto_mount",
+    "trigger_config",
+)
 
 
-class SourceService:
+def _device_trigger_enabled(trigger_config: Optional[Mapping[str, Any]]) -> bool:
+    """``trigger_config`` 里设备触发是否真的会生效。
+
+    口径与 ``IngestSourceForm.to_trigger_config`` 一致：单值 ``update_mode``
+    为 ``device_trigger`` **且** ``device_trigger.enabled`` 为真。
+    """
+    if not isinstance(trigger_config, Mapping):
+        return False
+    mode = trigger_config.get("update_mode")
+    device = trigger_config.get("device_trigger") or {}
+    if not isinstance(device, Mapping):
+        return False
+    enabled = bool(device.get("enabled", False))
+    return enabled and mode == UpdateMode.DEVICE_TRIGGER.value
+
+
+def _validate_device_config(
+        source_id: int,
+        *,
+        device: Optional[str],
+        mount_point: Optional[str],
+        auto_mount: bool,
+        trigger_config: Optional[Mapping[str, Any]],
+) -> None:
+    """设备源配置的**写入期**校验（配置错误当场暴露，不留给运行时）。
+
+    规则：
+
+    * 只要 ``device`` 非空，就必须是合法形态，且 ``mount_point`` 也合法
+      （设备源必须声明"挂到哪儿"）；
+    * ``auto_mount`` 为真 ⇒ 必须有 ``device``（没有设备可挂）；
+    * 设备触发启用 ⇒ 必须有 ``device``（触发器要知道等哪个设备）。
+
+    Raises:
+        SourceDeviceInvalid: 任一规则不满足。``source_id`` 用 ``0`` 表示
+            "这一行还没落库"。
+    """
+    device_text = (device or "").strip()
+    mount_text = (mount_point or "").strip()
+
+    if device_text and not is_valid_device(device_text):
+        raise SourceDeviceInvalid(
+            source_id, device_text, mount_text, "device_invalid"
+        )
+    if device_text and not is_valid_mount_point(mount_text):
+        raise SourceDeviceInvalid(
+            source_id, device_text, mount_text, "mount_point_invalid"
+        )
+    if auto_mount and not device_text:
+        raise SourceDeviceInvalid(
+            source_id, None, mount_text, "device_required"
+        )
+    if _device_trigger_enabled(trigger_config) and not device_text:
+        raise SourceDeviceInvalid(
+            source_id, None, mount_text, "device_required"
+        )
+
+
+class SourceService(Described, MainThreadBound):
     """导入源的写命令服务（被动：不启动任何后台行为）。
 
     线程边界
@@ -73,9 +138,9 @@ class SourceService:
     状态层（``TrackingState``）只允许属主线程写 —— 在 IPC 工作线程里
     ``emit`` 会在 DB 已提交之后才炸。
 
-    读路径（``list_sources`` / ``get_source`` / ``has_source`` /
-    ``get_sync_candidate`` / ``source_path_is_dir``）**不平移**：纯仓储转发、
-    不写任何状态，任何线程都安全，也没必要让读命令陪写命令排队。
+    读路径（``list_sources`` / ``get_source`` / ``get_sync_candidate``）
+    **不平移**：纯仓储转发、不写任何状态，任何线程都安全，也没必要让读命令
+    陪写命令排队。
     """
 
     # 类属性 → 必须用 SignalDescriptor（lazy、实例间共享）。
@@ -95,32 +160,11 @@ class SourceService:
         self._main_loop = main_loop
         self._closed = False
 
-    # ------------------------------------------------------------------ 线程边界
-    def _on_main(self, fn: Callable[[], T]) -> T:
-        """把 ``fn`` 送到主循环线程执行（已在该线程时直接跑）。"""
-        if self._main_loop is None:
-            return fn()
-        return self._main_loop.call(fn)
-
     # ------------------------------------------------------------------ 日志
-    def describe(self, *, verbose: bool = False) -> str:
-        base = f"SourceService(closed={self._closed})"
+    def _describe_fields(self, *, verbose: bool):
+        yield f"closed={self._closed}"
         if verbose:
-            base = base[:-1] + f", repo={type(self._source_repo).__name__})"
-        return base
-
-    def __str__(self) -> str:
-        return self.describe()
-
-    def __repr__(self) -> str:
-        return self.describe()
-
-    def __format__(self, spec: str) -> str:
-        if spec == "":
-            return self.describe()
-        if spec in ("v", "verbose"):
-            return self.describe(verbose=True)
-        raise ValueError(f"Unsupported format spec: {spec!r}")
+            yield f"repo={type(self._source_repo).__name__}"
 
     # ------------------------------------------------------------------ 生命周期
     def shutdown(self) -> None:
@@ -129,7 +173,7 @@ class SourceService:
         * 幂等；
         * 不清空信号订阅者（订阅生命周期归订阅方，与旧实现一致）；
         * 不碰仓储、不碰 UI 状态；
-        * 读路径（``list_sources`` / ``get_source`` / ``has_source`` /
+        * 读路径（``list_sources`` / ``get_source`` /
           ``get_sync_candidate``）关闭后照常可用 —— 它们只是转发仓储。
         """
         if self._closed:
@@ -174,6 +218,14 @@ class SourceService:
                 MANUAL_SOURCE_ID, source.source_path, "source_path is empty"
             )
 
+        _validate_device_config(
+            MANUAL_SOURCE_ID,
+            device=source.device,
+            mount_point=source.mount_point,
+            auto_mount=bool(source.auto_mount),
+            trigger_config=source.trigger_config,
+        )
+
         try:
             new_id = self._source_repo.create(source)
         except Exception as exc:  # noqa: BLE001 —— 统一收敛成领域异常
@@ -181,7 +233,7 @@ class SourceService:
             raise SourceCreateFailed(exc) from exc
 
         _logger.debug("Created source %d", new_id)
-        self.source_created.emit(self, source_id=new_id)
+        emit_quietly(self.source_created, self, source_id=new_id)
         return new_id
 
     def update(self, source_id: int, patch: IngestSourceUpdate) -> None:
@@ -210,6 +262,11 @@ class SourceService:
         if not self._source_repo.exists(source_id):
             raise SourceNotFound(source_id)
 
+        current = self._source_repo.get_sync_candidate(source_id)
+        if current is None:
+            raise SourceNotFound(source_id)
+        self._validate_patch_device_config(source_id, current, patch)
+
         try:
             written = self._source_repo.update(source_id, patch)
         except Exception as exc:  # noqa: BLE001
@@ -221,7 +278,34 @@ class SourceService:
             raise SourceUpdateFailed(source_id)
 
         _logger.debug("Updated source %d", source_id)
-        self.source_changed.emit(self, source_id=source_id)
+        emit_quietly(self.source_changed, self, source_id=source_id)
+
+    @staticmethod
+    def _validate_patch_device_config(
+            source_id: int,
+            current: IngestSource,
+            patch: IngestSourceUpdate,
+    ) -> None:
+        """把 PATCH 合并到当前行上再校验设备配置。
+
+        只校验**合并后**的结果：单看补丁会误判（例如只改 ``mount_point``
+        时补丁里没有 ``device``，但它其实继承自当前行）。
+        """
+        merged: dict[str, Any] = {
+            name: getattr(current, name) for name in _DEVICE_FIELDS
+        }
+        for name in _DEVICE_FIELDS:
+            value = getattr(patch, name)
+            if value is not UNSET:
+                merged[name] = value
+
+        _validate_device_config(
+            source_id,
+            device=merged["device"],
+            mount_point=merged["mount_point"],
+            auto_mount=bool(merged["auto_mount"]),
+            trigger_config=merged["trigger_config"],
+        )
 
     def delete(self, source_id: int) -> None:
         """删除导入源（物理删除该行）。
@@ -292,7 +376,7 @@ class SourceService:
             )
 
         _logger.debug("Deleted source %d", source_id)
-        self.source_deleted.emit(self, source_id=source_id)
+        emit_quietly(self.source_deleted, self, source_id=source_id)
 
     def enable(self, source_id: int) -> None:
         """启用导入源（幂等）。等价于 ``update(disabled=False)``。"""
@@ -317,21 +401,6 @@ class SourceService:
         """查询单条导入源；不存在返回 ``None``。"""
         return self._source_repo.get_view_dto(source_id)
 
-    def has_source(self, source_id: int) -> bool:
-        """快捷判断导入源是否存在。"""
-        return self._source_repo.exists(source_id)
-
     def get_sync_candidate(self, source_id: int) -> Optional[IngestSource]:
         """单源同步候选（软删 / 虚拟根 / 不存在都返回 ``None``）。"""
         return self._source_repo.get_sync_candidate(source_id)
-
-    def source_path_is_dir(self, source_id: int) -> bool:
-        """便捷判断：该源当前配置的 ``source_path`` 是否是个存在的目录。
-
-        纯只读便利方法（UI 的"目录不可用"提示用），不触发任何调度。
-        """
-        source = self.get_source(source_id)
-        if source is None:
-            return False
-        path = (source.source_path or "").strip()
-        return bool(path) and Path(path).is_dir()

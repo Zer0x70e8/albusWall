@@ -25,6 +25,7 @@ from .protocols import (
     TriggerHandler,
     DeviceTriggerHandler
 )
+from ..mount import DeviceTriggerService
 
 _logger = getLogger(__name__)
 
@@ -39,6 +40,11 @@ def register_trigger_service(
 
     ``update_callback`` 不再由调用方注入 —— 它固定为发射
     ``trigger_refresh_signal``。出站链路由应用层单独接线。
+
+    ``device_handler`` 不传时用 :class:`DeviceTriggerService`（仓库自带的
+    轮询实现）：设备接入 / 拔出 → 回调 → ``trigger_refresh_signal`` →
+    状态层重新评估。要换成 udev / 平台专有实现，传一个满足
+    :class:`DeviceTriggerHandler` 的对象即可。
     """
 
     def _fire(key: object) -> None:
@@ -51,11 +57,17 @@ def register_trigger_service(
             return scheduler_handler
         return SchedulerService(_fire, _logger)
 
+    def _make_device_handler() -> DeviceTriggerHandler:
+        # 设备触发后端：工厂里现场构造，这样它的轮询线程跟着 facade 的
+        # start() 一起起来（facade 不 start，就没有线程空转）。
+        return device_handler if device_handler is not None \
+            else DeviceTriggerService(_fire)
+
     def _make_facade() -> TriggerFacadeService:
         return TriggerFacadeService(
             _fire,
             scheduler_handler=container.get("trigger_scheduler"),
-            device_handler=device_handler,
+            device_handler=_make_device_handler(),
         )
 
     container.register("trigger_scheduler", _make_scheduler, returns=TriggerHandler)

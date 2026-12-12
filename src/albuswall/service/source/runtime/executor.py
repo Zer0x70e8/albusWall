@@ -12,7 +12,8 @@
 --------
 ``__call__`` 可能跑在 ``TaskService`` 的工作线程 / 进程池里，因此：
 
-* 它**只读**源快照与 ``ImportRepository``，从不碰运行时的任务表 /
+* 它**只读**源快照与两个仓储（``ImportRepository`` 查主库的 assets，
+  ``CandidateRepository`` 读写缓存库的候选），从不碰运行时的任务表 /
   跟踪集（那两处归 runtime 的主线程所有）；
 * 唯一的向外通信是 ``finished_signal``（``scan_finished``）：payload 是
   不可变的 :class:`SourceScanFinished`；
@@ -35,13 +36,15 @@ from albuswall.dto.import_ import AssetCandidateCache
 from albuswall.dto.source.events import SourceScanFinished
 from albuswall.dto.source.query import IngestSource
 from albuswall.log import getLogger
+from albuswall.repositories.candidate import CandidateRepository
 from albuswall.repositories.import_ import ImportRepository
+from albuswall.service.shared import Described, emit_quietly
 from albuswall.utils.path import iter_files_depth_first
 from albuswall.utils.signals import Signal
 
 from .scanning import (
-    GlobMatcher,
     SCAN_BATCH_SIZE,
+    GlobMatcher,
     chunked,
     normalize_file_globs,
 )
@@ -51,25 +54,30 @@ __all__ = ["SourceExecutor"]
 _logger = getLogger(__name__)
 
 
-class SourceExecutor:
+class SourceExecutor(Described):
     """扫描单个 source，把新发现的文件写入候选缓存。"""
 
     def __init__(
             self,
             source: IngestSource,
             repo: ImportRepository,
+            candidates: CandidateRepository,
             seq: int,
             finished_signal: Optional[Signal] = None,
             is_source_active: Optional[Callable[[int], bool]] = None,
     ):
         self.source = source
         self.repo = repo
+        # 候选缓存住在缓存库里（另一个连接器）：扫描要同时问"是不是资产"
+        # （主库）与"有没有入过队"（缓存库），两个仓储各答一半。
+        self.candidates = candidates
         self.seq = seq
         self._finished_signal = finished_signal
         # 源存活探针（``IngestSourceRepository.exists``）。任务从提交到真正
         # 执行之间，源可能已被回收站删除：扫下去只会往已消失的 source_id
-        # 塞候选并撞外键，所以开扫前先问一句。``None`` 表示调用方不提供
-        # 该能力（老测试替身 / 无 DB 场景）。
+        # 塞候选。缓存库没有外键（跨库约束表达不出来），所以这里**就是**
+        # 唯一的守卫：开扫前先问一句。``None`` 表示调用方不提供该能力
+        # （老测试替身 / 无 DB 场景）。
         self._is_source_active = is_source_active
 
     # ------------------------------------------------------------------ 快照
@@ -94,31 +102,13 @@ class SourceExecutor:
         )
 
     # ------------------------------------------------------------------ 日志
-    def describe(self, *, verbose: bool = False) -> str:
-        base = (
-            f"SourceExecutor(source_id={self.source.id}, "
-            f"seq={self.seq}, "
-            f"path={self.source.source_path!r})"
-        )
+    def _describe_fields(self, *, verbose: bool):
+        yield f"source_id={self.source.id}"
+        yield f"seq={self.seq}"
+        yield f"path={self.source.source_path!r}"
         if verbose:
-            base = base[:-1] + (
-                f", target={self.source.target_path!r}, "
-                f"mount_point={self.source.mount_point!r})"
-            )
-        return base
-
-    def __str__(self) -> str:
-        return self.describe()
-
-    def __repr__(self) -> str:
-        return self.describe()
-
-    def __format__(self, spec: str) -> str:
-        if spec == "":
-            return self.describe()
-        if spec in ("v", "verbose"):
-            return self.describe(verbose=True)
-        raise ValueError(f"Unsupported format spec: {spec!r}")
+            yield f"device={self.source.device!r}"
+            yield f"mount_point={self.source.mount_point!r}"
 
     # ------------------------------------------------------------------ 执行
     def __call__(self) -> None:
@@ -137,14 +127,8 @@ class SourceExecutor:
             # 让 UI 回调的异常从这里冒出去会被 TaskService 的 done 回调
             # 记成任务失败，属于错误归因。
             if self._finished_signal is not None and result is not None:
-                try:
-                    # payload 必须具名：cb(sender, *, event)
-                    self._finished_signal.emit(self, event=result)
-                except Exception as exc:
-                    _logger.error(
-                        "scan_finished signal raised for source %d: %s",
-                        self.source.id, exc,
-                    )
+                # payload 必须具名：cb(sender, *, event)
+                emit_quietly(self._finished_signal, self, event=result)
 
     def run(self) -> SourceScanFinished:
         _logger.debug("Scanning %s", self)
@@ -231,7 +215,8 @@ class SourceExecutor:
             return bool(self._is_source_active(self.source.id))
         except Exception as exc:  # noqa: BLE001
             # 探针只是"提前止损"，查不到/查炸了不应让扫描失败：
-            # 真出问题还有 create_candidate_cache_batch 的外键剔除兜底。
+            # 真出问题也只是往缓存库多塞几条孤儿候选（缓存库没有外键，
+            # 孤儿候选会在导入时按"源已不存在"失败），不会伤到主库。
             _logger.warning(
                 "source liveness probe failed for source %d: %s",
                 self.source.id, exc,
@@ -292,14 +277,20 @@ class SourceExecutor:
         return result
 
     def _find_missing_paths(self, rel_paths: List[str]) -> List[str]:
-        """分批在数据库中查询缺失（尚未导入）的相对路径。
+        """分批查询「两个库里都没有」的相对路径。
 
-        入参与 ``asset_candidate_cache.path`` 的存储形式一致（相对
-        ``source_path``），否则 ``find_missing_paths`` 的等值匹配会全部落空。
+        入参与 ``asset_candidate_cache.path`` / ``assets.file_path`` 的存储形式
+        一致（相对 ``source_path``），否则等值匹配会全部落空。
+
+        为什么要问两次：资产在主库、候选在缓存库，两个库是两条连接，做不了
+        一条 SQL 的 ``UNION``。这里把两边的"见过的路径"合成一个集合，语义
+        与老的单库实现完全一致（既不在 assets 也不在 candidate 里才算新）。
         """
         missing: List[str] = []
         for batch in chunked(rel_paths, SCAN_BATCH_SIZE):
-            found = self.repo.find_missing_paths(self.source.id, *batch)
+            known = self.repo.existing_asset_paths(self.source.id, *batch)
+            known |= self.candidates.existing_paths(self.source.id, *batch)
+            found = [p for p in batch if p not in known]
             _logger.trace(
                 "Missing lookup batch: source=%d queried=%d missing=%d",
                 self.source.id, len(batch), len(found),
@@ -314,9 +305,9 @@ class SourceExecutor:
         原样写入 ``asset_candidate_cache.path``（不做 ``str(Path(p))``
         这种形态转换，避免把契约偷偷改回平台原生形态）。
 
-        仓储会在事务内剔除"源已消失"的候选（见
-        ``ImportRepository.create_candidate_cache_batch``），因此这里返回
-        的是**仓储实际写入**的行数，而不是候选总数。
+        候选写的是**缓存库**（可随时删掉重建的那个库），返回的是仓储实际
+        提交的行数：与 ``(source_id, path)`` 唯一索引撞上的重复行会被
+        ``INSERT OR IGNORE`` 静默丢弃。
 
         Returns:
             实际提交插入的候选记录数。
@@ -339,7 +330,7 @@ class SourceExecutor:
 
         inserted = 0
         for batch in chunked(candidates, SCAN_BATCH_SIZE):
-            inserted += self.repo.create_candidate_cache_batch(batch)
+            inserted += self.candidates.create_candidate_cache_batch(batch)
             _logger.trace(
                 "Inserted candidate batch: source=%d size=%d",
                 self.source.id, len(batch),

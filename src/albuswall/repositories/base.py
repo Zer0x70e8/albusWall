@@ -166,11 +166,3 @@ class BaseRepository:
                 conn.rollback()
                 logger.exception("Transaction rolled back due to an exception.")
                 raise
-
-    # ---------- cleanup ----------
-    def close_current_thread(self):
-        """关闭当前线程的连接，防止线程池复用时的连接堆积。"""
-        self._db.close()
-        logger.debug(
-            "Closed connection for thread %s", threading.current_thread().name
-        )

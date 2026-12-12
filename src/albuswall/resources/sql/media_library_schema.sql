@@ -2,6 +2,10 @@
 -- AlbusWall 媒体库初始建表脚本（幂等）
 -- 创建表、索引、约束、触发器，保证数据完整性和查询性能
 --
+-- 这是库的**唯一形态**：没有旧版兼容、没有迁移脚本。结构一变就改这里并把
+-- ``infrastructure/database/connector.py`` 的 ``SCHEMA_VERSION`` +1；版本对不上
+-- 的旧库会被直接拒绝启动（只能删库重建），见该模块的 ``SchemaVersionError``。
+--
 -- 全局约定：
 --   - 所有时间字段均为 TEXT，ISO-8601 格式（UTC），由 SQLite 默认值生成
 --   - 所有布尔字段均为 INTEGER，取值 0/1，并用 CHECK 约束兜底
@@ -10,6 +14,12 @@
 --
 -- 路径语义：
 --   - ingest_source.source_path：源目录的绝对路径；id=0 的特殊源为空串
+--   - ingest_source.device    ：设备源的**设备标识**；非设备源为 NULL。
+--       推荐写 UUID=（设备名会变，UUID 不会）；也接受 /dev/sda1、LABEL=…、
+--       PARTUUID=…、Windows 盘符 Z:、SMB 共享 //server/share
+--   - ingest_source.mount_point：设备源在本机的**挂载点**（Linux/macOS 为绝对
+--       目录，Windows 为盘符）；非设备源为 NULL。设备挂载到 mount_point 之后，
+--       source_path 通常位于 mount_point 之下。
 --   - assets.file_path         ：相对路径
 --       · source_id = 0：POSIX 相对 '/'，如 "home/user/a.jpg"
 --                        Windows 带盘符，如 "C:/Users/a.jpg"
@@ -17,7 +27,6 @@
 --   - assets.thumb_path        ：缩略图主目录的**绝对路径**（服务层落盘时拼出的 thumb_root/uuid/version）
 --   - assets.thumb_*_path      ：**相对 thumb_path** 的 spec 文件名/子路径
 --       完整路径 = thumb_path.rstrip('/') + '/' + thumb_<spec>_path
---   - asset_candidate_cache.path：相对路径，相对 ingest_source.source_path
 --
 -- 标签语义：
 --   - 标签是一等实体，拥有稳定的 uuid；资产绑定标签 uuid，而不是路径
@@ -45,24 +54,25 @@ CREATE TABLE IF NOT EXISTS ingest_source (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     title                   TEXT    NOT NULL,                    -- 显示名称
     description             TEXT,                                -- 备注说明，可空
-    source_path  TEXT,                                           -- 扫描起始目录的绝对路径；挂载源的路径通常位于 target_path 之下
-    mount_point  TEXT,                                           -- 挂载源：设备 / NAS 路径；非挂载源为 NULL
-    target_path  TEXT,                                           -- 挂载目标目录：auto_mount 把 mount_point 挂到此处；可空。
-    -- TODO target_path 目前只能在unix有文件系统抽象的才能用
-    auto_mount              INTEGER NOT NULL DEFAULT 0,          -- 0/1 布尔：是否自动挂载
+    source_path  TEXT,                                           -- 扫描起始目录的绝对路径；设备源的路径位于 mount_point 之下
+    device                  TEXT,                                -- 设备源：设备标识（UUID=… / /dev/sda1 / Z: / //server/share）；非设备源 NULL
+    mount_point             TEXT,                                -- 设备源：本机挂载点（Linux/macOS 绝对目录，Windows 盘符）；非设备源 NULL
+    fs_type                 TEXT,                                -- 设备源：挂载文件系统类型（ntfs / ext4 / …）；NULL = 由系统探测
+    mount_options           TEXT,                                -- 设备源：附加挂载参数（如 uid=1000,gid=1000,utf8）；NULL = 平台默认
+    auto_mount              INTEGER NOT NULL DEFAULT 0,          -- 0/1 布尔：设备接入时是否自动挂载
     file_type_check         TEXT    NOT NULL DEFAULT 'suffix',   -- 'suffix' 按扩展名 / 'magic' 按文件头 / 'off' 不校验 / 'magic_lax' 宽松魔数
     file_types              TEXT    NOT NULL DEFAULT '[]',       -- JSON 数组字符串，如 '["jpg","png"]'
     tags                    TEXT    NOT NULL DEFAULT '[]',       -- JSON 数组字符串，用户标签
     subfolder_recursion     INTEGER NOT NULL DEFAULT 0,          -- 0/1 布尔：是否递归子目录
     subfolder_recursion_depth INTEGER,                           -- 递归深度；NULL 表示不限
     trigger_config          TEXT,                                -- JSON 对象，见下方结构示例
+    import_rules            TEXT    NOT NULL DEFAULT '[]',       -- JSON 数组：导入规则（触发条件 + 入库前处理），见下方结构示例
     disabled                INTEGER NOT NULL DEFAULT 0,          -- 0/1 布尔：用户显式禁用（不参与调度）
     is_deleted              INTEGER NOT NULL DEFAULT 0,          -- 软删除标记，标记了代表需要删除数据，但不删除源文件
     deleted_at              TEXT,
     created_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
     modified_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
-    -- 'off' / 'magic_lax' 于 v0.1.3 新增：SQLite 的 CHECK 无法 ALTER，
-    -- 老库需删库重建才能写入新值（见 common/CONVENTIONS.md · 一 · 值域变更与老库升级）。
+    -- 值域变更 = 改这里 + 升 SCHEMA_VERSION；老库不兼容，删库重建即可。
     CONSTRAINT chk_file_type_check CHECK (file_type_check IN ('suffix', 'magic', 'off', 'magic_lax')),
     CONSTRAINT chk_auto_mount_bool CHECK (auto_mount IN (0,1)),
     CONSTRAINT chk_subfolder_recursion_bool CHECK (subfolder_recursion IN (0,1)),
@@ -73,7 +83,8 @@ CREATE TABLE IF NOT EXISTS ingest_source (
 -- 特殊源：id = 0，虚拟根 / 手动导入入口
 -- 使用 INSERT OR IGNORE 保证幂等；重复执行不会覆盖已有数据
 INSERT OR IGNORE INTO ingest_source (
-    id, title, description, source_path, target_path, mount_point,
+    id, title, description, source_path, device, mount_point,
+    fs_type, mount_options,
     auto_mount, file_type_check, file_types, tags,
     subfolder_recursion, subfolder_recursion_depth, trigger_config,
     disabled, is_deleted, deleted_at
@@ -82,7 +93,8 @@ INSERT OR IGNORE INTO ingest_source (
     '__manual__',
     'Manual import / virtual root; the meaning of file_path is defined at the application layer.',
     '',
-    NULL, NULL, 0, 'suffix', '[]', '[]', 0, NULL,
+    NULL, NULL, NULL, NULL,
+    0, 'suffix', '[]', '[]', 0, NULL,
     '{"update_mode":"manual"}',
     0,        -- disabled
     0,        -- is_deleted
@@ -95,10 +107,12 @@ INSERT OR IGNORE INTO ingest_source (
 --   // 可选值：
 --   //   scheduled_time —— 每天定时触发，使用 scheduled.time
 --   //   interval_time  —— 按固定间隔触发，使用 scheduled.interval
---   //   device_trigger —— 设备接入时触发，使用 device_trigger.enabled
+--   //   device_trigger —— 设备接入时触发；具体设备取 ingest_source.device
 --   //   manual         —— 仅手动触发，忽略其他字段
 --   "device_trigger": {
 --     "enabled": true
+--     // "target" 只作为**运行时**缓存：读路径会用 ingest_source.device
+--     // 回填它，存储形态以 device 列为准（不要在这里写死设备名）。
 --   },
 --   "scheduled": {
 --     "enabled": false,
@@ -106,6 +120,24 @@ INSERT OR IGNORE INTO ingest_source (
 --     "interval": null     // 当 update_mode=interval_time 时非空，如 "12h"
 --   }
 -- }
+
+-- import_rules JSON 结构示例（数组；空数组 = 该源不做任何导入期处理）
+-- [
+--   {
+--     "name": "hyprland-wallpapers",        // 可选：只用于日志 / 排错
+--     "match": {                            // 可选：缺省 = 命中该源的**所有**资产
+--       "parent_dirs": ["walls", "hyprland/*"],  // 文件所在目录（相对 source_path），glob；
+--                                                // 任一祖先目录命中即可（所以 "walls" 覆盖 walls/ 及其子目录）
+--       "names": ["catppuccin-*"],               // 文件逻辑名（去尾缀），glob
+--       "suffixes": [".png", "jpg"]              // 尾缀，带不带点都行；多段尾缀（.tar.gz）也能写
+--     },
+--     "set": {"city": "Shanghai", "is_favorite": 1},  // 可选：入库前改写 assets 列（AssetCreate 的列名）
+--     "albums": ["Wallpapers"],                       // 可选：入库后加入相簿（按标题，不存在就建）
+--     "tags": ["wallpaper", "source/hyprland"]        // 可选：入库后打标签（按 parent/child 路径，不存在就建）
+--   }
+-- ]
+-- 多个规则按数组顺序依次应用：命中的规则全部生效，set 后者覆盖前者，
+-- albums / tags 累加去重。语义实现见 service/importer/rules.py。
 
 -- -----------------------------------------------------------------------------
 -- 2. 资产主表
@@ -136,12 +168,15 @@ CREATE TABLE IF NOT EXISTS assets (
     city             TEXT,                             -- 拍摄城市，来自 EXIF/地理信息；可空
     exif_json        TEXT,                             -- 完整 EXIF JSON 字符串
     is_favorite      INTEGER NOT NULL DEFAULT 0,       -- 0/1 布尔：收藏
+    is_hidden        INTEGER NOT NULL DEFAULT 0,       -- 0/1 布尔：用户主动隐藏（不删，只是默认看不见）
+    hidden_at        TEXT,                             -- 隐藏时间；is_hidden=0 时为 NULL
     is_deleted       INTEGER NOT NULL DEFAULT 0,       -- 0/1 布尔：软删除
     deleted_at       TEXT,                             -- 软删除时间；is_deleted=0 时为 NULL
     created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
     modified_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
 
     CONSTRAINT chk_assets_favorite_bool CHECK (is_favorite IN (0,1)),
+    CONSTRAINT chk_assets_hidden_bool   CHECK (is_hidden   IN (0,1)),
     CONSTRAINT chk_assets_deleted_bool  CHECK (is_deleted  IN (0,1)),
     FOREIGN KEY (source_id) REFERENCES ingest_source(id) ON DELETE RESTRICT
 );
@@ -270,28 +305,9 @@ CREATE TABLE IF NOT EXISTS asset_tags (
 );
 
 -- -----------------------------------------------------------------------------
--- 9. 资产候选缓存表（存放待二次处理的文件，处理完成后可清理）
---    语义：
---      - path  为相对路径，相对于 ingest_source.source_path
---      - uuid  为候选资产的唯一标识，与 assets.uuid 无关联
---      - status 流转：pending → processing → done/failed/skipped
---      - claimed_by / claimed_at 用于多 worker 抢占，避免重复处理
+-- 9. 资产候选缓存表**不在这里**：它是派生数据（处理完即可清理），住独立的
+--    缓存库 ``cache_schema.sql``，删掉只丢进度。主库只放用户数据。
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS asset_candidate_cache (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    uuid        TEXT    NOT NULL UNIQUE,                -- 候选资产唯一标识
-    path        TEXT    NOT NULL,                       -- 相对路径，相对 source_path
-    source_id   INTEGER NOT NULL,                       -- 所属导入源
-    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
-    mime_type   TEXT    NOT NULL DEFAULT 'application/octet-stream',  -- 预判 MIME
-    status      TEXT    NOT NULL DEFAULT 'pending',     -- 见上方状态流转
-    claimed_by  TEXT,                                   -- 抢占者标识（worker id）
-    claimed_at  TEXT,                                   -- 抢占时间
-    CONSTRAINT chk_candidate_status CHECK (
-        status IN ('pending','processing','done','failed','skipped')
-    ),
-    FOREIGN KEY (source_id) REFERENCES ingest_source(id) ON DELETE CASCADE
-);
 
 -- =============================================================================
 -- 索引 —— 覆盖所有常用查询与排序，确保大数据量下的性能
@@ -305,11 +321,6 @@ CREATE TABLE IF NOT EXISTS asset_candidate_cache (
 --
 -- SQLite 中 NULL 视为最小值：列 DESC 索引里 NULL 天然聚在末尾，
 -- 与 `IS NULL` 排在最后一位的语义完全一致，故无需为 NULL 段单独建索引。
---
--- 旧的单列索引 idx_assets_taken_at 已被下面两条完全覆盖
--- （(taken_at DESC, id DESC) WHERE is_deleted=0 对任何只按 taken_at 排序
---   的活跃查询都是严格更优的选择），这里 DROP 掉以免残留造成优化器抖动。
-DROP INDEX IF EXISTS idx_assets_taken_at;
 
 -- 活跃段：覆盖 list_asset_ids_by_scope('active') / list_assets 的 ORDER BY
 -- 以及 get_asset_neighbours_by_scope('active') 的 prev/next/index/total 全部查询
@@ -336,6 +347,11 @@ CREATE INDEX IF NOT EXISTS idx_assets_favorite
 -- 已删除过滤（partial）
 CREATE INDEX IF NOT EXISTS idx_assets_deleted
     ON assets(is_deleted) WHERE is_deleted = 1;
+
+-- 用户主动隐藏过滤（partial：只索引被隐藏的项，体积更小）。
+-- 注意：默认可见查询（is_deleted = 0 AND is_hidden = 0）仍然走
+-- idx_assets_active_taken_id —— 它只要求 is_deleted = 0，是更弱的条件，
+-- SQLite 可以继续用它，is_hidden 只是一次列检查。
 
 -- 缩略图待生成任务扫描：按 modified_at 排序，只命中缺缩略图的活跃资产
 CREATE INDEX IF NOT EXISTS idx_assets_thumb_pending
@@ -401,18 +417,7 @@ CREATE INDEX IF NOT EXISTS idx_tag_aliases_target ON tag_aliases(target_tag_uuid
 CREATE INDEX IF NOT EXISTS idx_asset_tags_tag
     ON asset_tags(tag_uuid, asset_id);
 
--- asset_candidate_cache：
---   按 source 过滤候选列表
-CREATE INDEX IF NOT EXISTS idx_asset_candidate_cache_source
-    ON asset_candidate_cache(source_id);
-
---   worker 抢占待处理任务
-CREATE INDEX IF NOT EXISTS idx_candidate_pending
-    ON asset_candidate_cache(status, source_id);
-
---   同一源内路径唯一，防止重复入队
-CREATE UNIQUE INDEX IF NOT EXISTS idx_candidate_source_path
-    ON asset_candidate_cache(source_id, path);
+-- 候选缓存的索引在缓存库自己的建表脚本里（``cache_schema.sql``）。
 
 -- =============================================================================
 -- modified_at 自动更新触发器

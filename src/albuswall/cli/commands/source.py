@@ -28,14 +28,24 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Iterable
 from enum import Enum
+from pathlib import Path
 from typing import Any, Optional
 
 from ..command import CommandRegistry
 from ..command.exceptions import BadRequest
 from albuswall.common.enums import FileTypeCheckMode
 from albuswall.core import Container
-from albuswall.dto.source.command import IngestSourceCreate, IngestSourceUpdate
+from albuswall.dto.import_ import AssetCreate
+from albuswall.infrastructure.mount import list_attached_devices
+from albuswall.dto.source.command import (
+    IngestSourceCreate,
+    IngestSourceForm,
+    IngestSourceUpdate,
+    form_from_source,
+    import_rules_from_text,
+)
 from albuswall.dto.source.query import IngestSource
+from albuswall.service.importer.rules import ImportRuleSet
 from albuswall.service.source.errors import SourceNotFound
 
 from ._namespace import register_namespace
@@ -49,16 +59,24 @@ _FILE_TYPE_CHECK_CHOICES = ("suffix", "magic", "off", "magic_lax")
 
 # ==================== 序列化 / 入参收口 ====================
 
-def _row(source: IngestSource) -> dict[str, Any]:
+def _row(source: IngestSource, *, detailed: bool = True) -> dict[str, Any]:
     """``IngestSource`` → JSON-able dict。
 
-    只做两件事：``dataclasses.asdict`` 摊平字段；把 ``FileTypeCheckMode``
-    枚举转成它的值（枚举对象过不了 ``json.dumps``）。``trigger_config`` 在
-    DTO 里已经是存储形态（JSON-able dict），不需要再处理。
+    只做三件事：``dataclasses.asdict`` 摊平字段；把 ``FileTypeCheckMode``
+    枚举转成它的值（枚举对象过不了 ``json.dumps``）；把 ``import_rules``
+    收回成"一眼看得懂"的形态。``trigger_config`` 在 DTO 里已经是存储形态
+    （JSON-able dict），不需要再处理。
+
+    ``detailed=False``（列表命令）把 ``import_rules`` 换成条数：一条源的规则
+    是几条嵌套 JSON，把整份拍进列表就是几十列宽的一张表，谁也读不了。
+    想看规则内容用 ``source.get``（整份）或 ``source.rules``（带人话摘要）。
     """
     data = dataclasses.asdict(source)
     mode = source.file_type_check
     data["file_type_check"] = mode.value if isinstance(mode, Enum) else None
+    rules = data.get("import_rules")
+    if isinstance(rules, list) and not detailed:
+        data["import_rules"] = len(rules)
     return data
 
 
@@ -92,6 +110,50 @@ def _as_optional_bool(value: Any, *, field: str) -> Optional[bool]:
     return as_bool(value, field=field)
 
 
+def _device_trigger_config(enabled: bool) -> Optional[dict[str, Any]]:
+    """``--device-trigger`` → 存储形态的 ``trigger_config``（``None`` = 不设）。"""
+    if not enabled:
+        return None
+    return IngestSourceForm(device_trigger_enabled=True).to_trigger_config()
+
+
+def _as_import_rules(
+        value: Any,
+        *,
+        field: str = "import_rules",
+        path: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """``--import-rules`` / ``--import-rules-file`` → 规则数组。
+
+    两处输入合起来才是完整语义（与 ``file_types`` 的"两种形态都收"一致）：
+
+    * ``value``   —— **内联 JSON 文本**（``'[{"tags": ["x"]}]'``）；
+    * ``path``    —— 从文件读 JSON（规则是多行 JSON，脚本里更好维护）。
+
+    解析与形状校验都交给 ``dto.source.command.import_rules_from_text``：
+    写路径不静默降级 —— 坏 JSON / 不是数组 / 元素不是对象一律
+    ``BadRequest``（CLI 的错用出口），不把用户的规则吞掉。
+    """
+    if value is not None and path is not None:
+        raise BadRequest(f"{field}: give either inline JSON or a file, not both")
+
+    text = value
+    if path is not None:
+        try:
+            text = Path(str(path)).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise BadRequest(f"{field}: cannot read {path!r}: {exc}") from exc
+
+    if text is None:
+        return []
+    if not isinstance(text, str):
+        raise BadRequest(f"{field}: expected JSON text, got {type(text).__name__}")
+    try:
+        return import_rules_from_text(text)
+    except ValueError as exc:
+        raise BadRequest(f"{field}: {exc}") from exc
+
+
 def _as_file_type_check(value: Any) -> Optional[FileTypeCheckMode]:
     """``"suffix"`` / ``"magic"`` … → 枚举；``None`` = 不修改。"""
     if value is None:
@@ -106,6 +168,127 @@ def _as_file_type_check(value: Any) -> Optional[FileTypeCheckMode]:
     return FileTypeCheckMode(text)
 
 
+# ==================== 导入规则：字段参考（``source.rules-help``） ====================
+
+#: ``match`` 三个键的取值格式（语义见 ``service/importer/rules.py``）。
+_MATCH_FIELD_HELP: dict[str, dict[str, str]] = {
+    "parent_dirs": {
+        "type": "list[str]",
+        "format": "glob，相对 source_path 的**父目录**；任一祖先目录命中即算命中"
+                  "（写 'walls' 覆盖 walls/ 及其全部子目录）",
+        "example": '["walls", "hyprland/*"]',
+    },
+    "names": {
+        "type": "list[str]",
+        "format": "glob，文件的**逻辑名**（去掉最后一段尾缀：a.b.png → a.b），"
+                  "区分大小写",
+        "example": '["catppuccin-*", "screenshot.*"]',
+    },
+    "suffixes": {
+        "type": "list[str]",
+        "format": "尾缀，带不带前导点都行，大小写不敏感；多段尾缀可写复合形式",
+        "example": '[".png", "jpg", ".tar.gz"]',
+    },
+}
+
+#: ``set`` 里那几个"值不是普通字符串"的列的补充说明（键是 ``AssetCreate`` 列名）。
+_SET_FIELD_NOTES: dict[str, str] = {
+    "uuid": "UUID 字符串。改了就等于换一条记录（重复判定跟着走），一般别动",
+    "file_path": "相对 source_path 的 POSIX 路径；改了重复判定跟着走",
+    "source_id": "整数；0 = 手动导入的虚拟根",
+    "thumb_path": "缩略图**主目录**的绝对路径；null = 还没生成",
+    "thumb_small_path": "相对 thumb_path 的路径（如 s.png）；null = 还没有",
+    "thumb_medium_path": "相对 thumb_path 的路径；null = 还没有",
+    "thumb_large_path": "相对 thumb_path 的路径；null = 还没有",
+    "original_name": "字符串，展示用的原名（通常就是文件名）",
+    "mime_type": "字符串，如 image/png；会参与「是不是图片」的判断",
+    "file_hash": "字符串，sha256 十六进制",
+    "file_size": "整数，字节",
+    "width": "整数，像素",
+    "height": "整数，像素",
+    "taken_at": "ISO-8601 字符串（如 2024-05-01T10:00:00）；null = 未知",
+    "city": "字符串；null = 清空",
+    "exif_json": "JSON **字符串**（不是对象）：'{\"Make\": \"FUJIFILM\"}'",
+    "is_favorite": "整数 0/1（未来做星级）",
+    "is_deleted": "布尔；true = 这条资产落库就是软删态",
+    "deleted_at": "ISO-8601 字符串；只有 is_deleted=true 时才有意义",
+}
+
+
+def _set_fields_help() -> dict[str, dict[str, str]]:
+    """``set`` 可以写哪些列 —— 直接从 ``AssetCreate`` 派生，永不与 DTO 漂移。"""
+    columns = {field.name: field for field in dataclasses.fields(AssetCreate)}
+    help_map: dict[str, dict[str, str]] = {}
+    for name in AssetCreate.COLUMNS:
+        declared = columns.get(name)
+        annotation = str(getattr(declared, "type", "")) if declared else ""
+        entry = {"type": annotation or "any"}
+        note = _SET_FIELD_NOTES.get(name)
+        if note:
+            entry["format"] = note
+        help_map[name] = entry
+    return help_map
+
+
+def _import_rules_help() -> dict[str, Any]:
+    """导入规则的完整字段参考（``source.rules-help`` 的返回值）。"""
+    return {
+        "stored_in": "ingest_source.import_rules（JSON 数组，每个元素是一条规则）",
+        "how_to_write": (
+            "source.create --import-rules '<json>' / --import-rules-file <path>；"
+            "source.update <id> --import-rules '<json>'（整份替换，[] = 清空）"
+        ),
+        "apply_when": (
+            "导入 worker 落库**前**按数组顺序应用（见 service/importer/rules.py）；"
+            "规则只在启动时读一次，改完用 import.reload-rules 让快照重读"
+            "（装配层也把 source_changed 接到了同一个方法）"
+        ),
+        "rule": {
+            "name": {"type": "str", "optional": True,
+                     "format": "只用于日志 / 排错，不参与匹配"},
+            "match": {
+                "type": "object", "optional": True,
+                "format": "触发条件；缺省 = 命中该源全部资产。"
+                          "三个键之间是 AND，一个键内的多个模式之间是 OR",
+                "keys": _MATCH_FIELD_HELP,
+            },
+            "set": {
+                "type": "object", "optional": True,
+                "format": "入库前**改写资产字段**（键必须是下面这些 assets 列名；"
+                          "认不出的键在解析期丢弃并记日志）",
+                "keys": _set_fields_help(),
+            },
+            "albums": {
+                "type": "list[str]", "optional": True,
+                "format": "入库后加入相簿，按**标题**；相簿不存在就建。"
+                          "同名相簿合法，命中取现有第一张",
+                "example": '["Wallpapers", "2024"]',
+            },
+            "tags": {
+                "type": "list[str]", "optional": True,
+                "format": "入库后打标签，按 parent/child **路径**；每一段不存在就建",
+                "example": '["wallpaper", "source/hyprland"]',
+            },
+        },
+        "examples": [
+            {
+                "name": "hyprland-wallpapers",
+                "match": {"parent_dirs": ["walls"], "suffixes": [".png", ".jpg"]},
+                "set": {"city": "Shanghai"},
+                "albums": ["Wallpapers"],
+                "tags": ["wallpaper", "source/hyprland"],
+            },
+            {
+                "match": {"names": ["catppuccin-*"]},
+                "albums": ["Catppuccin"],
+                "tags": ["palette/catppuccin"],
+            },
+            {"set": {"is_favorite": 1}},          # 无 match = 该源全部资产
+        ],
+        "inspect": "source.rules <id> 查看某个源当前生效的规则（含人话摘要）",
+    }
+
+
 # ==================== 装配 ====================
 
 def setup(registry: CommandRegistry, container: Container) -> None:
@@ -117,6 +300,10 @@ def setup(registry: CommandRegistry, container: Container) -> None:
     # 回收站三件套（trash / restore / purge）只认它：软删与恢复的线程边界、
     # 异步 purge 的调度都在服务内部，handler 只做参数收口。
     source_trash_service = container.require("source_trash_service")
+    # 可用性门面只被 ``source.availability`` 用到：本域其余命令（含写路径）
+    # 一行都不需要它，所以用 ``get`` 而不是 ``require`` —— 只装配源域的容器
+    # （单测里那种）不该因为少了这个 key 就整域注册失败。
+    availability = container.get("availability_service")
 
     # ---------------- 读取 ----------------
 
@@ -126,7 +313,10 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(),
     )
     def source_list() -> list[dict]:
-        return [_row(source) for source in source_service.list_sources()]
+        return [
+            _row(source, detailed=False)
+            for source in source_service.list_sources()
+        ]
 
     @registry.command(
         "source.get",
@@ -147,11 +337,25 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             pos("title", help="显示名"),
             pos("source_path", help="源目录（空串会被拒绝）"),
             opt("description", default=None, help="备注"),
-            opt("target_path", default=None, help="目标路径（auto_mount 用）"),
-            opt("mount_point", default=None, help="挂载点（auto_mount 用）"),
+            opt("device", default=None,
+                help="设备标识（UUID=… / /dev/sda1 / Z: / //server/share）"),
+            opt("mount_point", default=None,
+                help="该设备在本机的挂载点（设备源的 source_path 位于其下）"),
+            opt("fs_type", default=None,
+                help="文件系统类型（ntfs / ext4 / …）；省略 = 由系统探测"),
+            opt("mount_options", default=None,
+                help="附加挂载参数（如 uid=1000,gid=1000,utf8）"),
             opt("file_types", default=None,
                 help="文件后缀白名单，逗号分隔（如 png,jpg）；空 = 不限制"),
-            flag("auto_mount", help="需要时自动挂载"),
+            opt("import_rules", default=None,
+                help="导入规则：JSON 数组文本（触发条件 + 入库前处理，"
+                     "见 media_library_schema.sql 的结构示例）"),
+            opt("import_rules_file", default=None,
+                help="同上，从文件读 JSON（规则通常是多行 JSON）"),
+            flag("auto_mount", help="设备插入时自动挂载"),
+            flag("device_trigger",
+                 help="设备插入即触发（配合 --device / --auto-mount / "
+                      "--mount-point 使用）"),
             flag("disabled", help="建好后先禁用"),
         ),
     )
@@ -159,20 +363,33 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             title: str,
             source_path: str,
             description: Optional[str] = None,
-            target_path: Optional[str] = None,
+            device: Optional[str] = None,
             mount_point: Optional[str] = None,
+            fs_type: Optional[str] = None,
+            mount_options: Optional[str] = None,
             file_types: Any = None,
+            import_rules: Any = None,
+            import_rules_file: Optional[str] = None,
             auto_mount: bool = False,
+            device_trigger: bool = False,
             disabled: bool = False,
     ) -> dict:
         new_id = source_service.create(IngestSourceCreate(
             title=title,
             source_path=source_path,
             description=description,
-            target_path=target_path,
+            device=device,
             mount_point=mount_point,
+            fs_type=fs_type,
+            mount_options=mount_options,
             auto_mount=bool(auto_mount),
             file_types=_as_str_list(file_types, field="file_types"),
+            import_rules=_as_import_rules(
+                import_rules,
+                field="import_rules",
+                path=import_rules_file,
+            ),
+            trigger_config=_device_trigger_config(bool(device_trigger)),
             disabled=bool(disabled),
         ))
         return {"id": new_id}
@@ -185,13 +402,21 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             opt("title", default=None, help="显示名"),
             opt("description", default=None, help="备注"),
             opt("source_path", default=None, help="源目录"),
-            opt("target_path", default=None, help="目标路径"),
-            opt("mount_point", default=None, help="挂载点"),
+            opt("device", default=None, help="设备标识（空串 = 清空）"),
+            opt("mount_point", default=None, help="挂载点（空串 = 清空）"),
+            opt("fs_type", default=None, help="文件系统类型（空串 = 系统探测）"),
+            opt("mount_options", default=None, help="附加挂载参数（空串 = 默认）"),
             opt("file_types", default=None,
                 help="文件后缀白名单，逗号分隔；空串 = 清空白名单"),
             opt("file_type_check", default=None,
                 help="文件类型检查方式：" + " / ".join(_FILE_TYPE_CHECK_CHOICES)),
+            opt("import_rules", default=None,
+                help="导入规则（JSON 数组文本，整份替换）；空串 / [] = 清空"),
+            opt("import_rules_file", default=None,
+                help="同上，从文件读 JSON"),
             opt("auto_mount", default=None, help="是否自动挂载（true / false）"),
+            opt("device_trigger", default=None,
+                help="是否在设备插入时触发（true / false）"),
         ),
     )
     def source_update(
@@ -199,11 +424,16 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             title: Optional[str] = None,
             description: Optional[str] = None,
             source_path: Optional[str] = None,
-            target_path: Optional[str] = None,
+            device: Optional[str] = None,
             mount_point: Optional[str] = None,
+            fs_type: Optional[str] = None,
+            mount_options: Optional[str] = None,
             file_types: Any = None,
             file_type_check: Any = None,
+            import_rules: Any = None,
+            import_rules_file: Optional[str] = None,
             auto_mount: Any = None,
+            device_trigger: Any = None,
     ) -> dict:
         source_id = as_int(source_id, field="source_id", minimum=0)
 
@@ -214,8 +444,10 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             ("title", title),
             ("description", description),
             ("source_path", source_path),
-            ("target_path", target_path),
+            ("device", device),
             ("mount_point", mount_point),
+            ("fs_type", fs_type),
+            ("mount_options", mount_options),
         ):
             if value is not None:
                 patch[name] = value
@@ -224,9 +456,26 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         mode = _as_file_type_check(file_type_check)
         if mode is not None:
             patch["file_type_check"] = mode
+        # 规则是"整份替换"语义：给了就写（空串 / [] 表示清空），没给就不动。
+        if import_rules is not None or import_rules_file is not None:
+            patch["import_rules"] = _as_import_rules(
+                import_rules,
+                field="import_rules",
+                path=import_rules_file,
+            )
         auto = _as_optional_bool(auto_mount, field="auto_mount")
         if auto is not None:
             patch["auto_mount"] = auto
+
+        device_trigger_flag = _as_optional_bool(
+            device_trigger, field="device_trigger")
+        if device_trigger_flag is not None:
+            current = source_service.get_source(source_id)
+            if current is None:
+                raise SourceNotFound(source_id)
+            form = form_from_source(current)
+            form.device_trigger_enabled = device_trigger_flag
+            patch["trigger_config"] = form.to_trigger_config()
 
         if not patch:
             raise BadRequest("source.update: nothing to update")
@@ -315,6 +564,72 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             "asset_uuids": [str(u) for u in purge.asset_uuids],
         }
 
+    # ---------------- 导入规则：字段参考 + 查看 ----------------
+
+    @registry.command(
+        "source.rules-help",
+        help_="查看导入规则能写哪些字段、每种值的格式（含示例）",
+        params=(
+            opt("field", default=None,
+                help="只看某个字段（如 match.parent_dirs / set.city / tags）"),
+        ),
+    )
+    def source_rules_help(field: Optional[str] = None) -> dict[str, Any]:
+        """导入规则的字段参考。
+
+        规则是 ``ingest_source.import_rules`` 里的 JSON 数组，直接写库 / CLI
+        都能改；这里把"能写什么、写成什么样"一次说清 —— ``set`` 的合法列名是
+        从 ``AssetCreate.COLUMNS`` 现取的，所以 DTO 加列时这份帮助自动跟上。
+        """
+        reference = _import_rules_help()
+        wanted = (field or "").strip()
+        if not wanted:
+            return reference
+        # ``--field``：``match.parent_dirs`` / ``set.city`` / ``rule.set`` 都行
+        # （``rule`` 的子键提到顶层与 ``stored_in`` 那些并列，少打一层前缀），
+        # 让人能一路"缩小到某个字段"，不必在一大坨 JSON 里翻。
+        node: Any = dict(reference)
+        node.update(reference["rule"])
+        for part in [item for item in wanted.split(".") if item]:
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, dict) and "keys" in node and isinstance(
+                    node["keys"], dict) and part in node["keys"]:
+                node = node["keys"][part]
+            else:
+                raise BadRequest(f"unknown field: {wanted!r} (try --field match)")
+        return {"field": wanted, "detail": node}
+
+    @registry.command(
+        "source.rules",
+        help_="查看某个源当前生效的导入规则（原文 + 人话摘要）",
+        params=(pos("source_id", type=int, help="导入源 id"),),
+    )
+    def source_rules(source_id: int) -> dict[str, Any]:
+        """某个源的规则：原样返回，并附一份"条件 → 处理"摘要。
+
+        摘要与源详情页列表用的是同一套文字（``ImportRule.describe_*``），所以
+        命令行看到的和界面上看到的一致。
+        """
+        source_id = as_int(source_id, field="source_id", minimum=0)
+        source = source_service.get_source(source_id)
+        if source is None:
+            raise SourceNotFound(source_id)
+        rule_set = ImportRuleSet.from_json(source.import_rules)
+        return {
+            "source_id": source_id,
+            "count": len(rule_set.rules),
+            "rules": list(source.import_rules),
+            "description": [
+                {
+                    "name": rule.name,
+                    "conditions": rule.describe_conditions(),
+                    "actions": rule.describe_actions(),
+                }
+                for rule in rule_set.rules
+            ],
+        }
+
     # ---------------- 运行时动作 ----------------
 
     @registry.command(
@@ -328,8 +643,65 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         return {"id": source_id, "refreshed": True}
 
     @registry.command(
+        "source.devices",
+        help_="列出当前可选的存储设备（写 source.device 时参考）",
+        params=(),
+    )
+    def source_devices() -> list[dict]:
+        return [device.as_dict() for device in list_attached_devices()]
+
+    @registry.command(
+        "source.availability",
+        help_="查看每个导入源**此刻**的可用性（在线 / 拔盘 / 挂载失败 / 目录消失）",
+        params=(
+            opt("source_id", type=int, default=None,
+                help="只看某个源（省略 = 全部）"),
+            flag("refresh",
+                 help="先强制重新判定一遍（盘在应用外被 umount 时用）"),
+        ),
+    )
+    def source_availability(
+            source_id: Optional[int] = None,
+            refresh: bool = False,
+    ) -> dict[str, Any]:
+        """源可用性快照。
+
+        与 ``source.list`` 的区别：那个读**配置**（``ingest_source`` 行），
+        这个读**运行时事实**（设备在场 / 挂载 / 目录可读）。拔盘不会改任何
+        一行配置，所以只有这里看得出来"它现在其实读不了"。
+
+        口径提醒：只有环境性离线（拔盘 / 挂载失败 / 目录消失）会让资产从默认
+        读路径消失；``disabled`` / ``invalid`` 会如实报告但**不隐藏**资产。
+        """
+        if availability is None:
+            raise BadRequest(
+                "availability service is not wired in this instance; "
+                "source.availability needs the runtime availability layer")
+        if refresh:
+            availability.refresh()
+        wanted = None if source_id is None else as_int(
+            source_id, field="source_id", minimum=0)
+        states = availability.source_states()
+        rows = [
+            {
+                "source_id": sid,
+                "availability": state.value,
+                "online": bool(state.is_online),
+                "hides_assets": bool(state.hides_assets),
+            }
+            for sid, state in sorted(states.items())
+            if wanted is None or sid == wanted
+        ]
+        return {
+            "summary": availability.summary(),
+            "offline_sources": list(availability.offline_source_ids()),
+            "offline_assets": availability.offline_asset_count(),
+            "sources": rows,
+        }
+
+    @registry.command(
         "source.mount",
-        help_="显式执行一次自动挂载（失败会报错，不是静默返回）",
+        help_="显式执行一次设备挂载（失败会报错，不是静默返回）",
         params=(pos("source_id", type=int, help="导入源 id"),),
     )
     def source_mount(source_id: int) -> dict:

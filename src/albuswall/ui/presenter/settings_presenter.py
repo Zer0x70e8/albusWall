@@ -215,6 +215,32 @@ class SettingsPresenter(Presenter):
         self._view.undo_requested.connect(self.undo)
         self._view.redo_requested.connect(self.redo)
 
+        self._bind_backend()
+
+    # ------------------------------------------------------------------ #
+    # 服务信号（UI 状态同步）
+    # ------------------------------------------------------------------ #
+    def _bind_backend(self) -> None:
+        """订阅 ``ConfigSettingsService.settings_changed``（缺服务时静默降级）。
+
+        本页自己的写走 ``MainPresenter.update_settings``（配置器门面），而命令行 /
+        IPC 的 ``config.set`` 走 :class:`ConfigSettingsService` —— 同一份配置的
+        两条写路径。不订阅这条信号，页面就会停在旧值上：用户看着"已保存的日志
+        级别"，其实命令行刚改成了别的。
+        """
+        self.subscribe(
+            self.service("config_settings_service"), "settings_changed",
+            self._on_backend_settings_changed, queued=True)
+
+    def _on_backend_settings_changed(self, **kwargs: Any) -> None:
+        """别处改了配置：页面开着就重读（外部改动让撤销栈失去连续性）。"""
+        if not self.is_open():
+            return
+        logger.debug(
+            "settings: configuration changed elsewhere (namespace=%s, %s) "
+            "-> reload", kwargs.get("namespace"), kwargs.get("names"))
+        self.reload_and_clear_history()
+
     def on_stop(self) -> None:
         for signal, slot in (
             (self._view.reload_requested, self.reload_and_clear_history),

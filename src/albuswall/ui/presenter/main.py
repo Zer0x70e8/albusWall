@@ -252,6 +252,7 @@ class MainPresenter(Presenter):
         self.apply_theme()
         self._install_children()
         self._wire()
+        self._bind_backend()
         self._install_language_filter()
 
     def on_stop(self) -> None:
@@ -404,6 +405,88 @@ class MainPresenter(Presenter):
                      len(self._children))
 
     # ------------------------------------------------------------------ #
+    # 服务信号（外部改了配置 / 源 → 运行期立刻生效 / 视图追平）
+    # ------------------------------------------------------------------ #
+    def _bind_backend(self) -> None:
+        """订阅两条跨 presenter 的服务信号（缺服务时静默降级）。
+
+        **配置**（``ConfigSettingsService.settings_changed``）：界面里的写走
+        :meth:`update_settings`（门面 → 运行期分发），而命令行 / IPC 的
+        ``config.set`` 走 :class:`~albuswall.service.config_settings.
+        ConfigSettingsService`。不订阅这条信号，就只有"下次启动"才生效：
+
+        * ``ui.theme``  —— 样式表不换，图标也停在旧主题；
+        * ``ui.language`` —— 界面语言不换；
+        * ``log.level`` —— 日志级别不动（服务自己已经 apply 过一次，这里
+          幂等地再来一次，保证"界面侧也认过这条变更"）。
+
+        **导入源**（``SourceService.source_deleted`` /
+        ``SourceTrashService.sources_changed``）：源是资产可见性的一段
+        （``repositories/utils/visibility.active_asset_where``：源 ``is_deleted=1``
+        即整源资产不可见），所以删 / 恢复 / 硬清一个源就是"一批资产消失或
+        回来"。这条事实归源域发射、消费方是**所有展示资产的地方**（内容网格 /
+        相册封面 / 标签栏），因此在这里统一扇出 —— 不这么做就会出现
+        "删掉源之后缩略图网格里全是已经不该存在的图"。
+
+        **源可用性**（``AvailabilityService.availability_changed``）：同一段
+        可见性的**运行时**版本 —— 拔盘不改任何一行配置，但整源资产已经读不
+        出来，服务层默认把它们从读路径过滤掉。界面因此必须在收到这条信号时
+        重拉：否则网格里留着的还是拔盘前那批缩略图，看起来一切正常、点开却
+        什么都没有（这正是加这条订阅要修的现象）。
+
+        ``queued=True``：``sources_changed`` 的 ``purged`` 分支在 TaskService
+        工作线程上发射（``SourceTrashService._purge_batch``），而槽里要动
+        Qt 模型；配置写也可能来自 IPC 线程。
+        """
+        self.subscribe(
+            self.service("config_settings_service"), "settings_changed",
+            self._on_backend_settings_changed, queued=True)
+        self.subscribe(
+            self.service("source_service"), "source_deleted",
+            self._on_backend_sources_changed, queued=True)
+        self.subscribe(
+            self.service("source_trash_service"), "sources_changed",
+            self._on_backend_sources_changed, queued=True)
+        self.subscribe(
+            self.service("availability_service"), "availability_changed",
+            self._on_backend_availability_changed, queued=True)
+
+    def _on_backend_sources_changed(self, **kwargs: Any) -> None:
+        """源没了 / 回来了 / 被硬清：旗下资产的可见性跟着变 → 视图扇出。
+
+        不区分 ``kind``（``soft_delete`` / ``restore`` / ``purged``）：三种情况
+        都会让「当前相册里有哪些资产」发生变化，而 :meth:`_on_assets_changed`
+        做的正是这件事的完整扇出（网格重拉 → 相册封面 → 标签栏跟随光标）。
+        源没动资产的时候（改标题之类）多刷一次，代价只是一次轻量查询。
+        """
+        logger.debug(
+            "presenter: source changed (%s) -> refresh asset views",
+            kwargs.get("kind") or "source_deleted")
+        self._on_assets_changed(())
+
+    def _on_backend_availability_changed(self, **kwargs: Any) -> None:
+        """源上线 / 掉线：整源资产的可见性翻转 → 视图扇出。
+
+        与 :meth:`_on_backend_sources_changed` 同样的扇出（网格重拉 → 相册
+        封面 → 标签栏跟随），区别只在触发源：这条来自运行时事实（设备拔插），
+        那条来自配置写（源的软删 / 恢复）。
+        """
+        source_ids = tuple(kwargs.get("source_ids") or ())
+        logger.debug(
+            "presenter: source availability changed (%s) -> refresh asset views",
+            source_ids)
+        self._on_assets_changed(())
+
+    def _on_backend_settings_changed(self, **kwargs: Any) -> None:
+        """别处改了配置：把「改完就该生效」的那几个键分发一遍。"""
+        names = tuple(kwargs.get("names") or ())
+        if not names:
+            return
+        logger.debug(
+            "presenter: configuration changed elsewhere (%s) -> apply", names)
+        self._apply_setting_changes(names)
+
+    # ------------------------------------------------------------------ #
     # 接线槽
     # ------------------------------------------------------------------ #
     def _open_content_asset(self, viewer, mode: str) -> None:
@@ -491,13 +574,18 @@ class MainPresenter(Presenter):
 
     def _on_album_changed(self, _album: Any) -> None:
         """相册切换后标签作用对象跟到新相册的第一个光标资产。"""
-        tagbar = self._child_of(TagBarPresenter)
-        content = self._child_of(ContentPresenter)
-        if tagbar is not None and content is not None:
-            tagbar.set_current_asset(content.current_asset_uuid())
+        self._sync_tagbar_to_grid()
 
     def _on_detail_closed(self) -> None:
         """详情页关闭：标签作用对象回到网格光标（可能为空）。"""
+        self._sync_tagbar_to_grid()
+
+    def _sync_tagbar_to_grid(self) -> None:
+        """标签栏的"当前资产"跟到内容网格光标（两级都缺就静默跳过）。
+
+        两个入口（换相册 / 关详情）的期望完全一致：标签栏永远作用于
+        "网格光标上那一张"，所以只保留这一份实现。
+        """
         tagbar = self._child_of(TagBarPresenter)
         content = self._child_of(ContentPresenter)
         if tagbar is not None and content is not None:
@@ -523,7 +611,12 @@ class MainPresenter(Presenter):
         logger.debug("presenter: assets changed %s", asset_uuids)
 
     def _on_sources_changed(self) -> None:
-        """导入源变化：目前只记日志（网格数据由导入 worker 自己驱动）。"""
+        """导入源页自己广播的 ``sources_changed``（本地写成功）。
+
+        真正的扇出在 :meth:`_on_backend_sources_changed`（订阅服务信号）：
+        那条路径连"命令行 / IPC 改源"也覆盖，这里只留一条诊断日志，避免
+        同一次写触发两遍完整刷新。
+        """
         logger.debug("presenter: import sources changed")
 
     def _on_notice(self, message: str) -> None:

@@ -228,13 +228,13 @@ def test_source_entries_emit_close_and_clicks(qapp):
 # ---------------------------------------------------------------------------
 # 相册选择浮层
 # ---------------------------------------------------------------------------
-def test_picker_entries_move_and_choose(qapp):
+def test_picker_entries_move_and_toggle(qapp):
     from albuswall.ui.window.album_picker import AlbumPickerPopup
 
     popup = AlbumPickerPopup()
     try:
         popup.set_albums([("u-1", "One"), ("u-2", "Two")], current="u-1")
-        chosen = _collect(popup.album_chosen)
+        confirmed = _collect(popup.albums_confirmed)
         context = popup.navigation_context()
 
         assert context.find("picker.next").handler() is True
@@ -245,8 +245,12 @@ def test_picker_entries_move_and_choose(qapp):
         assert context.find("picker.previous").handler() is True
         assert popup.current_album_id() == "u-1"
 
+        # Space 勾上当前行（浮层是多选：勾选集就是这张图的归属）
+        assert context.find("picker.toggle").handler() is True
+        assert popup.checked_album_ids() == ["u-1"]
+
         assert context.find("picker.activate").handler() is True
-        assert chosen == ["u-1"]
+        assert confirmed == [["u-1"]]
     finally:
         popup.deleteLater()
 
@@ -283,6 +287,56 @@ def test_settings_page_modes_and_entries(qapp):
             "settings.undo")
     finally:
         page.deleteLater()
+
+
+def test_settings_page_enter_opens_the_editor_and_switches_mode(qapp):
+    """``settings.edit_current`` 真的把编辑器开出来，并切到 ``edit`` 模式。
+
+    回归点：``GridTable`` 覆写 ``edit()`` 之后，页面里那句 ``view.edit(index)``
+    抛 ``TypeError: missing 2 required positional arguments`` —— ``Enter`` 于是
+    变成了"日志里一串 traceback，屏幕上什么都不发生"。
+    """
+    from PySide6.QtCore import QCoreApplication, QEvent, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractItemView
+
+    from albuswall.ui.setting import SettingEntry
+    from albuswall.ui.window.settings_page import SettingMode, SettingsPage
+
+    page = SettingsPage()
+    page.view.set_entries([SettingEntry(
+        name="ui.theme", section="ui", key="theme", value="default",
+        type_name="str", file="config.ini", loaded=True,
+    )])
+    page.show()
+    try:
+        grid = page.view.list_view
+        grid.setCurrentIndex(page.view.model.index(
+            page.view.model.row_of("ui.theme"), 0))
+        grid.setFocus(Qt.FocusReason.OtherFocusReason)
+        qapp.processEvents()
+
+        assert page.edit_current_row() is True
+        assert page.mode is SettingMode.EDIT
+        assert grid.state() == QAbstractItemView.State.EditingState
+        editor = page.view.delegate.open_editor
+        assert editor is not None
+
+        # 焦点离开编辑器（= 用户改完去看别处）→ 提交 + 关编辑器 → 模式自己回来
+        seen: list[tuple[str, object]] = []
+        page.view.value_edited.connect(
+            lambda name, value: seen.append((name, value)))
+        editor.setText("light")
+        page.view.search_edit.setFocus()
+        QTest.qWait(50)                     # 提交是推迟一拍判断的（见委托）
+        assert seen == [("ui.theme", "light")]
+        assert page.mode is SettingMode.NORMAL
+    finally:
+        page.view.delegate.components.clear()
+        page.close()
+        page.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
 
 
 def test_settings_page_undo_and_redo_emit_intents(qapp):

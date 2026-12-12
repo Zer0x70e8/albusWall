@@ -8,6 +8,14 @@
 
 线程语义：只写 DB / 只读 DB，不碰属主线程状态，无需回主线程。
 
+写入口的选择（恢复必须走 ``asset_ops_service``）
+-----------------------------------------------
+``trash.restore`` 不能直接调 ``TrashService.restore_by_uuids``：那是**仓储面**
+的恢复动作，发不出「资产变了」这条事实，界面（内容网格 / 详情页 / 相册封面）
+就只能在下次碰巧刷新时才知道。资产域的写入口是 ``AssetOpsService``，它在
+恢复完成后广播 ``assets_changed``，界面据此追平 —— 与界面里点「恢复」走的是
+同一条路。返回结构不变（两边都是 ``dto.asset.events.RestoreResult``）。
+
 长任务提醒
 ----------
 ``trash.cleanup`` 与 ``trash.empty`` 是**同步**的（分页循环，每批短事务），
@@ -68,6 +76,8 @@ def _uuid_list(value: Any, *, field: str) -> list[UUID]:
 def setup(registry: CommandRegistry, container: Container) -> None:
     trash = container.require("trash_service")
     scheduler = container.require("trash_cleanup_scheduler")
+    # 恢复走资产写入口（见模块 docstring）；其余命令读 / 维护，直接调 trash。
+    asset_ops = container.require("asset_ops_service")
 
     @registry.command(
         "trash.list",
@@ -104,8 +114,10 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(pos("asset_uuids", help="uuid 或 uuid 列表"),),
     )
     def trash_restore(asset_uuids: Any) -> dict[str, Any]:
+        # 走资产写入口（而不是仓储面）：它会广播 ``assets_changed``，
+        # 界面据此刷新；见模块 docstring。
         return _jsonable(
-            trash.restore_by_uuids(_uuid_list(asset_uuids, field="asset_uuids"))
+            asset_ops.restore(_uuid_list(asset_uuids, field="asset_uuids"))
         )
 
     @registry.command(

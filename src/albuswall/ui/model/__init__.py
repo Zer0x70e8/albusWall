@@ -19,6 +19,7 @@ Qt 的 item data，委托再从 role 里取数据绘制。因此：
 ``album_model``        相册格子（封面 + 标题 + 描述）
 ``asset_model``        资产格子（缩略图 + 收藏 / 倒计时角标）
 ``metadata_model``     信息面板的键值行（带字段规格与格式化）
+``import_rules``       导入规则列表（一行一条：左条件 / 右处理）
 ``navigation_model``   详情页底部缩略图导航条（支持懒加载回调）
 ``source_card_model``  导入源卡片（标题 / 描述 / 路径 / 标签）
 ``tag_model``          chip 列表与层级标签树
@@ -37,6 +38,12 @@ from __future__ import annotations
 from .album_model import AlbumEntry, AlbumModel
 from .asset_model import AssetEntry, AssetGridModel
 from .base import EntryListModel
+from .import_rules import (
+    ImportRuleListModel,
+    ImportRuleRow,
+    RuleRole,
+    rule_layout,
+)
 from .metadata_model import FieldSpec, MetadataModel
 from .navigation_model import NavigationEntry, NavigationModel
 from .roles import (
@@ -78,7 +85,11 @@ __all__ = [
     "AssetEntry",
     "AssetGridModel",
     "FieldSpec",
+    "ImportRuleListModel",
+    "ImportRuleRow",
     "MetadataModel",
+    "RuleRole",
+    "rule_layout",
     "NavigationEntry",
     "NavigationModel",
     "SourceCard",

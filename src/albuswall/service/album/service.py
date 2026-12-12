@@ -21,20 +21,37 @@
 
 线程语义
 --------
-纯 DB 写，无后台行为、无信号、不切线程。UI 写路径直接调用即可；命令层需要
+纯 DB 写，无后台行为、不切线程。UI 写路径直接调用即可；命令层需要
 跨线程安全时由 ``MainLoopService`` 在调用侧决定（相簿写不碰任何属主线程状态）。
+
+信号
+----
+写库生效后发一个信号（契约 ``cb(sender: AlbumService, *, album_uuid: str,
+kind: str)``），``kind`` 取 ``created`` / ``updated`` / ``deleted`` /
+``restored`` / ``reordered``：
+
+* 只带 uuid 与「发生了什么」，不带快照 —— 订阅方（UI presenter）自己从
+  ``ViewService`` 读最新值，避免信号里传一份可能已经过期的副本；
+* 因此**命令层 / IPC 里的写**也能被界面看到：界面不是"自己改了自己刷新"，
+  而是"服务说变了就刷新"，本地写与远程写走同一条同步路径；
+* ``Signal`` 同步派发、发射方总是在调用它的线程 —— 目前只有主线程的写路径
+  会发射（UI / 主循环里的 IPC 命令），订阅方仍按跨线程处理（``queued``）。
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
-from uuid import UUID
 
 from albuswall.dto.album.command import AlbumCreate, AlbumReorder, AlbumUpdate
 from albuswall.dto.album.query import Album
-from albuswall.dto.utils import to_uuid
-from albuswall.log import Logger, getLogger
+from albuswall.dto.utils import UUIDLike, to_uuid
 from albuswall.service.errors import AlbumNotFound, NotAMutableAlbum
+from albuswall.service.shared import (
+    Described,
+    emit_quietly,
+    ensure_mutable_album,
+)
+from albuswall.utils.signals import SignalDescriptor
 
 if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配顺序依赖
     from albuswall.repositories.album import AlbumRepository
@@ -42,13 +59,17 @@ if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配�
 
 __all__ = ["AlbumService"]
 
-_UUIDLike = UUID | str
 
-_logger: Logger = getLogger(__name__)
+class AlbumService(Described):
+    """相簿写用例（被动服务）。
 
+    本服务不认识 Qt：变更事实通过 :attr:`album_changed` 广播出去，
+    界面（presenter）自己决定怎么刷新。
+    """
 
-class AlbumService:
-    """相簿写用例（被动服务）。"""
+    #: 相簿变更（类属性 → 必须用 ``SignalDescriptor``，lazy 且实例间共享）。
+    #: 契约：``cb(sender: AlbumService, *, album_uuid: str, kind: str)``
+    album_changed = SignalDescriptor("album_changed")
 
     def __init__(
             self,
@@ -58,36 +79,42 @@ class AlbumService:
         self._albums = album_repo
         self._view = view_repo
 
-    def describe(self, *, verbose: bool = False) -> str:
-        base = "AlbumService()"
+    # ------------------------------------------------------------------ #
+    # 日志
+    # ------------------------------------------------------------------ #
+    def _describe_fields(self, *, verbose: bool):
         if verbose:
-            base = base[:-1] + (
-                f"album={type(self._albums).__name__}, "
-                f"view={type(self._view).__name__})"
-            )
-        return base
+            yield f"album={type(self._albums).__name__}"
+            yield f"view={type(self._view).__name__}"
+
+    # ------------------------------------------------------------------ #
+    # 信号
+    # ------------------------------------------------------------------ #
+    def _emit(self, album_uuid: object, kind: str) -> None:
+        """广播 :attr:`album_changed`（契约 ``cb(sender, *, album_uuid, kind)``）。
+
+        订阅方异常不该打断写路径；兜底见 :func:`service.shared.emit_quietly`。
+        """
+        emit_quietly(
+            self.album_changed, self,
+            album_uuid=str(album_uuid or ""), kind=kind,
+        )
 
     # ------------------------------------------------------------------ #
     # 守卫
     # ------------------------------------------------------------------ #
-    def ensure_mutable_album(self, album_uuid: _UUIDLike) -> None:
+    def ensure_mutable_album(self, album_uuid: UUIDLike) -> None:
         """确保相簿存在且不是系统 / 回收站相册。
 
-        顺序刻意与 ``AssetOpsService.ensure_mutable_album`` 一致：先回收站、
-        再系统相册、最后存在性（虚拟相册不落 ``albums`` 表）。
+        实现与 ``AssetOpsService`` **共用** ``service.shared`` 的那一份
+        （顺序：先回收站、再系统相册、最后存在性）。
 
         Raises:
             NotAMutableAlbum: 回收站相册（``reason="trash"``）/ 系统相册
                 （``reason="system"``）。
             AlbumNotFound: 不存在或已软删。
         """
-        uuid = to_uuid(album_uuid)
-        if self._view.is_trash_album(uuid):
-            raise NotAMutableAlbum(uuid, reason="trash")
-        if self._view.is_system_album(uuid):
-            raise NotAMutableAlbum(uuid, reason="system")
-        if not self._view.album_exists(uuid):
-            raise AlbumNotFound(uuid)
+        ensure_mutable_album(self._view, album_uuid)
 
     # ------------------------------------------------------------------ #
     # 写
@@ -102,23 +129,27 @@ class AlbumService:
         created = self._view.get_album(new_uuid)
         if created is None:  # pragma: no cover - 刚建的行必然可见
             raise AlbumNotFound(new_uuid)
+        self._emit(created.uuid, "created")
         return created
 
-    def update(self, album_uuid: _UUIDLike, patch: AlbumUpdate) -> bool:
+    def update(self, album_uuid: UUIDLike, patch: AlbumUpdate) -> bool:
         """PATCH 相簿；返回是否真的写了库（空 patch / 无变化 → False）。
 
         Raises:
             AlbumNotFound / NotAMutableAlbum: 守卫失败。
         """
         self.ensure_mutable_album(album_uuid)
-        return self._albums.update(album_uuid, patch)
+        written = self._albums.update(album_uuid, patch)
+        if written:
+            self._emit(album_uuid, "updated")
+        return written
 
-    def rename(self, album_uuid: _UUIDLike, new_title: str) -> bool:
+    def rename(self, album_uuid: UUIDLike, new_title: str) -> bool:
         """改标题（空标题由 ``AlbumUpdate.derived_title`` 抛 ``ValueError``）。"""
         return self.update(album_uuid, AlbumUpdate(title=new_title))
 
     def set_cover(
-            self, album_uuid: _UUIDLike, cover_uuid: Optional[_UUIDLike],
+            self, album_uuid: UUIDLike, cover_uuid: Optional[UUIDLike],
     ) -> bool:
         """设封面；``None`` = 清空。"""
         return self.update(
@@ -130,18 +161,26 @@ class AlbumService:
 
         不存在的 uuid 被跳过（UI 拿过期列表重排很常见）。
         """
-        return self._albums.reorder(order.album_uuids)
+        updated = self._albums.reorder(order.album_uuids)
+        if updated:
+            # 重排是一批相簿一起动：没有单一 subject，``album_uuid`` 留空串，
+            # 订阅方按 kind 刷新整张列表即可。
+            self._emit("", "reordered")
+        return updated
 
-    def delete(self, album_uuid: _UUIDLike, *, cascade: bool = False) -> bool:
+    def delete(self, album_uuid: UUIDLike, *, cascade: bool = False) -> bool:
         """软删相簿（成员行默认保留，恢复时原样回来）。
 
         Raises:
             AlbumNotFound / NotAMutableAlbum: 守卫失败。
         """
         self.ensure_mutable_album(album_uuid)
-        return self._albums.soft_delete(album_uuid, cascade=cascade)
+        deleted = self._albums.soft_delete(album_uuid, cascade=cascade)
+        if deleted:
+            self._emit(album_uuid, "deleted")
+        return deleted
 
-    def restore(self, album_uuid: _UUIDLike) -> bool:
+    def restore(self, album_uuid: UUIDLike) -> bool:
         """撤销软删。
 
         与 ``delete`` 不同，这里**不**做可写性守卫：被软删的相簿已经不满足
@@ -151,12 +190,15 @@ class AlbumService:
         uuid = to_uuid(album_uuid)
         if self._view.is_trash_album(uuid) or self._view.is_system_album(uuid):
             raise NotAMutableAlbum(uuid, reason="system")
-        return self._albums.restore(uuid)
+        restored = self._albums.restore(uuid)
+        if restored:
+            self._emit(uuid, "restored")
+        return restored
 
     # ------------------------------------------------------------------ #
     # 读（少量确认用；完整读走 ViewService）
     # ------------------------------------------------------------------ #
-    def get(self, album_uuid: _UUIDLike) -> Album:
+    def get(self, album_uuid: UUIDLike) -> Album:
         """取相簿 DTO（不可见 / 不存在 → ``AlbumNotFound``）。
 
         只是为了"写完立刻回读"方便；列表 / 详情请走 ``ViewService``。
@@ -167,12 +209,12 @@ class AlbumService:
         return album
 
     def exists(
-            self, album_uuid: _UUIDLike, *, include_deleted: bool = False,
+            self, album_uuid: UUIDLike, *, include_deleted: bool = False,
     ) -> bool:
         return self._albums.exists(
             album_uuid, include_deleted=include_deleted,
         )
 
-    def count_members(self, album_uuid: _UUIDLike) -> int:
+    def count_members(self, album_uuid: UUIDLike) -> int:
         """成员数（不过滤资产可见性）。"""
         return self._albums.count_members(album_uuid)

@@ -41,7 +41,7 @@ Qt / 仓储 / DTO，避免服务层互相 import 造成环。
 
 from __future__ import annotations
 
-from uuid import UUID
+from albuswall.dto.utils import UUIDLike
 
 __all__ = [
     "AlbumNotFound",
@@ -57,8 +57,6 @@ __all__ = [
 
 # 服务层入参统一接受 ``UUID`` 或 canonical uuid 字符串（与 DTO 层 to_uuid
 # 的口径一致），异常里存什么就回什么，不强转。
-_UUIDLike = UUID | str
-
 
 class ServiceError(Exception):
     """服务层异常基类。
@@ -79,7 +77,7 @@ class AssetNotFound(AssetOpsError):
     （``AssetTagService`` 既有代码读 ``.uuid``），后者与 DTO 字段命名对齐。
     """
 
-    def __init__(self, asset_uuid: _UUIDLike) -> None:
+    def __init__(self, asset_uuid: UUIDLike) -> None:
         self.asset_uuid = asset_uuid
         self.uuid = asset_uuid
         super().__init__(f"asset not found: {asset_uuid}")
@@ -92,7 +90,7 @@ class NotAVisibleAsset(AssetOpsError):
     "已软删" 与 "其他不可见原因"，**不用于展示**。
     """
 
-    def __init__(self, asset_uuid: _UUIDLike, reason: str = "deleted") -> None:
+    def __init__(self, asset_uuid: UUIDLike, reason: str = "deleted") -> None:
         self.asset_uuid = asset_uuid
         self.reason = reason
         super().__init__(f"asset not visible: {asset_uuid} ({reason})")
@@ -101,7 +99,7 @@ class NotAVisibleAsset(AssetOpsError):
 class AlbumNotFound(AssetOpsError):
     """相册 uuid 在仓储中不存在。"""
 
-    def __init__(self, album_uuid: _UUIDLike) -> None:
+    def __init__(self, album_uuid: UUIDLike) -> None:
         self.album_uuid = album_uuid
         super().__init__(f"album not found: {album_uuid}")
 
@@ -112,7 +110,7 @@ class NotAMutableAlbum(AssetOpsError):
     ``reason`` 取值 ``"system"`` / ``"trash"``，机器可读，不用于展示。
     """
 
-    def __init__(self, album_uuid: _UUIDLike, reason: str = "system") -> None:
+    def __init__(self, album_uuid: UUIDLike, reason: str = "system") -> None:
         self.album_uuid = album_uuid
         self.reason = reason
         super().__init__(f"album not mutable: {album_uuid} ({reason})")

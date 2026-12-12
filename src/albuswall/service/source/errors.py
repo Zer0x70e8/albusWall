@@ -21,6 +21,7 @@ import 异常。导入方向因此始终是 ``子包 → errors``，天然无环
         ├── SourceDeleteFailed      # 删除未被允许 / 未生效
         ├── SourceMountFailed       # auto_mount 执行失败
         ├── SourcePathInvalid       # source_path 不合法（空 / 非目录）
+        ├── SourceDeviceInvalid     # 设备源配置不成立（缺设备 / 挂载点非法）
         └── SourceServiceClosed     # shutdown 之后的写调用
 
 契约
@@ -30,8 +31,8 @@ import 异常。导入方向因此始终是 ``子包 → errors``，天然无环
 * 异常只携带**领域标识**（``source_id`` / ``path`` / ``mount_point``）与
   **机器可读的原因**（``reason`` 字符串、``cause`` 原始异常），
   面向用户的文案由 presenter 层自行拼装，本模块不产出 UI 文案；
-* 读路径（``list_sources`` / ``get_source`` / ``has_source``）**不抛**
-  ``SourceNotFound``：查不到就是 ``None`` / ``False``，这是查询的正常结果。
+* 读路径（``list_sources`` / ``get_source`` / ``get_sync_candidate``）
+  **不抛** ``SourceNotFound``：查不到就是 ``None``，这是查询的正常结果。
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from albuswall.service.errors import ServiceError
 __all__ = [
     "SourceCreateFailed",
     "SourceDeleteFailed",
+    "SourceDeviceInvalid",
     "SourceError",
     "SourceMountFailed",
     "SourceNotFound",
@@ -191,4 +193,31 @@ class SourceServiceClosed(SourceError):
         super().__init__(
             "source service is closed"
             + (f"; operation {operation} rejected" if operation else "")
+        )
+
+
+class SourceDeviceInvalid(SourceError):
+    """设备源配置不成立：缺设备标识 / 设备形态非法 / 挂载点缺失或非法。
+
+    为什么在**写入**时校验而不是等挂载时再报：这几项都是"配置写错了"，
+    不是"环境还没就绪"。配置错误永远等不到设备触发回调来救，越早报越好。
+
+    ``reason`` 是机器可读的短原因（``device_required`` / ``device_invalid``
+    / ``mount_point_required`` / ``mount_point_invalid``），**不用于展示**。
+    """
+
+    def __init__(
+            self,
+            source_id: int,
+            device: Optional[str] = None,
+            mount_point: Optional[str] = None,
+            reason: str = "invalid",
+    ) -> None:
+        self.source_id = source_id
+        self.device = device
+        self.mount_point = mount_point
+        self.reason = reason
+        super().__init__(
+            f"invalid device configuration for source id={source_id}: "
+            f"device={device!r} mount_point={mount_point!r} ({reason})"
         )

@@ -20,7 +20,18 @@ from .utils import coerce_enum, dump_json, none_or
 
 @dataclass
 class DeviceTrigger:
-    """设备触发器配置"""
+    """设备触发器配置。
+
+    ``target`` 是**设备标识**（``/dev/sda1`` / ``UUID=…`` / ``//server/share``）。
+    它只作为**运行时视图**存在：存储形态里设备记在 ``ingest_source.device``
+    列（唯一事实来源），读路径（``IngestSourceRepository`` 的
+    ``_parse_trigger`` / ``IngestSource.trigger``）在它为空时用那一列回填。
+    这样"改设备"只需要改一个字段，不会出现 JSON 与列各说各话的分裂。
+
+    为什么设备触发必须带 target：门面按设备把配置分组，触发器只能告诉你
+    "这个设备插上了"，没有目标就无法回答"哪些源该重扫"。
+    """
+
     id: Optional[int] = None
     enabled: bool = False
     target: Optional[str] = None  # 目标设备标识，例如设备路径或设备 ID
@@ -109,6 +120,10 @@ class TriggerConfig:
         """
         判断当前配置是否不包含任何可用的自动触发器。
         返回 True 表示配置无效，应被忽略。
+
+        ``device_trigger.target`` 参与判定：没有设备目标的设备触发无法工作
+        （触发主体不知道等哪个设备）。读路径会用 ``ingest_source.device``
+        回填它，所以"用户在表单里选了设备触发"就等于这一条成立。
         """
         has_device_trigger = (
                 self.update_mode is UpdateMode.DEVICE_TRIGGER

@@ -52,7 +52,7 @@ from albuswall.configue.bootstrap import (
 )
 from albuswall.configue.loader import resolve_path
 from albuswall.core import Application, Container, ExitCode, Runtime
-from albuswall.entrypoint import HEADLESS_KEY, is_headless
+from albuswall.entrypoint import HEADLESS_KEY, is_headless, startup
 from albuswall.infrastructure import registry_infrastructure
 from albuswall.log import getLogger
 from albuswall.log.bootstrap import registry_log, setup_log
@@ -141,7 +141,22 @@ def _boot(app: Application) -> None:
     #   两阶段装配全部下沉到 configue.bootstrap：registry_config() 决定环境并登记
     #   声明，setup_config() 造门面 / load / 写容器；入口不碰 slot 结构、cache
     #   播种、目录与文件名。
-    registry_config(container)
+    #
+    #   唯一的输入是启动位置：``--config <file>`` 指定主配置文件（它的目录成为
+    #   配置目录，旁边的 ui.ini / log_config.ini / 主题根都跟着走），
+    #   ``--path <name>=<dir>`` 逐个换掉 8 个平台目录。没给就全是平台默认——
+    #   这一步是「这次启动读哪份配置」的唯一决定，之后不再改。
+    where = startup()
+    if where:
+        _logger.info(
+            "startup paths overridden: config=%s, dirs=%s",
+            where.config_file, dict(where.paths) or "-",
+        )
+    registry_config(
+        container,
+        config_file=where.config_file,
+        path_overrides=where.paths or None,
+    )
     facade = setup_config(container)
     registry_log(container)
     app.resolve_slot("config")

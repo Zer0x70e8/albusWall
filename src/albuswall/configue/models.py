@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field as dc_field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from albuswall.utils.count import IdCounter
@@ -355,15 +356,28 @@ class Defaults:
         :func:`albuswall.configue.loader.base_dir_of`.
     :state_namespace: the application's state namespace, created on first use by
         :func:`albuswall.configue.bootstrap.state_namespace`.
+    :file_paths: per-file **location** overrides, ``{files-table key: full path}``
+        (:func:`albuswall.utils.normalize.normalize_path` spelling on the
+        key side). Normally a key is base-free and the base dir decides where the
+        file is read (see :func:`albuswall.configue._path._full_path`); a key
+        listed here is read and written at exactly that path instead. That is what
+        a "use this config file" command-line switch needs: the file keeps the
+        identity ``config.ini`` — so every ``@configclass(file="config.ini")``
+        declaration still matches — while its location is somewhere else. Step to
+        it with :func:`albuswall.configue.loader.set_file_path`, read it through
+        :func:`albuswall.configue.loader.file_path_of`, drop it with
+        :func:`albuswall.configue.loader.clear_file_path`.
     """
 
     base_dir: ConfigFile | None = None
     state_namespace: Namespace | None = None
+    file_paths: dict[str, Path] = dc_field(default_factory=dict)
 
     def clear(self) -> None:
-        """Drop both defaults: a fresh process state."""
+        """Drop all three defaults: a fresh process state."""
         self.base_dir = None
         self.state_namespace = None
+        self.file_paths.clear()
 
 
 #: The one process-wide defaults row. Reachable through the verbs that own each

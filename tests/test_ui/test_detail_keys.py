@@ -394,16 +394,51 @@ def test_album_name_lands_on_the_hud_button(detail: Detail) -> None:
     assert detail.album_button.text() == "Album"
 
 
+def test_album_choices_echo_the_current_membership(detail: Detail) -> None:
+    """浮层的勾选集来自数据面：一张图可以同时在多个相册里。"""
+    detail.set_album_choices(ALBUM_CHOICES, current="al-1", members=["al-2"])
+
+    assert detail.album_picker.checked_album_ids() == ["al-2"]
+    assert detail.album_picker.current_album_id() == "al-1"
+
+    detail.album_picker.set_checked(["al-1", "al-2"])
+    assert detail.album_picker.checked_album_ids() == ["al-1", "al-2"]
+
+
+def test_album_names_count_the_extra_memberships(detail: Detail) -> None:
+    """按钮只放第一个相册名，其余用 ``+N`` 收住（tooltip 里有全量）。"""
+    detail.set_album_names(["旅行", "工作", "精选"])
+
+    assert detail.album_names == ["旅行", "工作", "精选"]
+    assert detail.album_name == "旅行"
+    assert detail.album_button.text() == "Album: 旅行 +2"
+    assert "工作 / 精选" in detail.album_button.toolTip()
+
+
 @pytest.mark.headless  # 会显示窗口：默认跳过（见 conftest.py）
-def test_choosing_an_album_asks_to_move(detail: Detail) -> None:
-    wanted = _collect(detail.album_move_requested)
-    detail.set_album_choices(ALBUM_CHOICES, current="al-1")
+def test_confirming_the_picker_reports_the_checked_set(detail: Detail) -> None:
+    wanted = _collect(detail.album_membership_requested)
+    detail.set_album_choices(ALBUM_CHOICES, current="al-1", members=["al-1"])
     detail.set_state(DetailState.ORGANIZE)
     detail.open_album_picker()
 
-    detail.album_picker.album_chosen.emit("al-2")
+    detail.album_picker.set_checked(["al-1", "al-2"])
+    assert detail.album_picker.confirm() is True
 
-    assert wanted == ["al-2"]
+    assert wanted == [["al-1", "al-2"]]
+    assert detail.album_picker.isVisible() is False
+
+
+@pytest.mark.headless  # 会显示窗口：默认跳过（见 conftest.py）
+def test_confirming_without_changes_reports_nothing(detail: Detail) -> None:
+    """纯粹弹出又确认 = 空操作，不该惊动服务层。"""
+    wanted = _collect(detail.album_membership_requested)
+    detail.set_album_choices(ALBUM_CHOICES, current="al-1", members=["al-1"])
+    detail.set_state(DetailState.ORGANIZE)
+    detail.open_album_picker()
+
+    assert detail.album_picker.confirm() is False
+    assert wanted == []
 
 
 @pytest.mark.headless  # 会显示窗口：默认跳过（见 conftest.py）

@@ -56,8 +56,10 @@ class SquareThumbDelegate(QStyledItemDelegate):
             border_radius: int = 0,
     ) -> None:
         super().__init__(parent)
-        #: 选中态是否沿用样式表的 item 高亮底色；关掉后由子类自绘（如描边）
+        #: 选中态是否沿用样式表的 item 高亮底色；关掉后由子类自绘（如高亮蒙版）
         self._selection_background = True
+        #: 焦点态是否沿用样式表的焦点方框；关掉后同样由子类自绘
+        self._focus_background = True
         self._decoration_role = int(decoration_role)
         self._default_size = QSize(default_size or QSize(96, 96))
         self._padding = max(0, int(padding))
@@ -102,6 +104,18 @@ class SquareThumbDelegate(QStyledItemDelegate):
 
     def selection_background_visible(self) -> bool:
         return self._selection_background
+
+    def set_focus_background_visible(self, visible: bool) -> None:
+        """焦点态是否由样式表画（默认 ``True``）。
+
+        置 ``False`` 时 :meth:`_draw_background` 会把 ``State_HasFocus``
+        摘掉再交给样式表 —— 样式自带的焦点方框 / 高亮不再出现，键盘光标的
+        视觉完全交给 :meth:`_draw_selection` 自绘。
+        """
+        self._focus_background = bool(visible)
+
+    def focus_background_visible(self) -> bool:
+        return self._focus_background
 
     # ------------------------------------------------------------------ #
     # QStyledItemDelegate
@@ -159,8 +173,11 @@ class SquareThumbDelegate(QStyledItemDelegate):
         opt.text = ""
         opt.icon = QIcon()
         if not self._selection_background:
-            # 选中底色交给自己画（描边），别让样式表再铺一层蓝底
+            # 选中底色交给自己画（高亮蒙版），别让样式表再铺一层蓝底
             opt.state &= ~QStyle.StateFlag.State_Selected
+        if not self._focus_background:
+            # 焦点方框同理：键盘光标由子类自己画
+            opt.state &= ~QStyle.StateFlag.State_HasFocus
 
         widget = opt.widget
         style = widget.style() if widget is not None else QApplication.style()

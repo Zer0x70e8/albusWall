@@ -59,9 +59,10 @@
 
 依赖
 ----
-``ImportRepository``（执行体读写候选缓存）、``TaskService``（提交 / 背压 /
-关闭），以及 ``IngestSourceRepository``（**仅**用于给 executor 注入
-``exists`` 存活探针）。本模块不 import ``state`` / ``command`` 子包。
+``ImportRepository``（主库：资产是否已存在）、``CandidateRepository``（缓存库：
+读写导入候选）、``TaskService``（提交 / 背压 / 关闭），以及
+``IngestSourceRepository``（**仅**用于给 executor 注入 ``exists`` 存活探针）。
+本模块不 import ``state`` / ``command`` 子包。
 """
 
 from __future__ import annotations
@@ -72,7 +73,6 @@ import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from itertools import count as _count
-from collections.abc import Callable
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -82,7 +82,6 @@ from typing import (
     Mapping,
     Optional,
     Set,
-    TypeVar,
 )
 
 from albuswall.common.exceptions import (
@@ -91,8 +90,10 @@ from albuswall.common.exceptions import (
 )
 from albuswall.dto.source.query import IngestSource
 from albuswall.log import getLogger
+from albuswall.repositories.candidate import CandidateRepository
 from albuswall.repositories.import_ import ImportRepository
 from albuswall.repositories.source import IngestSourceRepository
+from albuswall.service.shared import Described, MainThreadBound
 from albuswall.utils.signals import Signal
 
 from .executor import SourceExecutor
@@ -140,24 +141,26 @@ class ScanTaskSnapshot:
 
 _logger = getLogger(__name__)
 
-T = TypeVar("T")
-
 # 类级 seq 计数器：跨实例保证 seq 唯一（防止一次误重建把旧 seq 复用）。
 _SEQ_COUNTER = _count()
 
 
-class SourceRuntime:
+class SourceRuntime(Described, MainThreadBound):
     """扫描任务的常驻层：接收计划、管理执行体、向 TaskService 提交。"""
 
     def __init__(
             self,
             import_repo: ImportRepository,
+            candidate_repo: CandidateRepository,
             task_service: "TaskService",
             source_repo: IngestSourceRepository,
             *,
             main_loop: "MainLoopService | None" = None,
     ) -> None:
         self._import_repo = import_repo
+        # 候选缓存在缓存库：executor 要同时问主库（是不是资产）与缓存库
+        # （有没有入过队），两个仓储各答一半，两个库各一条连接。
+        self._candidate_repo = candidate_repo
         self._task_service = task_service
         # 只作为 executor 的存活探针来源；runtime 自己不查询源配置。
         self._source_repo = source_repo
@@ -190,43 +193,14 @@ class SourceRuntime:
         self._started = False
 
     # ------------------------------------------------------------------ 日志
-    def describe(self, *, verbose: bool = False) -> str:
-        base = (
-            f"SourceRuntime(tasks={len(self._tasks_by_source)}, "
-            f"submitted={sorted(self._submitted_seqs)})"
-        )
+    def _describe_fields(self, *, verbose: bool):
+        yield f"tasks={len(self._tasks_by_source)}"
+        yield f"submitted={sorted(self._submitted_seqs)}"
         if verbose:
             details = ", ".join(
                 f"{sid}->seq={e.seq}" for sid, e in self._tasks_by_source.items()
             )
-            base = base[:-1] + f", map={{{details}}})"
-        return base
-
-    def __str__(self) -> str:
-        return self.describe()
-
-    def __repr__(self) -> str:
-        return self.describe()
-
-    def __format__(self, spec: str) -> str:
-        if spec == "":
-            return self.describe()
-        if spec in ("v", "verbose"):
-            return self.describe(verbose=True)
-        raise ValueError(f"Unsupported format spec: {spec!r}")
-
-    # ------------------------------------------------------------------ 线程边界
-    def _on_main(self, fn: Callable[[], T]) -> T:
-        """把 ``fn`` 送到主循环线程执行（已在该线程时直接跑）。
-
-        任务表 / 在途集合 / ``_pending`` 只允许主线程改：``reconcile`` 与
-        ``rescan`` 本来就由 state 层在主线程调用，而运行控制命令
-        （``force_scan`` / ``stop_scan``）和观测（``status``）可能从 IPC
-        线程进来 —— 这里统一收口。
-        """
-        if self._main_loop is None:
-            return fn()
-        return self._main_loop.call(fn)
+            yield f"map={{{details}}}"
 
     # ------------------------------------------------------------------ 视图
     @property
@@ -391,10 +365,12 @@ class SourceRuntime:
         executor = SourceExecutor(
             source=source,
             repo=self._import_repo,
+            candidates=self._candidate_repo,
             seq=seq,
             finished_signal=self.scan_finished,
             # 权威存活判断走 source 仓：任务真正执行时源可能已被删除
-            # （回收站软删 / purge），executor 据此跳过而不是撞外键。
+            # （回收站软删 / purge）。缓存库没有外键兜底，这条探针是
+            # "别往已消失的源塞候选"的唯一守卫。
             is_source_active=self._source_repo.exists,
         )
         self._tasks_by_source[source_id] = executor

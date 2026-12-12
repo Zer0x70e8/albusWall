@@ -19,10 +19,25 @@
 契约
 ----
 * 所有公开方法的 asset 键是 **uuid**；``assets.id`` 只在 worker 内部由
-  ``get_task_input_by_uuid`` 一次性取出，用于 ``update_paths`` 回写。
+  ``get_task_input`` 一次性取出，用于 ``update_paths`` 回写。
 * ``thumbnail_ready`` 广播 uuid：表示"路径现在可读了"（不是"我渲染了"，
   见 :meth:`_publish_ready`）。
 * ``_inflight`` / ``_failed`` 的键都是 uuid。
+
+可见性（``visibility``）
+------------------------
+与读路径同一个过滤器（:class:`~albuswall.dto.visibility.AssetVisibility`），
+但缩略图只关心**能不能拿到图**，因此只对两类原因生效：
+
+* ``SOURCE_OFFLINE``（运行时）—— 默认跳过：离线资产渲染必然失败，交出去的
+  旧图也不代表现实；
+* 持久原因（软删 / 源删 / 用户隐藏）—— 由 ``get_task_input`` 在**生成侧**
+  过滤（``visibility`` 原样传下去），读侧（``get_paths*``）不做判断：
+  「路径存不存在」与「该不该展示」是两件事，回收站预览就属于"软删但要看"。
+
+过滤发生在"排任务"这一层（``request_bulk`` / ``get_thumbnail_path*``），
+worker 内部还有一道兜底：任务排队期间被拔盘也不会把一次注定失败的渲染
+跑完。
 
 职责
 ----
@@ -59,10 +74,13 @@ from uuid import UUID
 
 from albuswall.common.constants.thumbnail import ALL_SPECS
 from albuswall.common.enums import ExecutorType, ThumbSpec
+from albuswall.common.enums.visibility import HiddenReason
 from albuswall.dto.thumbnail.command import ThumbnailResult
 from albuswall.dto.thumbnail.paths import ThumbnailPaths
 from albuswall.dto.thumbnail.query import ThumbnailStats
+from albuswall.dto.visibility import VISIBLE, AssetVisibility
 from albuswall.log import Logger, getLogger
+from albuswall.service.shared import Described, emit_quietly
 from albuswall.utils import path as path_util
 from albuswall.utils.signals import SignalDescriptor
 from albuswall.utils.xdg_thumbnail import (
@@ -86,6 +104,7 @@ if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配�
     from albuswall.infrastructure.task import TaskServiceProtocol
     from albuswall.repositories.source import IngestSourceRepository
     from albuswall.repositories.thumbnail import ThumbnailRepository
+    from albuswall.service.availability.service import AvailabilityService
 
 __all__ = ["ThumbnailService"]
 
@@ -105,7 +124,7 @@ class _FailureRecord:
     failed_at: float
 
 
-class ThumbnailService:
+class ThumbnailService(Described):
     """缩略图编排（按需生成）。"""
 
     # 类属性 → 必须用 SignalDescriptor（lazy、实例间共享）。
@@ -117,10 +136,14 @@ class ThumbnailService:
             task_service: "TaskServiceProtocol",
             thumb_repo: "ThumbnailRepository",
             source_repo: "IngestSourceRepository",
+            *,
+            availability: "AvailabilityService | None" = None,
     ) -> None:
         self._task_service = task_service
         self._repo = thumb_repo
         self._source_repo = source_repo
+        #: 可用性门面。``None`` = 视为"所有源都在线"（单测 / 未装配场景）。
+        self._availability = availability
 
         # 构造期取一份快照，之后只读它（生命周期内配置不再变化）。
         conf = thumbnail_config()
@@ -158,21 +181,17 @@ class ThumbnailService:
     # ------------------------------------------------------------------ #
     # 自省 / 生命周期
     # ------------------------------------------------------------------ #
-    def describe(self, *, verbose: bool = False) -> str:
+    def _describe_fields(self, *, verbose: bool):
         with self._inflight_lock:
             inflight = len(self._inflight)
-        base = (
-            f"ThumbnailService(mode="
-            f"{'xdg' if self._xdg_enabled else 'private'}, "
-            f"root={self._root}, inflight={inflight})"
-        )
+        yield f"mode={'xdg' if self._xdg_enabled else 'private'}"
+        yield f"root={self._root}"
+        yield f"inflight={inflight}"
         if verbose:
-            base = base[:-1] + (
-                f", specs={tuple(s.value for s in self._specs)}, "
-                f"batch={self._batch_size}, "
-                f"repo={type(self._repo).__name__})"
-            )
-        return base
+            yield f"specs={tuple(s.value for s in self._specs)}"
+            yield f"batch={self._batch_size}"
+            yield f"repo={type(self._repo).__name__}"
+            yield f"availability={type(self._availability).__name__}"
 
     def start(self) -> None:
         """容器启动时调用。**不**提交任何任务：生成是按需的。"""
@@ -204,27 +223,68 @@ class ThumbnailService:
         )
 
     # ------------------------------------------------------------------ #
+    # 离线源过滤（唯一判断点）
+    # ------------------------------------------------------------------ #
+    def _hidden_now(
+            self,
+            asset_uuids: Sequence[str],
+            visibility: Optional[AssetVisibility],
+    ) -> set[str]:
+        """这些 uuid 里**此刻因为运行时原因**不该出图的那些。
+
+        唯一判断点：``visibility`` 放行 ``SOURCE_OFFLINE`` 就一个都不丢；
+        否则按可用性快照丢掉"源离线"的那些（``state.hides_assets``）。
+        没有可用性服务时恒为空（单测 / 未装配场景按"全部在线"处理）。
+        一次批量查询，不按资产 N+1。
+        """
+        if not asset_uuids or self._availability is None:
+            return set()
+        view = visibility or VISIBLE
+        if view.allows(HiddenReason.SOURCE_OFFLINE):
+            return set()
+        try:
+            states = self._availability.asset_states(asset_uuids)
+        except Exception:  # noqa: BLE001 —— 查不到可用性不该让缩略图罢工
+            _logger.exception(
+                "thumbnail: availability lookup failed; assuming online")
+            return set()
+        return {
+            uuid for uuid, state in states.items() if state.hides_assets
+        }
+
+    def _source_online(self, source_id: Optional[int]) -> bool:
+        """任务级兜底：该源现在能不能读（无源 / 无可用性服务 → True）。"""
+        if self._availability is None or source_id is None:
+            return True
+        try:
+            return self._availability.is_source_online(int(source_id))
+        except Exception:  # noqa: BLE001
+            _logger.exception(
+                "thumbnail: availability lookup failed; assuming online")
+            return True
+
+    # ------------------------------------------------------------------ #
     # 按需入口（主路径）
     # ------------------------------------------------------------------ #
     def request(
             self,
             asset_uuid: str | UUID,
             *,
-            include_deleted: bool = False,
+            visibility: Optional[AssetVisibility] = None,
     ) -> bool:
         """请求单个资产的缩略图。返回是否真的排了任务。
 
         ``False`` 表示"不用排"：已经在途 / 已齐全 / 在冷却期 / 服务已停。
         """
         return self.request_bulk(
-            [asset_uuid], include_deleted=include_deleted, limit=1,
+            [asset_uuid], visibility=visibility, limit=1,
         ) > 0
 
     def request_bulk(
             self,
             asset_uuids: Iterable[str | UUID],
             *,
-            include_deleted: bool = False,
+            visibility: Optional[AssetVisibility] = None,
             limit: Optional[int] = None,
     ) -> int:
         """「这些资产现在要看」—— 按需生成，返回实际入队数量。
@@ -236,6 +296,8 @@ class ThumbnailService:
         过滤规则（都只读 DB / 内存，不碰磁盘）：
 
         * 已在途（``_inflight`` 去重键命中）→ 跳过；
+        * **所属源现在离线**（``visibility`` 未放行 ``SOURCE_OFFLINE``）→ 跳过
+          （离线资产渲染必然失败，排了只是徒劳）；
         * DB 里该资产的全部 spec 路径已齐 → 跳过（不需要再生成）；
         * 永久失败且仍在冷却期 → 跳过（避免死循环请求）。
         """
@@ -246,13 +308,23 @@ class ThumbnailService:
         if not wanted:
             return 0
 
+        offline = self._hidden_now(wanted, visibility)
+        if offline:
+            wanted = [u for u in wanted if u not in offline]
+            _logger.trace(
+                "thumbnail on-demand: skipped %d offline asset(s)",
+                len(offline),
+            )
+            if not wanted:
+                return 0
+
         cap = self._batch_size if limit is None else max(0, limit)
         if cap == 0:
             return 0
 
         # 一次批量读路径快照：把"已齐全"的过滤掉，省掉无谓的任务。
         try:
-            rows = self._repo.get_paths_bulk_by_uuid(wanted) or {}
+            rows = self._repo.get_paths_bulk(wanted) or {}
         except Exception:  # noqa: BLE001 —— 读不到就当成"不知道"，照常排任务
             _logger.exception("thumbnail: bulk path lookup failed; assuming missing")
             rows = {}
@@ -270,7 +342,7 @@ class ThumbnailService:
                 continue
             if self.submit_by_uuid(
                     key,
-                    include_deleted=include_deleted,
+                    visibility=visibility,
                     priority=PRIORITY_ON_DEMAND,
             ) is not None:
                 submitted += 1
@@ -288,7 +360,7 @@ class ThumbnailService:
             self,
             asset_uuid: str,
             *,
-            include_deleted: bool = False,
+            visibility: Optional[AssetVisibility] = None,
             priority: int = PRIORITY_ON_DEMAND,
             executor: ExecutorType = ExecutorType.THREAD,
     ) -> Optional[Future]:
@@ -301,8 +373,8 @@ class ThumbnailService:
                 f"only ExecutorType.THREAD is supported"
             )
 
-        # 去重键 (uuid, version)：删/未删决定的是"能不能查到"，不影响生成的
-        # 缩略图内容，所以不需要把 include_deleted 塞进 key。
+        # 去重键 (uuid, version)：可见性决定的是"能不能查到"，不影响生成的
+        # 缩略图内容，所以不需要把 visibility 塞进 key。
         key = (asset_uuid, self._version)
         with self._inflight_lock:
             if key in self._inflight:
@@ -315,7 +387,7 @@ class ThumbnailService:
 
         try:
             future = self._task_service.submit(
-                self._work_one, asset_uuid, include_deleted,
+                self._work_one, asset_uuid, visibility,
                 executor=ExecutorType.THREAD, priority=priority,
             )
         except Exception:
@@ -334,7 +406,7 @@ class ThumbnailService:
             self,
             asset_uuids: Sequence[str],
             *,
-            include_deleted: bool = False,
+            visibility: Optional[AssetVisibility] = None,
             priority: int = PRIORITY_ON_DEMAND,
             executor: ExecutorType = ExecutorType.THREAD,
     ) -> list[Future]:
@@ -343,7 +415,7 @@ class ThumbnailService:
         for u in asset_uuids:
             fut = self.submit_by_uuid(
                 u,
-                include_deleted=include_deleted,
+                visibility=visibility,
                 priority=priority,
                 executor=executor,
             )
@@ -377,7 +449,7 @@ class ThumbnailService:
     # ------------------------------------------------------------------ #
     def regenerate(self, uuid: str) -> Optional[Future]:
         """手动重建：按 uuid 提交，优先级 MANUAL。"""
-        task_input = self._repo.get_task_input_by_uuid(uuid)
+        task_input = self._repo.get_task_input(uuid)
         if task_input is None:
             raise KeyError(f"asset not found by uuid: {uuid!r}")
         return self.submit_by_uuid(uuid, priority=PRIORITY_MANUAL)
@@ -455,12 +527,21 @@ class ThumbnailService:
             self,
             asset_uuid: str,
             spec: ThumbSpec = ThumbSpec.MEDIUM,
+            *,
+            visibility: Optional[AssetVisibility] = None,
     ) -> Optional[str]:
         """某个 spec 缩略图的绝对路径；未生成或资产不存在返回 None。
 
         **不过滤 is_deleted**：回收站预览用得上。
+
+        默认口径下，源离线的资产返回 ``None`` —— 即使缓存里那张 PNG 还在。
+        缩略图是"这张图现在长什么样"的代理，源离线时它已不能代表现实，交出去
+        只会让界面显示一张点不开的图。要拿到旧路径（诊断 / 将来画离线角标）
+        请传 ``AssetVisibility.ALLOW_ALL``。
         """
-        paths = self._repo.get_paths_by_uuid(asset_uuid)
+        if self._hidden_now([asset_uuid], visibility):
+            return None
+        paths = self._repo.get_paths(asset_uuid)
         if paths is None:
             return None
         return paths.resolve(spec)
@@ -469,11 +550,23 @@ class ThumbnailService:
             self,
             asset_uuids: Sequence[str],
             spec: ThumbSpec = ThumbSpec.MEDIUM,
+            *,
+            visibility: Optional[AssetVisibility] = None,
     ) -> Dict[str, str]:
-        """批量版；返回 ``{asset_uuid: abs_path}``。已删除资产也会被读出。"""
+        """批量版；返回 ``{asset_uuid: abs_path}``。已删除资产也会被读出。
+
+        ``visibility`` 语义同 :meth:`get_thumbnail_path`：默认把源离线的资产
+        整条剔掉（一次批量判定，不按资产 N+1）。
+        """
         if not asset_uuids:
             return {}
-        rows = self._repo.get_paths_bulk_by_uuid(asset_uuids)
+        wanted = list(asset_uuids)
+        offline = self._hidden_now(wanted, visibility)
+        if offline:
+            wanted = [u for u in wanted if u not in offline]
+            if not wanted:
+                return {}
+        rows = self._repo.get_paths_bulk(wanted)
         result: Dict[str, str] = {}
         for u, paths in rows.items():
             p = paths.resolve(spec)
@@ -498,11 +591,11 @@ class ThumbnailService:
 
         返回 True 表示资产存在并已处理；False 表示资产不存在。
         """
-        paths = self._repo.get_paths_by_uuid(asset_uuid)
+        paths = self._repo.get_paths(asset_uuid)
         if paths is None:
             return False
 
-        self._repo.clear_and_snapshot_by_uuid(asset_uuid)
+        self._repo.clear_and_snapshot(asset_uuid)
         _logger.info(
             "thumbnail db cleared (files kept for cleaner) uuid=%s",
             asset_uuid,
@@ -516,11 +609,11 @@ class ThumbnailService:
         """
         if not asset_uuids:
             return 0
-        rows = self._repo.get_paths_bulk_by_uuid(asset_uuids)
+        rows = self._repo.get_paths_bulk(asset_uuids)
         if not rows:
             return 0
 
-        self._repo.clear_and_snapshot_bulk_by_uuid(list(rows.keys()))
+        self._repo.clear_and_snapshot_bulk(list(rows.keys()))
         _logger.info(
             "thumbnail db cleared: %d assets (files kept for cleaner)",
             len(rows),
@@ -532,7 +625,7 @@ class ThumbnailService:
     # ------------------------------------------------------------------ #
     def _work_one(
             self, asset_uuid: str,
-            include_deleted: bool = False,
+            visibility: Optional[AssetVisibility] = None,
     ) -> ThumbnailResult:
         """TaskService 调用的入口（uuid）。
 
@@ -540,13 +633,13 @@ class ThumbnailService:
         """
         started = time.monotonic()
 
-        # 1. 取上下文（默认过滤 is_deleted=0；回收站视图传 True 放行）
-        task_input = self._repo.get_task_input_by_uuid(
-            asset_uuid, include_deleted=include_deleted,
+        # 1. 取上下文（可见性原样传下去：回收站视图会把"删除"放行）
+        task_input = self._repo.get_task_input(
+            asset_uuid, visibility=visibility,
         )
         if task_input is None:
             # 到这里才区分：是「被过滤掉的已删资产」还是「根本不存在」
-            if self._repo.get_paths_by_uuid(asset_uuid) is not None:
+            if self._repo.get_paths(asset_uuid) is not None:
                 _logger.info(
                     "thumbnail skipped: asset %s is deleted", asset_uuid,
                 )
@@ -562,7 +655,19 @@ class ThumbnailService:
                 error="asset_not_found", retryable=False,
             )
 
-        # 2. 定位源文件
+        # 2. 源离线就直接收手：任务可能在排队期间被拔盘，这时候去 stat
+        #    一个已经消失的挂载点只是白跑一趟，还会把资产推进失败冷却。
+        if not self._source_online(task_input.source_id):
+            _logger.info(
+                "thumbnail skipped: source %s is offline (asset %s)",
+                task_input.source_id, asset_uuid,
+            )
+            return ThumbnailResult(
+                ok=False, asset_uuid=UUID(asset_uuid),
+                error="source_offline", retryable=True,
+            )
+
+        # 3. 定位源文件
         src = path_util.resolve_asset_source(
             source_id=task_input.source_id,
             source_path=task_input.source_path,
@@ -575,7 +680,7 @@ class ThumbnailService:
                 error="source_missing", retryable=False,
             )
 
-        # 2.5 短路（两种模式同一套）：fail 标记 + 缓存有效性
+        # 3.5 短路（两种模式同一套）：fail 标记 + 缓存有效性
         if xdg_fail_path(src, root=self._root).is_file():
             _logger.info(
                 "thumbnail skipped: fail marker asset=%s", asset_uuid,
@@ -590,7 +695,7 @@ class ThumbnailService:
             base_abs, spec_rels = build_thumb_paths(
                 src, self._root, self._spec_map,
             )
-            self._repo.update_paths_by_uuid(
+            self._repo.update_paths(
                 asset_uuid, paths=spec_rels, base_dir=base_abs,
             )
             # 短路路径同样必须广播（见 _publish_ready 的 docstring）。
@@ -603,7 +708,7 @@ class ThumbnailService:
                 ok=True, asset_uuid=UUID(asset_uuid), duration_ms=0,
             )
 
-        # 3. 渲染（纯计算，不碰磁盘）
+        # 4. 渲染（纯计算，不碰磁盘）
         try:
             imgs = render(src, self._specs)
         except Exception as exc:  # noqa: BLE001
@@ -625,7 +730,7 @@ class ThumbnailService:
                 error=f"render:{type(exc).__name__}", retryable=True,
             )
 
-        # 4. 写盘（带有限重试；图像模式不可编码 → 永久失败并写 fail 标记）
+        # 5. 写盘（带有限重试；图像模式不可编码 → 永久失败并写 fail 标记）
         base_abs, spec_rels = build_thumb_paths(
             src, self._root, self._spec_map,
         )
@@ -664,8 +769,8 @@ class ThumbnailService:
                 except Exception:  # noqa: BLE001
                     pass
 
-        # 5. 回填路径（base 绝对，spec 相对）—— id 只在这一次内部写回
-        self._repo.update_paths_by_uuid(
+        # 6. 回填路径（base 绝对，spec 相对）—— id 只在这一次内部写回
+        self._repo.update_paths(
             asset_uuid,
             paths=spec_rels,
             base_dir=base_abs,
@@ -697,12 +802,7 @@ class ThumbnailService:
 
         因此广播的触发条件不是「我渲染了」，而是「路径现在可读了」。
         """
-        try:
-            self.thumbnail_ready.emit(self, asset_uuid=asset_uuid)
-        except Exception:  # noqa: BLE001 —— 订阅方异常不该打断 worker
-            _logger.exception(
-                "emit thumbnail_ready failed asset=%s", asset_uuid,
-            )
+        emit_quietly(self.thumbnail_ready, self, asset_uuid=asset_uuid)
 
     # ------------------------------------------------------------------ #
     # 缓存有效性 / 永久失败标记

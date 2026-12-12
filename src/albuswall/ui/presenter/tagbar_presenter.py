@@ -12,6 +12,19 @@
 
 边界：不碰 SQL、不拼路径、不判断重名 —— 规则全在 ``TagService`` /
 ``AssetTagService`` 里。
+
+UI 状态同步
+===========
+
+标签有两类外部变更，各有一条服务信号（都经
+:class:`~albuswall.ui.utils.signal_adapter.SignalAdapter` 的 ``queued=True``
+排队回主线程）：
+
+* ``TagService.tags_changed``（``cb(sender, *, tag_uuid, kind)``）—— 标签树
+  结构变了（新建 / 改名 / 移动 / 删除 / 恢复）。界面里改与命令层 / IPC 里改
+  走同一条路，树因此不再只依赖 :class:`TagEditorPresenter` 的 ``changed``；
+* ``AssetTagService.tags_changed``（``cb(sender, *, asset_uuid, kind)``）——
+  某个资产的绑定量变了；命中当前资产才重读 chip。
 """
 
 from __future__ import annotations
@@ -87,6 +100,38 @@ class TagBarPresenter(Presenter):
         view.tag_create_requested.connect(self.tag_create_requested.emit)
         view.tag_rename_requested.connect(self.tag_rename_requested.emit)
         view.tag_delete_requested.connect(self.tag_delete_requested.emit)
+
+        self._bind_backend()
+
+    # ------------------------------------------------------------------ #
+    # 服务信号（UI 状态同步）
+    # ------------------------------------------------------------------ #
+    def _bind_backend(self) -> None:
+        """订阅标签树 / 资产标签绑定的变更信号（缺服务时静默降级）。"""
+        self.subscribe(
+            self._tag_service, "tags_changed",
+            self._on_backend_tags_changed, queued=True)
+        self.subscribe(
+            self._asset_tag_service, "tags_changed",
+            self._on_backend_asset_tags_changed, queued=True)
+
+    def _on_backend_tags_changed(self, **kwargs: Any) -> None:
+        """标签树结构变了：重建树；chip 也要重读（改名会改变显示名）。"""
+        logger.debug(
+            "tagbar presenter: tag tree changed uuid=%s kind=%s",
+            kwargs.get("tag_uuid"), kwargs.get("kind"))
+        self.refresh_tree()
+        self.refresh()
+
+    def _on_backend_asset_tags_changed(self, **kwargs: Any) -> None:
+        """某个资产的标签绑定变了：只有命中当前资产才重读 chip。"""
+        asset_uuid = str(kwargs.get("asset_uuid") or "")
+        if not asset_uuid or asset_uuid != self._current_asset_uuid:
+            return
+        logger.debug(
+            "tagbar presenter: asset %s tags changed (%s)",
+            asset_uuid, kwargs.get("kind"))
+        self.refresh()
 
     def retranslate(self) -> None:
         """语言切换：chip / 树的显示名来自数据，重刷一次即可。"""

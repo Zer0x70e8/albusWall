@@ -24,14 +24,13 @@ service；两者之间只有容器 key 这一条边。
 ``on_exit`` 登记的那批钩子。因此本模块全部用 ``on_exit``，且
 ``run_hooks`` 按**登记顺序**执行（不反转），拆除顺序 = 登记顺序。
 
-迁移期标注（UI 侧需改订阅方式）
--------------------------------
-``TrackingState.observe`` 不再与旧 ``configue.state.ObservableNamespace``
-同签名（旧回调是 ``cb(node, key)`` 且返回 unsubscribe 闭包，新回调是
-``cb(state)`` 且用 ``unobserve`` 退订）；细节见
-:class:`albuswall.service.source.state.tracking.TrackingState` 的 docstring。
-**任何 UI 代码若订阅过旧 ``SourceServiceState``，必须改成按新签名订阅**
-（目前仓库内没有这样的订阅方）。
+状态变更怎么订阅
+----------------
+``TrackingState`` **不再**提供 ``observe`` 回调（旧 ``configue.state``
+的 ``ObservableNamespace`` 那套随之退休，仓库内没有任何订阅方）。运行时
+状态的变化一律由发出变更的**服务**通过 ``SignalDescriptor`` 广播：
+``SourceService`` / ``SourceTrashService`` / ``AssetOpsService`` 等各自的
+信号就是唯一入口，界面用 ``Presenter.subscribe`` 订阅。
 
 业务域一览（每个包的 owner 表见各自 ``__init__`` 的 docstring）
 -------------------------------------------------------------
@@ -42,6 +41,7 @@ service；两者之间只有容器 key 这一条边。
                              state / trigger / trash）
 ``service/importer/``        ``asset_candidate_cache`` → ``assets``
 ``service/thumbnail/``       ``assets.thumb_*``：**按需**生成 + 孤儿清理
+``service/availability/``   源**运行时**可用性（在线 / 拔盘 / 目录消失）
 ``service/view/``            只读门面（跨 assets / albums / album_assets）
 ``service/asset/``           写：收藏 / 软删 / 相册成员 / 资产↔标签；
                              资产级回收站（30 天保留期 + 定时清理）
@@ -57,8 +57,33 @@ service；两者之间只有容器 key 这一条边。
     SourceService.source_*       ─→ SourceStateService / SourceTriggerService
     SourceTrashService.sources_changed ─→ State + Trigger（按 kind 分发）
     ViewService.assets_viewed    ─→ ThumbnailService.request_bulk（按需生成）
+    SourceStateService.availability_changed ─→ AvailabilityService（转发）
+
+界面的订阅**不**在这里接线：presenter 通过
+``Presenter.subscribe``（内部是 ``ui/utils`` 的 ``SignalAdapter``）自己订阅
+服务信号，缺服务就静默降级 —— 装配层不需要知道界面存在。界面关心的信号：
+
+::
+
+    SourceService.source_created/changed/deleted ─→ 导入源页 reload
+    SourceTrashService.sources_changed           ─→ 导入源页 reload
+    SourceService.source_deleted /               ─→ 资产视图扇出（网格 / 相册封面 /
+      SourceTrashService.sources_changed            标签栏）：源是资产可见性的一段
+    AlbumService.album_changed                   ─→ 相册列表 refresh
+    TagService.tags_changed                      ─→ 标签树 / chip 重读
+    AssetTagService.tags_changed                 ─→ 标签栏 / 网格（按标签过滤）
+    AssetOpsService.assets_changed               ─→ 网格 / 详情页 / 相册封面
+    ImportService.assets_imported                ─→ 网格 refresh（新资产可见）
+    ThumbnailService.thumbnail_ready             ─→ 网格 / 导航条补加载
+    TrashService.assets_purged                   ─→ 网格 refresh（回收站清理）
+    ConfigSettingsService.settings_changed       ─→ 设置页重读 + 主题/语言/日志生效
 
 缩略图**没有**自动回填：导入完成后不会扫全库补图，"看到哪页生成哪页"。
+
+导入链路唯一给宿主 / 插件的扩展点：``ImportService`` 的**改写链**
+（``service/importer/mutators.py``）—— 在候选落库之前拿到这条候选的全部
+字段 + 本轮这批候选，改资产任意字段；容器里没有 ``import_asset_mutators``
+时链条为空，是恒等变换（见下面的 ``import_service`` 装配注释）。
 """
 
 from collections.abc import Callable
@@ -69,14 +94,22 @@ from albuswall.log import getLogger
 from albuswall.utils.registry import build_getters, register_all
 from albuswall.utils.signals import Signal
 
+from albuswall.dto.visibility import AssetVisibility
+
 from .album import AlbumService
+from .availability import AvailabilityService
 from .asset import (
     AssetOpsService,
     AssetTagService,
     TrashCleanupScheduler,
     TrashService,
 )
-from .importer import ImportService
+from .config_settings import ConfigSettingsService
+from .importer import (
+    ImportService,
+    RepositoryAlbumDirectory,
+    RepositoryAssetActions,
+)
 from .main_loop_service import MainLoopService
 from .source import (
     SourceRuntime,
@@ -104,6 +137,9 @@ class Services(TypedDict):
     main_loop_service: MainLoopService
     # ---- 导入 worker（``service/importer/``）----
     import_service: ImportService
+    # 导入动作出口（相簿 / 标签）。**不是**服务（没有信号、没有生命周期），
+    # 只是 worker 线程要用的写库适配器；放在这张表里是为了有一处装配声明。
+    import_actions: RepositoryAssetActions
     # ---- 导入源域（五层拆分，见 albuswall.service.source）----
     source_service: SourceService                 # 被动写命令
     source_runtime: SourceRuntime                 # 常驻任务
@@ -113,6 +149,8 @@ class Services(TypedDict):
     # ---- 缩略图域（按需生成，见 service/thumbnail/service.py）----
     thumbnail_service: ThumbnailService           # 渲染 worker（只按需排任务）
     thumbnail_cleaner: ThumbnailCleaner           # 孤儿 PNG 清理（脏退出后跑）
+    # ---- 可用性（源的运行时事实 → 读路径的排除集）----
+    availability_service: AvailabilityService     # 只读翻译层（不自己判定）
     # ---- 资产域（读写分离见 service/asset/__init__.py）----
     view_service: ViewService                     # 只读门面（相簿 / 资产查询）
     asset_ops_service: AssetOpsService            # 写：收藏 / 软删 / 相册成员
@@ -123,6 +161,8 @@ class Services(TypedDict):
     album_service: AlbumService                   # 相簿生命周期（albums 写）
     tag_service: TagService                       # 标签树生命周期（tags 写）
     alias_service: AliasService                   # 标签别名（tag_aliases 写）
+    # ---- 软件设置（配置门面的读 / 写 / 落盘 + ``settings_changed`` 广播）----
+    config_settings_service: ConfigSettingsService
 
 
 _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
@@ -132,13 +172,33 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
     # 此时 ``MainLoopService`` 退化为同步执行，不该在启动期抛
     # ``MissingDependencyError``。见 tests/test_source_wiring.py 的用法。
     "main_loop_service": lambda t, c: t(c.get("main_loop")),
-    # 导入 worker：``ImportService(repo, task, source_repo)``。
-    # 三个 key 都由 main.py 的 phase 6/7 注册；``source_repo`` 用于每轮构建
-    # file_type_check 快照（缺它也不致命，只是全部降级为 SUFFIX）。
+    # 导入 worker：``ImportService(repo, candidates, task, source_repo,
+    # asset_mutators)``。
+    # 前两个是两个库的仓储（``import_repo`` 主库的 assets，``candidate_repo``
+    # 缓存库的候选队列），服务本身不区分它们各是哪个文件；``source_repo`` 用于
+    # 每轮构建 file_type_check 快照（缺它也不致命，只是全部降级为 SUFFIX）。
+    # ``asset_mutators`` 是落库前的改写链（见 ``service/importer/mutators.py``）：
+    # 容器里没有 ``import_asset_mutators`` 就只有"源规则"那一个钩子 —— 规则为
+    # 空时链条一个人都不改，导入行为与这一层存在之前完全一致；要装钩子的一方
+    # 自己往容器里注册这个键（排在规则钩子之后）。
+    # ``actions`` 是入库后动作的出口（相簿 / 标签），见
+    # ``service/importer/actions.py``；没接线时规则里的 albums / tags 只记一条
+    # warning，不影响资产入库。
     "import_service": lambda t, c: t(
         c.get("import_repo"),
+        c.get("candidate_repo"),
         c.get("task_service"),
         c.get("ingest_source_repo"),
+        asset_mutators=c.get("import_asset_mutators"),
+        actions=c.get("import_actions"),
+    ),
+    # 动作出口：资产仓储写成员 / 绑定，标签仓储 ensure 路径，相簿仓储负责建。
+    # 「相簿视图抽象」= ``RepositoryAlbumDirectory``（读走 ``view_repo``，
+    # 写走 ``album_repo``），规则里只写得出相簿**标题**。
+    "import_actions": lambda t, c: t(
+        c.get("asset_repo"),
+        c.get("tag_repo"),
+        RepositoryAlbumDirectory(c.get("album_repo"), c.get("view_repo")),
     ),
     # ---- 导入源域 ----------------------------------------------------
     # 依赖方向即构造顺序：command 无依赖 → runtime 依赖 repo/task →
@@ -153,6 +213,7 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
     ),
     "source_runtime": lambda t, c: t(
         c.get("import_repo"),
+        c.get("candidate_repo"),
         c.get("task_service"),
         c.get("ingest_source_repo"),
         # 运行控制命令（force_scan / stop_scan）与 status() 会从 IPC 线程进来，
@@ -195,12 +256,28 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
         c.get("task_service"),
         c.get("thumbnail_repo"),
         c.get("ingest_source_repo"),
+        # 离线源不排渲染任务、不交旧缩略图路径（见服务 docstring）。
+        availability=c.get("availability_service"),
     ),
     # 清理器只需要一份算好 root 的配置（root 与 ThumbnailService 严格同源）。
     # 用工厂 lambda 而不是默认工厂：默认工厂会传 ``db`` 进去。
     "thumbnail_cleaner": lambda t, c: t(load_cleaner_config()),
+    # ---- 可用性 ------------------------------------------------------
+    # 只读翻译层：判定在源域（``source_state_service``），本服务连"当前离线
+    # 源"与"某张资产在哪个源"都现问，自己不存状态 —— 两份状态就是两个更新
+    # 时机，少更新一次的表现恰好是"缩略图还在、文件读不出"。
+    "availability_service": lambda t, c: t(
+        c.get("source_state_service"),
+        c.get("view_repo"),
+    ),
     # ---- 资产域 ------------------------------------------------------
-    "view_service": lambda t, c: t(c.get("view_repo")),
+    # ``availability`` 注入"当前离线源"门面：读路径的可见性过滤器要带上运行时
+    # 那一段（软删 / 用户隐藏是持久段，仓储自己就能拼），见
+    # ``ViewService._visibility``。
+    "view_service": lambda t, c: t(
+        c.get("view_repo"),
+        availability=c.get("availability_service"),
+    ),
     "asset_tag_service": lambda t, c: t(
         c.get("asset_repo"),
         c.get("tag_repo"),
@@ -230,6 +307,10 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
     ),
     "tag_service": lambda t, c: t(c.get("tag_repo")),
     "alias_service": lambda t, c: t(c.get("tag_repo")),
+    # 软件设置：只包一层配置门面（``configue`` 由 setup_config 放进容器）。
+    # 这里必须 ``require``：拿到 ``None`` 门面的设置服务只会在第一次读设置时
+    # 才炸（而且炸在别人栈里），不如在取依赖时就报清楚。
+    "config_settings_service": lambda t, c: t(c.require("configue")),
 }
 
 
@@ -292,6 +373,27 @@ def _wire_scan_to_import(container: Container) -> None:
     )
 
 
+def _wire_source_rules_reload(container: Container) -> None:
+    """源配置变了 → 重新加载导入规则。
+
+    规则（``ingest_source.import_rules``）是**配置**：导入链路只在
+    ``ImportService.start()`` 时读一次，之后每条候选只查内存快照 ——
+    否则一轮几万条资产就是几万次查询。代价是"改了规则不生效"，所以这里
+    把 ``SourceService.source_changed``（UI / CLI / IPC 的**所有**写路径都会
+    发它）接到 ``reload_import_rules()`` 上：改完即生效，而快照仍然是
+    "启动时读一次 + 配置变更时刷新"，不是"每条资产读一次"。
+
+    只认 ``source_changed``：``source_created``（新源还没有候选）与
+    ``source_deleted``（源都没了，规则也不会再被匹配）不必刷新；
+    恢复 / 软删走的是 trash 服务，那里改动的是可见性而不是规则。
+    """
+    container.get("source_service").source_changed.connect(
+        lambda _sender, **_kw: (
+            container.get("import_service").reload_import_rules()
+        )
+    )
+
+
 def _wire_trigger_refresh(container: Container) -> None:
     """触发器到点 → 单源重扫。
 
@@ -316,12 +418,14 @@ def _wire_view_to_thumbnail(container: Container) -> None:
     （``batch_size``）、有去重（``_inflight``）、有冷却（永久失败），所以这里
     只做"转发"，不在这里做任何过滤 —— 过滤规则归服务，装配层不做业务判断。
 
-    ``include_deleted=True``：回收站里的资产也要预览缩略图；对活跃资产无影响。
+    缩略图侧收 ``visibility=AssetVisibility.TRASH``：回收站里的资产也要预览
+    缩略图（"删除"这一原因放行），而"源离线"照旧不放行 —— 拔盘时不该为了
+    回收站里的一张旧图去碰一个读不出来的挂载点。
     """
     container.get("view_service").assets_viewed.connect(
         lambda _sender, *, asset_uuids: container.get(
             "thumbnail_service"
-        ).request_bulk(asset_uuids, include_deleted=True)
+        ).request_bulk(asset_uuids, visibility=AssetVisibility.TRASH)
     )
 
 
@@ -341,8 +445,8 @@ def register_service(container: Container):
     """注册全部服务并接线。
 
     容器里必须已有：``ipc_service`` /
-    ``ingest_source_repo`` / ``import_repo`` / ``task_service`` /
-    ``trigger_facade``（由 ``main.py`` 的 phase 6 注册）。
+    ``ingest_source_repo`` / ``import_repo`` / ``candidate_repo`` /
+    ``task_service`` / ``trigger_facade``（由 ``main.py`` 的 phase 6 注册）。
     """
     # 触发器到点信号：出站链路的公共落点。既是基础设施（facade 发射它）
     # 与业务层（状态层订阅它）之间唯一的耦合点，就必须有人先把它注册好。
@@ -367,6 +471,7 @@ def register_service(container: Container):
     Application.on_boot(lambda: _wire_scan_to_import(container))
     Application.on_boot(lambda: _wire_trigger_refresh(container))
     Application.on_boot(lambda: _wire_source_trash(container))
+    Application.on_boot(lambda: _wire_source_rules_reload(container))
     Application.on_boot(lambda: _wire_view_to_thumbnail(container))
 
     # ── on_boot：按"依赖在前"的顺序注册 ────────────────
@@ -379,6 +484,11 @@ def register_service(container: Container):
     Application.on_boot(lambda: container.get("import_service").start())
     # 3. state 再全量装载 + 建首轮任务。
     Application.on_boot(lambda: container.get("source_state_service").start())
+    # 3.5 可用性门面紧跟着起：它只订阅 state 的信号，但读路径（view /
+    #     thumbnail）随时可能被界面调用，晚一步就可能错过一次翻转。
+    Application.on_boot(
+        lambda: container.get("availability_service").start()
+    )
     # 4. trigger 最后起：它全量读一次 trigger_config 交给 facade。
     Application.on_boot(
         lambda: container.get("source_trigger_service").start()
@@ -425,6 +535,9 @@ def register_service(container: Container):
     # "先断上游、后拆下游"的顺序登记。
     Application.on_exit(
         lambda: container.get("source_trigger_service").stop()
+    )
+    Application.on_exit(
+        lambda: container.get("availability_service").shutdown()
     )
     Application.on_exit(
         lambda: container.get("source_state_service").shutdown()

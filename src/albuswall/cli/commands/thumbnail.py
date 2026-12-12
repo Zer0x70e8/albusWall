@@ -11,6 +11,12 @@
 * 本模块的命令是给**运维 / 调试 / 特殊场景**用的：查统计、查路径、手动催
   一轮、扫孤儿。
 
+可见性（``--offline`` / ``--hidden``）
+-------------------------------------
+默认口径与界面一致：源离线的资产**不给路径**（缓存里那张 PNG 还在，但它
+已经不代表现实）。``--offline`` / ``--hidden`` 是诊断开关，能拿到旧路径。
+筛选口径本身在服务层（``AssetVisibility``），本模块只负责把旗标翻过去。
+
 长任务提醒
 ----------
 ``thumbnail.scan`` / ``thumbnail.run-once`` / ``thumbnail.clean`` 是同步的，
@@ -69,6 +75,13 @@ def _uuid_list(value: Any, *, field: str) -> list[str]:
     raise BadRequest(f"{field}: expected a uuid or a list of uuids")
 
 
+def _visibility(offline: Any, hidden: Any):
+    """``--offline`` / ``--hidden`` → 可见性过滤器（旗标语义见模块 docstring）。"""
+    from albuswall.dto.visibility import visibility_for
+
+    return visibility_for(offline=bool(offline), hidden=bool(hidden))
+
+
 def setup(registry: CommandRegistry, container: Container) -> None:
     thumbs = container.require("thumbnail_service")
     cleaner = container.require("thumbnail_cleaner")
@@ -98,10 +111,15 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(
             pos("asset_uuids", help="uuid 或 uuid 列表"),
             opt("spec", default="medium", help="small / medium / large"),
+            flag("offline", help="源离线时也回旧路径（诊断用）"),
+            flag("hidden", help="被用户隐藏的资产也回路径（诊断用）"),
         ),
     )
     def thumbnail_paths(
-            asset_uuids: Any, spec: str = "medium",
+            asset_uuids: Any,
+            spec: str = "medium",
+            offline: bool = False,
+            hidden: bool = False,
     ) -> dict[str, Any]:
         from albuswall.common.enums import ThumbSpec
 
@@ -115,7 +133,9 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         uuids = _uuid_list(asset_uuids, field="asset_uuids")
         return {
             "spec": thumb_spec.value,
-            "paths": thumbs.get_thumbnail_paths(uuids, thumb_spec),
+            "paths": thumbs.get_thumbnail_paths(
+                uuids, thumb_spec, visibility=_visibility(offline, hidden),
+            ),
         }
 
     @registry.command(
@@ -124,14 +144,24 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(
             pos("asset_uuids", help="uuid 或 uuid 列表"),
             flag("deleted", help="包含回收站里的资产"),
+            flag("hidden", help="连被用户隐藏的资产也排"),
+            flag("offline", help="连源当前离线（拔盘）的资产也排"),
         ),
     )
     def thumbnail_request(
-            asset_uuids: Any, deleted: bool = False,
+            asset_uuids: Any,
+            deleted: bool = False,
+            hidden: bool = False,
+            offline: bool = False,
     ) -> dict[str, Any]:
+        from albuswall.dto.visibility import visibility_for
+
         uuids = _uuid_list(asset_uuids, field="asset_uuids")
         submitted = thumbs.request_bulk(
-            uuids, include_deleted=bool(deleted),
+            uuids,
+            visibility=visibility_for(
+                deleted=bool(deleted), offline=bool(offline),
+                hidden=bool(hidden)),
         )
         return {"requested": len(uuids), "submitted": submitted}
 

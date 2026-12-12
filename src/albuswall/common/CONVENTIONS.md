@@ -47,11 +47,11 @@ SQLite 的 `CHECK` 约束**无法 ALTER**，所以"加一个枚举值"必然同�
   `ImportService` 每轮内存快照带给进程池）；`assets` / `ingest_source` 其他列、索引、触发器、
   FK 全不动；**不迁移任何数据**（历史 `file_types` 的 `"jpg"` / `".jpg"` / `"*.jpg"` 与脏路径
   都只在读取路径归一）。
-- **老库红线**：新库直接生效；老库沿用 `suffix` / `magic` 完全兼容，但写入 `off` /
-  `magic_lax` 会被旧 `CHECK` 拒绝（`IntegrityError`）。升级前必须明确选择**删库重建**，或
-  **接受新值在该库不可用**。当前仓库没有迁移框架（`infrastructure/database/connector.py`
-  只有 `SCHEMA_VERSION` 注释提到 `_run_migrations`，函数并不存在），因此不提供 migration
-  文件；真要做时按 SQLite 12-step 重建表并同步版本判断。
+- **老库红线（已收紧为"直接拒绝"）**：任何 schema 结构变化都要把
+  `infrastructure/database/connector.py` 的 `SCHEMA_VERSION` +1，只改建表脚本；
+  库里的 `PRAGMA user_version` 对不上时 `Connector.connect()` 抛
+  `SchemaVersionError`，唯一升级路径是**删库重建**。仓库里没有、也不要再加
+  `ALTER TABLE` / 数据搬运 / migration 文件——兼容代码只为一次升级存在，之后永远是负担。
 - **哨兵不放行**：`FileTypeCheckMode.NONE` 仍只是 Python 侧哨兵；`is_void()` 用"排除哨兵"
   （`is NONE`）而不是白名单，保证新增成员默认放行（见 5.1）。
 

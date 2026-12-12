@@ -74,7 +74,7 @@ from albuswall.configue import (
     Namespace,
     clear_dirty,
     configclass,
-    field,
+    field as config_field,
     get_value,
     set_value,
 )
@@ -101,6 +101,12 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__package__)
+
+# ⚠️ 两个 ``field`` 同名：``dataclasses.field``（给 ThemeLayout / Theme 的
+# default_factory）和 :func:`albuswall.configue.field`（给 ``@configclass`` 的
+# 声明式字段）。配置库那个在上面 import 成 ``config_field`` —— 别改回来：
+# 一旦它盖住 dataclasses 的 ``field``，本模块的 dataclass 默认值会变成一个
+# ``FieldSpec`` 对象，只在"配置不可用、走声明式兜底"的路径上才会炸。
 
 #: QSS 的来源标记。
 ThemeSource = Literal["config", "bundled", "empty"]
@@ -138,7 +144,7 @@ def user_themes(layout: ThemeLayout | None = None) -> tuple[str, ...]:
 def theme_choices(layout: ThemeLayout | None = None) -> tuple[str, ...]:
     """``[ui] theme`` 的候选：**随包主题 + 用户主题**，随包在前。
 
-    这是 :class:`ThemeConfig` 的 ``field(choices=...)`` 用的**提供者** —— 每次问
+    这是 :class:`ThemeConfig` 的 ``config_field(choices=...)`` 用的**提供者** —— 每次问
     每次算，所以用户把一套主题扔进 ``${path:theme}/<name>/`` 之后，设置页下一次
     刷新就能选到它（与 :mod:`albuswall.configue.choices` 同一条约定：候选是提示，
     不是校验）。
@@ -187,13 +193,17 @@ class ThemeConfig:
     ``default`` 并记一条 warning）。
     """
 
-    theme: str = field(default=DEFAULT_THEME, choices=theme_choices)
+    theme: str = config_field(default=DEFAULT_THEME, choices=theme_choices)
     style_sheet: str = STYLE_SHEET_EXPR
     app_icon: str = ICON_EXPR % "app_icon"
     album_button: str = ICON_EXPR % "album_button"
     search_button: str = ICON_EXPR % "search_button"
     more_button: str = ICON_EXPR % "more_button"
     favorite_icon: str = ICON_EXPR % "favorite_icon"
+    # 相册页底栏的库视图图标（回收站 / 未挂载 / 被隐藏）：单行列表的行首图标。
+    library_deleted: str = ICON_EXPR % "library_deleted"
+    library_offline: str = ICON_EXPR % "library_offline"
+    library_hidden: str = ICON_EXPR % "library_hidden"
 
 
 def mirror_ui_theme(

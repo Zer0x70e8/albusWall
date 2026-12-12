@@ -31,8 +31,10 @@ class AlbumEntry:
     字段名与 :data:`AlbumRole` 一一对应；``uuid`` 用 ``str`` 存，但任何
     可 ``str()`` 的标识都行（模型回放时原样返回）。
 
-    ``icon`` 是给单行样式（回收站列表）用的行首图标，当前放 emoji 文本；
-    网格委托（:class:`~albuswall.ui.delegate.AlbumCoverDelegate`）不读它。
+    ``icon`` 是给单行样式（回收站列表）用的行首图标：**图标文件的路径**
+    （主题解析出来的，见 ``AlbumPresenter.apply_theme``）。委托认路径就画图，
+    不是路径就当文本画（emoji 也能用）。网格委托
+    （:class:`~albuswall.ui.delegate.AlbumCoverDelegate`）不读它。
     """
 
     uuid: str
@@ -47,7 +49,8 @@ class AlbumEntry:
     def from_object(cls, album: Any, *, icon: str | None = None) -> "AlbumEntry":
         """从任意「带同名属性的相册对象」构造（DTO / Row / dict 均可）。
 
-        :param icon: 行首图标；``None`` 时取对象自身的 ``icon`` 字段。
+        :param icon: 行首图标（逻辑名 / 资源路径 / 文本都行）；``None`` 时取
+            对象自身的 ``icon`` 字段。
         """
         return cls(
             uuid=_as_text(attr_of(album, "uuid")),
@@ -75,7 +78,7 @@ class AlbumModel(EntryListModel[AlbumEntry]):
         AlbumRole.Description       → 描述
         AlbumRole.Pixmap            → 封面
         AlbumRole.AssetCount        → 资产数量
-        AlbumRole.Icon              → 行首图标（emoji 文本，单行列表用）
+        AlbumRole.Icon              → 行首图标（图标文件路径，单行列表用）
     """
 
     ROLE_FIELDS = {
@@ -102,7 +105,7 @@ class AlbumModel(EntryListModel[AlbumEntry]):
         """用任意相册对象序列重建列表（DTO / ``AlbumEntry`` 都行）。
 
         :param icon: 统一覆盖行首图标（``None`` 时保留每条自己的 ``icon``）。
-            回收站列表就是这么给虚拟 Trash 相册挂上 🗑️ 的。
+            回收站列表就是这么给虚拟 Trash 相册挂上 ``library_deleted`` 图标的。
         """
         self.set_entries(self.to_entries(albums, icon=icon))
 

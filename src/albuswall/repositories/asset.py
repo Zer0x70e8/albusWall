@@ -15,7 +15,7 @@
 磁盘文件契约：
     * ``purge`` / ``empty_trash`` 只删数据库行，**不碰任何磁盘文件**；
     * 缩略图文件应由调用方先行通过 ``ThumbnailService.purge_bulk``
-      （或 ``ThumbnailRepository.clear_and_snapshot_bulk_by_uuid``）拿到
+      （或 ``ThumbnailRepository.clear_and_snapshot_bulk``）拿到
       路径快照，再由调用方自行 unlink；
     * 原图文件同理，由调用方决定去留。
 """
@@ -26,17 +26,16 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 from uuid import UUID
 
-from albuswall.dto.utils import to_uuid
+from albuswall.dto.utils import UUIDLike, to_uuid
 from albuswall.utils.time import now_str
 
 from .base import BaseRepository
 from .utils.sql_helpers import as_uuid_str, chunked, placeholders
-from .utils.visibility import active_asset_where
+from .utils.visibility import lifecycle_asset_where
 
-_UUIDLike = UUID | str
-
-# 「可见资产」条件（含 source 可见性）；成员增删的写入前置共用。
-_ACTIVE_ASSET_WHERE_A = active_asset_where("a")
+# 「资产行仍然有效」条件（未软删 + 源未软删，**不含**用户隐藏）；写前置共用。
+# 用户隐藏只是"别在界面上显示"，不该让相册成员 / 标签这类写操作失败。
+_ACTIVE_ASSET_WHERE_A = lifecycle_asset_where("a")
 
 # 「相册-资产成员关系可写」条件：相册未软删 + 资产可见（含 source 可见）。
 #
@@ -139,7 +138,7 @@ class MoveOutcome:
     noop_reason: Optional[str] = None
 
 
-def _dedupe_uuids(values: Sequence[_UUIDLike]) -> list[str]:
+def _dedupe_uuids(values: Sequence[UUIDLike]) -> list[str]:
     """去重（保持顺序）并转成 SQL 可绑定的 ``str``。"""
     return [as_uuid_str(v) for v in dict.fromkeys(values)]
 
@@ -154,7 +153,7 @@ class AssetRepository(BaseRepository):
         · 收藏切换（``set_favorite``）；
         · 软删 / 恢复（``soft_delete*`` / ``restore*``）；
         · 硬删与清空回收站（``purge*`` / ``empty_trash``）；
-        · 相簿成员增删（``add_to_album`` / ``remove_from_album``）；
+        · 相簿成员增删（``add_many_to_album`` / ``remove_many_from_album``）；
         · 标签成员增删（``add_tag*`` / ``remove_tag*``）。
         读侧（列表、封面、邻居定位等）请使用 ``ViewRepository``。
 
@@ -168,7 +167,7 @@ class AssetRepository(BaseRepository):
         · 缩略图清理路径示例（调用方编排）::
 
               uuids = view_repo.list_asset_uuids_by_scope("deleted")
-              snapshots = thumbnail_repo.clear_and_snapshot_bulk_by_uuid(uuids)
+              snapshots = thumbnail_repo.clear_and_snapshot_bulk(uuids)
               # 调用方遍历 snapshots 删磁盘文件
               asset_repo.purge_many(uuids)                  # 删行
     """
@@ -177,7 +176,7 @@ class AssetRepository(BaseRepository):
     # 收藏
     # ==================================================================
 
-    def set_favorite(self, asset_uuid: _UUIDLike, favorite: bool) -> int:
+    def set_favorite(self, asset_uuid: UUIDLike, favorite: bool) -> int:
         """设置 / 取消收藏。返回受影响行数（0 表示资产不存在）。"""
         cursor = self._execute(
             "UPDATE assets SET is_favorite = ? WHERE uuid = ?",
@@ -186,10 +185,71 @@ class AssetRepository(BaseRepository):
         return cursor.rowcount
 
     # ==================================================================
+    # 用户隐藏 / 取消隐藏
+    # ==================================================================
+    # 与软删的区别：隐藏**不参与**回收站（没有保留期、不会被清），只是让资产
+    # 从默认读路径里消失；用户随时 unhide 回来，数据一行都没动过。
+
+    def set_hidden(self, asset_uuid: UUIDLike, hidden: bool) -> int:
+        """设置 / 取消"用户隐藏"。返回受影响行数（0 = 资产不存在或值没变）。
+
+        ``hidden_at`` 与 ``deleted_at`` 同口径（Python 侧生成时间字符串），
+        取消隐藏时清成 NULL。
+        """
+        cursor = self._execute(
+            """
+            UPDATE assets
+               SET is_hidden = ?,
+                   hidden_at = ?
+             WHERE uuid = ?
+               AND is_hidden != ?
+            """,
+            (
+                1 if hidden else 0,
+                now_str() if hidden else None,
+                as_uuid_str(asset_uuid),
+                1 if hidden else 0,
+            ),
+        )
+        return cursor.rowcount
+
+    def set_hidden_by_uuids(
+            self, asset_uuids: Sequence[UUIDLike], hidden: bool,
+    ) -> set[UUID]:
+        """批量设置 / 取消隐藏，返回**真的变了**的 uuid 集合。
+
+        同一事务内先读"当前值不等于目标值"的行再写，返回值因此可以直接当作
+        ``changed`` 交给撤销栈；不存在的、值本来就一致的都不在集合里。
+        """
+        wanted = [as_uuid_str(u) for u in asset_uuids]
+        if not wanted:
+            return set()
+        target = 1 if hidden else 0
+        changed: set[UUID] = set()
+        with self._transaction() as conn:
+            for chunk in chunked(wanted):
+                placeholders_ = placeholders(len(chunk))
+                rows = conn.execute(
+                    f"SELECT uuid FROM assets "
+                    f"WHERE uuid IN ({placeholders_}) AND is_hidden != ?",
+                    (*chunk, target),
+                ).fetchall()
+                uuids = [row["uuid"] for row in rows]
+                if not uuids:
+                    continue
+                conn.execute(
+                    f"UPDATE assets SET is_hidden = ?, hidden_at = ? "
+                    f"WHERE uuid IN ({placeholders(len(uuids))})",
+                    (target, now_str() if hidden else None, *uuids),
+                )
+                changed.update(to_uuid(u) for u in uuids)
+        return changed
+
+    # ==================================================================
     # 软删 / 恢复
     # ==================================================================
 
-    def soft_delete(self, asset_uuid: _UUIDLike) -> int:
+    def soft_delete(self, asset_uuid: UUIDLike) -> int:
         """软删除单个资产（幂等：已软删返回 0 行）。
 
         ``deleted_at`` 由 Python 侧按 ``utils.time`` 的统一格式生成后绑参，
@@ -207,22 +267,8 @@ class AssetRepository(BaseRepository):
         )
         return cursor.rowcount
 
-    def soft_delete_many(self, asset_uuids: Sequence[_UUIDLike]) -> int:
-        """批量软删，单事务提交。返回实际变更行数。"""
-        return self._update_many(
-            """
-            UPDATE assets
-               SET is_deleted = 1,
-                   deleted_at = ?
-             WHERE uuid IN ({ph})
-               AND is_deleted = 0
-            """,
-            _dedupe_uuids(asset_uuids),
-            prefix=(now_str(),),
-        )
-
     def soft_delete_by_uuids(
-            self, asset_uuids: Sequence[_UUIDLike]
+            self, asset_uuids: Sequence[UUIDLike]
     ) -> set[UUID]:
         """批量软删，返回**实际被软删**的 uuid 集合（G2）。
 
@@ -235,12 +281,11 @@ class AssetRepository(BaseRepository):
         前置条件：无。
         原子性：**单事务**；涉及表仅 ``assets``（``is_deleted`` /
         ``deleted_at``）。``deleted_at`` 由 Python 侧 ``now_str()`` 生成，
-        与 ``soft_delete`` / ``soft_delete_many`` 同一时间口径。
+        与 ``soft_delete`` 同一时间口径。
         ``trg_assets_modified_at`` 触发器会顺带刷新 ``modified_at``。
 
-        关系：语义同 ``soft_delete_many``，差别只在返回值——后者返回
-        rowcount，无法回答"哪几条真的变了"；本方法是 ``trash.changed``
-        的唯一可信来源。
+        关系：这是**批量软删的唯一入口** —— 返回"哪几条真的变了"，
+        而 rowcount 回答不了这个问题；``trash.changed`` 只认这个返回值。
         """
         uuids = _dedupe_uuids(asset_uuids)
         if not uuids:
@@ -273,7 +318,7 @@ class AssetRepository(BaseRepository):
                 changed.update(to_uuid(value) for value in confirmed)
         return changed
 
-    def restore(self, asset_uuid: _UUIDLike) -> int:
+    def restore(self, asset_uuid: UUIDLike) -> int:
         """恢复单个软删资产（幂等：未删除返回 0 行）。"""
         cursor = self._execute(
             """
@@ -287,103 +332,15 @@ class AssetRepository(BaseRepository):
         )
         return cursor.rowcount
 
-    def restore_many(self, asset_uuids: Sequence[_UUIDLike]) -> int:
-        """批量恢复，单事务提交。返回实际变更行数。"""
-        return self._update_many(
-            """
-            UPDATE assets
-               SET is_deleted = 0,
-                   deleted_at = NULL
-             WHERE uuid IN ({ph})
-               AND is_deleted = 1
-            """,
-            _dedupe_uuids(asset_uuids),
-        )
-
-    # TODO 预留，可能没用
-    # # ==================================================================
-    # # 硬删 / 清空回收站
-    # # ==================================================================
-    #
-    # def purge(self, asset_uuid: _UUIDLike) -> int:
-    #     """永久删除单个资产行。
-    #
-    #     - ``album_assets`` / ``asset_tags`` 走 ON DELETE CASCADE；
-    #     - ``albums.cover_asset_id`` 走 ON DELETE SET NULL；
-    #     - **不触碰磁盘文件**（缩略图 / 原图由调用方编排）。
-    #     """
-    #     cursor = self._execute(
-    #         "DELETE FROM assets WHERE uuid = ?", (as_uuid_str(asset_uuid),)
-    #     )
-    #     return cursor.rowcount
-    #
-    # def purge_many(self, asset_uuids: Sequence[_UUIDLike]) -> int:
-    #     """批量硬删，单事务提交。磁盘契约同 ``purge``。"""
-    #     return self._update_many(
-    #         "DELETE FROM assets WHERE uuid IN ({ph})",
-    #         _dedupe_uuids(asset_uuids),
-    #     )
-    #
-    # def empty_trash(self) -> int:
-    #     """清空回收站：硬删所有 ``is_deleted = 1`` 的资产。
-    #
-    #     **不触碰磁盘文件**。推荐调用方先
-    #     ``ViewRepository.list_asset_uuids_by_scope("deleted")`` 取一遍 uuid
-    #     交给缩略图服务收集快照、自行删盘，再调本方法删行。
-    #     """
-    #     cursor = self._execute("DELETE FROM assets WHERE is_deleted = 1")
-    #     return cursor.rowcount
-
-    # ==================================================================
-    # 相簿成员
-    # ==================================================================
-
-    def add_to_album(
-            self, album_uuid: _UUIDLike, asset_uuid: _UUIDLike
-    ) -> int:
-        """把资产加入指定相簿。
-
-        - 相簿或资产不可见（is_deleted = 1）时不会写入；
-        - 已存在的关系通过 INSERT OR IGNORE 跳过（天然幂等）；
-        - ``asset_taken_at`` 冗余列从 ``assets.taken_at`` 同步。
-        """
-        # 语句与条件来自模块级 ``_ADD_MEMBER_SQL``（与 ``memberships`` /
-        # ``move_between_albums`` 共用同一份，见文件头常量注释）。
-        cursor = self._execute(
-            _ADD_MEMBER_SQL,
-            (as_uuid_str(asset_uuid), as_uuid_str(album_uuid)),
-        )
-        return cursor.rowcount
-
-    def remove_from_album(
-            self, album_uuid: _UUIDLike, asset_uuid: _UUIDLike
-    ) -> int:
-        """把资产从指定相簿移除（相簿不可见时不做任何事）。"""
-        cursor = self._execute(
-            """
-            DELETE FROM album_assets
-             WHERE album_id = (
-                       SELECT id FROM albums
-                        WHERE uuid = ?
-                          AND is_deleted = 0
-                   )
-               AND asset_id = (
-                       SELECT id FROM assets WHERE uuid = ?
-                   )
-            """,
-            (as_uuid_str(album_uuid), as_uuid_str(asset_uuid)),
-        )
-        return cursor.rowcount
-
     def memberships(
             self,
-            album_uuid: _UUIDLike,
-            asset_uuids: Sequence[_UUIDLike],
+            album_uuid: UUIDLike,
+            asset_uuids: Sequence[UUIDLike],
     ) -> dict[UUID, bool]:
         """批量判定"这些资产是否**已经是该相册的成员**"（A2 / 原 G5）。
 
         做什么：一次 ``IN (...)`` 批量查询（超过 ``IN_CLAUSE_CHUNK`` 自动
-        分片），条件与 ``add_to_album`` 的 ``INSERT ... SELECT``
+        分片），条件与 ``add_many_to_album`` 的 ``INSERT ... SELECT``
         **完全同源**（模块级 ``_MEMBERSHIP_VISIBLE_WHERE``）：
         ``albums.is_deleted = 0`` 且资产可见（``assets.is_deleted = 0`` 且
         所属 ``ingest_source.is_deleted = 0``）。
@@ -395,9 +352,8 @@ class AssetRepository(BaseRepository):
         抛：不抛（非法 uuid 字符串按"不是成员"处理）。
         前置条件：无。
         原子性：只读快照；多分片之间不保证同一快照。
-        关系：替代 ``ViewRepository.get_album_uuids_of_asset`` 的批量用法
-        （后者是逐资产 N+1，且不表达"可写成员关系"）。不影响
-        ``add_to_album`` / ``remove_from_album`` 的既有行为。
+        关系：这是**批量成员判定**的唯一入口（逐资产 N+1 的
+        "这条资产在哪些相册里"已随本轮接口清理删除）。
         """
         requested: list[UUID] = []
         seen: set[UUID] = set()
@@ -427,23 +383,26 @@ class AssetRepository(BaseRepository):
         return result
 
     # ------------------------------------------------------------------
-    # 批量成员写（``AssetOpsService`` 的写用例走这两个）
+    # 成员写（``AssetOpsService`` 的写用例只走这两个）
     # ------------------------------------------------------------------
     #
-    # 为什么单条之外还要批量版：``add_to_album`` / ``remove_from_album`` 是
-    # "一条资产"的接口，返回 ``rowcount``；而服务层的用例主语是**一批资产**，
-    # 需要"哪些真的变成功了"的 uuid 集合来记账（撤销栈只认实际发生的事）。
-    # 用 ``rowcount`` 反推不出是哪一个，所以批量版在事务内做
-    # "写前读 → 写 → 写后读"，用差集给出精确集合。
+    # 只保留批量版，而且是"返回真正变化的 uuid 集合"的版本：
+    #
+    # * 服务层的用例主语是**一批资产**，撤销栈只认"实际发生了什么"；
+    # * ``rowcount`` 反推不出是哪一条，所以事务内做
+    #   "写前读 → 写 → 写后读"，用差集给出精确集合；
+    # * 单条版本（``add_to_album`` / ``remove_from_album``，返回
+    #   ``rowcount``）语义是批量版 ``n == 1`` 的特例，调用方传一个元素的
+    #   列表即可，没有第二个入口的必要。
 
     def add_many_to_album(
             self,
-            album_uuid: _UUIDLike,
-            asset_uuids: Sequence[_UUIDLike],
+            album_uuid: UUIDLike,
+            asset_uuids: Sequence[UUIDLike],
     ) -> set[UUID]:
         """批量加入相册，返回**真正新增**的 asset uuid 集合。
 
-        条件与 :meth:`add_to_album` 完全同源（相簿可见 + 资产可见），已存在
+        条件与 :meth:`remove_many_from_album` 完全同源（相簿可见 + 资产可见），已存在
         的成员被 ``INSERT OR IGNORE`` 跳过且不出现在返回值里。
         """
         wanted = _dedupe_uuids(asset_uuids)
@@ -472,12 +431,12 @@ class AssetRepository(BaseRepository):
 
     def remove_many_from_album(
             self,
-            album_uuid: _UUIDLike,
-            asset_uuids: Sequence[_UUIDLike],
+            album_uuid: UUIDLike,
+            asset_uuids: Sequence[UUIDLike],
     ) -> set[UUID]:
         """批量移出相册，返回**真正移除**的 asset uuid 集合。
 
-        与 :meth:`remove_from_album` 同源：相簿不可见时一行都不动。
+        与 :meth:`add_many_to_album` 同一套可见性条件：相簿不可见时一行都不动。
         """
         wanted = _dedupe_uuids(asset_uuids)
         if not wanted:
@@ -507,9 +466,9 @@ class AssetRepository(BaseRepository):
 
     def move_between_albums(
             self,
-            src_album_uuid: _UUIDLike,
-            dst_album_uuid: _UUIDLike,
-            asset_uuids: Sequence[_UUIDLike],
+            src_album_uuid: UUIDLike,
+            dst_album_uuid: UUIDLike,
+            asset_uuids: Sequence[UUIDLike],
     ) -> MoveOutcome:
         """把一批资产从源相册移动到目标相册（A3 / 原 G9，**真原子**）。
 
@@ -529,11 +488,11 @@ class AssetRepository(BaseRepository):
 
         与其它方法的关系
         ----------------
-        * 新语义接口：替代"循环调用 ``remove_from_album`` + ``add_to_album``"
+        * 替代"循环调用 ``remove_many_from_album`` + ``add_many_to_album``"
           （那会拆成两条语句、两个事务，产生"删了没加"的中间态）；
         * ``src == dst`` 早退：**不写任何行**，``noop_reason`` =
           ``src_equals_dst``，``moved`` 为空；
-        * 不动 ``add_to_album`` / ``remove_from_album`` 的既有行为。
+        * 不动 ``add_many_to_album`` / ``remove_many_from_album`` 的既有行为。
 
         不碰 ``assets.modified_at``：只写 ``album_assets``。``album_assets``
         没有触发器，若补写 ``modified_at`` 会被缩略图补齐队列当成"资产变了"
@@ -677,7 +636,7 @@ class AssetRepository(BaseRepository):
                     skipped=tuple(skipped),
                 )
 
-            # ---- 7. 写入：先补目标（INSERT OR IGNORE，条件同 add_to_album），
+            # ---- 7. 写入：先补目标（INSERT OR IGNORE，条件同 add_many_to_album），
             #         再按预读的 (album_id, asset_id) 精确摘掉源侧 ----
             for uuid in to_move:
                 conn.execute(
@@ -714,55 +673,12 @@ class AssetRepository(BaseRepository):
     # 标签成员
     # ==================================================================
 
-    def add_tag_to_asset(
-            self, tag_uuid: _UUIDLike, asset_uuid: _UUIDLike
-    ) -> int:
-        """给资产打标签。
-
-        - 标签或资产不可见（is_deleted = 1）时不会写入；
-        - 已存在的绑定通过 INSERT OR IGNORE 跳过（天然幂等）；
-        - ``tag_uuid`` 必须指向 ``tags.uuid``（规范标签），**不得写别名**。
-        """
-        cursor = self._execute(
-            f"""
-            INSERT OR IGNORE INTO asset_tags (asset_id, tag_uuid)
-            SELECT a.id, t.uuid
-              FROM assets AS a
-              JOIN tags   AS t ON t.uuid = ?
-             WHERE a.uuid = ?
-               AND {_ACTIVE_ASSET_WHERE_A}
-               AND t.is_deleted = 0
-            """,
-            (as_uuid_str(tag_uuid), as_uuid_str(asset_uuid)),
-        )
-        return cursor.rowcount
-
-    def remove_from_tag(
-            self, tag_uuid: _UUIDLike, asset_uuid: _UUIDLike
-    ) -> int:
-        """把资产从指定标签移除（标签不可见时不做任何事）。"""
-        cursor = self._execute(
-            """
-            DELETE FROM asset_tags
-             WHERE asset_id = (
-                       SELECT id FROM assets WHERE uuid = ?
-                   )
-               AND tag_uuid = (
-                       SELECT uuid FROM tags
-                        WHERE uuid = ?
-                          AND is_deleted = 0
-                   )
-            """,
-            (as_uuid_str(asset_uuid), as_uuid_str(tag_uuid)),
-        )
-        return cursor.rowcount
-
     # ==================================================================
     # 标签成员（批量）
     # ==================================================================
 
     def add_tags_to_asset(
-            self, asset_uuid: _UUIDLike, tag_uuids: Sequence[_UUIDLike]
+            self, asset_uuid: UUIDLike, tag_uuids: Sequence[UUIDLike]
     ) -> int:
         """批量给资产打标签。
 
@@ -796,12 +712,13 @@ class AssetRepository(BaseRepository):
         return affected
 
     def remove_tags_from_asset(
-            self, asset_uuid: _UUIDLike, tag_uuids: Sequence[_UUIDLike]
+            self, asset_uuid: UUIDLike, tag_uuids: Sequence[UUIDLike]
     ) -> int:
         """批量移除资产上的标签绑定。
 
-        - 与 ``remove_from_tag`` 保持一致：仅移除 ``tags.is_deleted = 0``
-          的标签绑定；软删标签的绑定保留，标签恢复后即可重现；
+        - 与 ``add_tags_to_asset`` 同一套可见性口径：仅移除
+          ``tags.is_deleted = 0`` 的标签绑定；软删标签的绑定保留，
+          标签恢复后即可重现；
         - 资产不存在时自然 0 行；
         - 入参去重后单事务提交，返回**实际删除**的绑定行数。
         """
@@ -827,35 +744,5 @@ class AssetRepository(BaseRepository):
                     """,
                     (asset_value, *chunk),
                 )
-                affected += cursor.rowcount
-        return affected
-
-    # ==================================================================
-    # 内部工具
-    # ==================================================================
-
-    def _update_many(
-            self,
-            sql: str,
-            uuids: Sequence[str],
-            *,
-            prefix: Sequence = (),
-    ) -> int:
-        """按 ``IN (...)`` 分批执行同一条语句，单事务提交。
-
-        ``sql`` 中使用 ``{ph}`` 表示当前批次的占位符列表；用
-        ``str.replace`` 而不是 ``str.format`` 展开，避免 SQL 里未来出现
-        ``{`` / ``}``（例如 JSON 字面量）时被误当成格式占位。
-
-        ``prefix`` 是每批固定绑定的前置参数（如 ``deleted_at``），
-        ``uuids`` 已由调用方去重并转成 ``str``。
-        """
-        if not uuids:
-            return 0
-        affected = 0
-        with self._transaction() as conn:
-            for chunk in chunked(uuids):
-                statement = sql.replace("{ph}", placeholders(len(chunk)))
-                cursor = conn.execute(statement, (*prefix, *chunk))
                 affected += cursor.rowcount
         return affected

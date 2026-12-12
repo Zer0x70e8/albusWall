@@ -172,9 +172,10 @@ KEY_ORDER: dict[str, tuple[str, ...]] = {
         "temp", "theme", "icons",
     ),
     "files": (
-        "log", "db", "main_window_qss",
+        "log", "db", "cache_db", "main_window_qss",
         "app_icon", "album_button", "search_button", "more_button",
-        "favorite_icon",
+        "favorite_icon", "library_deleted", "library_offline",
+        "library_hidden",
     ),
 }
 
@@ -208,6 +209,7 @@ SETTING_LABELS: dict[str, str] = {
     "path.icons": "Icon directory",
     "files.log": "Log config file name",
     "files.db": "Database file name",
+    "files.cache_db": "Cache database file name",
     "files.main_window_qss": "Theme stylesheet name",
     "ipc.enabled": "IPC endpoint",
     "cli.enabled": "Command line",
@@ -243,6 +245,9 @@ SETTING_DESCRIPTIONS: dict[str, str] = {
     "path.icons": "Icon directory of the active theme.",
     "files.log": "File name of the log config, inside the config directory.",
     "files.db": "File name of the database, inside the data directory.",
+    "files.cache_db": "File name of the cache database, inside the cache "
+                      "directory. It can be deleted at any time: it only "
+                      "holds import candidates.",
     "files.main_window_qss": "Stylesheet file name inside a theme directory.",
     "ipc.enabled": "Bind the local endpoint the command line talks over. "
                    "The CLI needs it.",

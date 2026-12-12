@@ -18,16 +18,18 @@
 
 内容层就是一个 ``QListView``（
 :class:`~albuswall.ui.widgets.view.tile_view.TileView`），模型直接投给视图，
-**委托仍由这里显式装上**（``QListView`` 默认委托只画图标 + 文字，收藏角标
-就丢了）。这里装的是 :class:`~albuswall.ui.delegate.InfoCellDelegate` 的
-``AUTO`` 模式：
+**委托仍由这里显式装上**（``QListView`` 默认委托只画图标 + 文字，角标
+就丢了）。这里装的是 :class:`~albuswall.ui.delegate.AssetThumbDelegate`：
 
-* 被回收的格子（``ItemRole.DaysLeft`` 有值）→ 显示回收站剩余天数；
-* 其余格子 → 显示收藏状态（已收藏画主题里的 ``favorite_icon``，没有图标
-  时降级成 ``★``）。
+* **软删格子**（``ItemRole.Deleted`` 为 ``True`` / 回收站口径给了
+  ``ItemRole.DaysLeft``）→ 底部 20% 灰色渐变压暗 + 居中的剩余天数；
+  渐变**只在这些格子上画**，普通格子一层都不压；
+* **已收藏格子**（``ItemRole.Favorite`` 为 ``True``）→ 左下角一颗爱心，
+  图标来自主题的 ``favorite_icon``（默认就是随包里那张
+  ``resources/themes/default/icons/favorite_icon.svg``）。
 
-``AUTO`` 的逐格判断在委托内部完成，presenter 不按相册类型切换模式；
-主题切换时通过 ``MainPresenter.theme_changed`` 重新装收藏图标。
+两条判断都在委托内部逐格完成，presenter 不按相册类型切换模式；
+主题切换时通过 ``MainPresenter.theme_changed`` 重新装爱心图标。
 
 主内容层是 ``Window.content``（虚拟滚动网格）唯一的资产视图：相册页顶部
 放的是相册网格、底部是回收站，都不展示资产。
@@ -50,12 +52,38 @@
 按当前相册的类型给出不同语义：
 
 * **物理相册**：「移动到指定相册」（``move_between_albums``，单事务、真原子）
+  + 「**也加入**指定相册」（``add_to_album``，多挂，不脱离本相册）
   + 「从本相册移除」（``remove_from_album``）；
 * **虚拟「全部」视图**：它只是聚合，没有成员关系 —— 菜单变成「添加到指定相册」
   （``add_to_album``，不移动），移除项禁用；
 * **虚拟「回收站」**：两个选项都禁用并给出提示。
 
+为什么物理相册里也留着"移动"：成员关系虽然是多对多，但"这张图应该只在这
+个相册"仍然是最常见的整理动作；"也加入"是它的邻居选项，不是替代品。
+
 写成功后重拉当前相册列表并广播 ``assets_changed``，让相册封面等跟随刷新。
+
+UI 状态同步
+===========
+
+网格的数据面有五个外部变更源，全部经
+:class:`~albuswall.ui.utils.signal_adapter.SignalAdapter`（``queued=True``）
+排队回主线程后调 :meth:`refresh`：
+
+* ``AssetOpsService.assets_changed``（``cb(sender, *, asset_uuids, kind)``）——
+  收藏 / 软删 / 恢复 / 相册成员 / 清空回收站，界面上做与命令行做走同一条路；
+* ``AssetTagService.tags_changed`` —— 某个资产的标签变了（按标签过滤时
+  显示集合会变）；
+* ``ImportService.assets_imported`` —— 导入 worker 落了新资产（工作线程
+  发射），网格不再要等用户切相册才看得到新图；
+* ``ThumbnailService.thumbnail_ready`` —— 缩略图路径就绪（工作线程发射），
+  补一次该格的加载；
+* ``TrashService.assets_purged`` —— 定时清理在调度线程上物理删掉了过期资产
+  （回收站相册里那几格要消失）。
+
+``thumbnail_ready`` / ``assets_imported`` / ``assets_purged`` 三条都从**工作
+线程**发射，而这个槽会写 ``AssetGridModel``：旧实现直连 ``thumbnail_ready``
+等于在 worker 线程里动模型。排队回主线程才是正确语义。
 """
 
 from __future__ import annotations
@@ -70,8 +98,9 @@ from PySide6.QtWidgets import QInputDialog, QMenu
 
 from albuswall.common.enums import ThumbSpec
 from albuswall.dto.album.command import AlbumCreate
+from albuswall.dto.visibility import VISIBLE, AssetVisibility
 from albuswall.service.view.service import SCOPE_DELETED
-from albuswall.ui.delegate import InfoCellDelegate, InfoMode
+from albuswall.ui.delegate import AssetThumbDelegate
 from albuswall.ui.model import AssetEntry, AssetGridModel
 from albuswall.ui.window.settings import window_state
 
@@ -158,15 +187,18 @@ class ContentPresenter(Presenter):
         self._album_service = self.service("album_service")
 
         self._model = AssetGridModel(parent=self)
-        #: 内容网格的绘制委托：``AUTO`` = 逐格判断「回收站剩余天数 / 收藏状态」。
+        #: 内容网格的绘制委托：软删 → 渐变压暗 + 居中倒计时；收藏 → 左下角爱心。
         #: ``QListView`` 的默认委托只画图标和文字，角标必须由这里装。
-        self._delegate = InfoCellDelegate(mode=InfoMode.AUTO)
+        #: 内边距 / 圆角都交给样式表（``radius=0`` 保持格子铺满可见区域）。
+        self._delegate = AssetThumbDelegate(padding=0, radius=0)
         #: 主题信号（用于重新装收藏角标图标）；没有主 presenter 时为 ``None``。
         self._theme_signal: Any | None = None
         self._loader = get_loader()
 
         self._album_uuid: Any | None = None
-        self._include_deleted = False
+        #: 本页的可见性口径：回收站页放行"删除"，其余走默认（什么都藏）。
+        #: 与 ``ViewService`` / ``ThumbnailService`` 同一个对象，不另立布尔。
+        self._visibility = VISIBLE
         self._tag_filter: str | None = None
 
         # 懒加载状态（只在主线程读写）
@@ -201,11 +233,66 @@ class ContentPresenter(Presenter):
         # 第一格。这里补播一次，标签栏开机就指向光标资产。
         self._emit_current_selection()
 
-        if self._thumb_service is not None:
-            self._thumb_service.thumbnail_ready.connect(
-                self._on_thumbnail_ready)
+        self._bind_backend()
         if self._loader is not None:
             self._loader.thumb_loaded.connect(self._on_thumb_loaded)
+
+    # ------------------------------------------------------------------ #
+    # 服务信号（UI 状态同步）
+    # ------------------------------------------------------------------ #
+    def _bind_backend(self) -> None:
+        """订阅资产 / 标签 / 导入 / 缩略图四个服务信号（缺服务时静默降级）。
+
+        全部 ``queued=True``：``assets_imported`` 与 ``thumbnail_ready``
+        由 TaskService 的工作线程发射，``assets_changed`` 将来也可能
+        （写入口一旦挪进命令线程），槽里又要动 Qt 模型 —— 一律排队回主线程
+        最稳，且不影响本地写的表现（本地写自己还会同步刷新一次）。
+        """
+        self.subscribe(
+            self._asset_ops, "assets_changed",
+            self._on_backend_assets_changed, queued=True)
+        self.subscribe(
+            self.service("asset_tag_service"), "tags_changed",
+            self._on_backend_asset_tags_changed, queued=True)
+        self.subscribe(
+            self.service("import_service"), "assets_imported",
+            self._on_backend_assets_imported, queued=True)
+        self.subscribe(
+            self._thumb_service, "thumbnail_ready",
+            self._on_thumbnail_ready, queued=True)
+        self.subscribe(
+            self.service("trash_service"), "assets_purged",
+            self._on_backend_assets_purged, queued=True)
+
+    def _on_backend_assets_changed(self, **kwargs: Any) -> None:
+        """资产写操作落库（收藏 / 软删 / 恢复 / 相册成员 / 清空回收站）。"""
+        asset_uuids = tuple(kwargs.get("asset_uuids") or ())
+        logger.debug(
+            "content presenter: assets changed (%s, %d uuid(s)) -> refresh",
+            kwargs.get("kind"), len(asset_uuids))
+        self.refresh()
+
+    def _on_backend_asset_tags_changed(self, **kwargs: Any) -> None:
+        """某个资产的标签绑定变了：只有按标签过滤时才影响显示集合。"""
+        if self._tag_filter is None:
+            return
+        logger.debug(
+            "content presenter: asset %s tags changed under tag filter -> "
+            "reload", kwargs.get("asset_uuid"))
+        self.reload()
+
+    def _on_backend_assets_purged(self, **kwargs: Any) -> None:
+        """回收站里的资产被物理清除（定时清理，调度线程发射）。"""
+        logger.debug(
+            "content presenter: %d asset(s) purged -> refresh",
+            len(tuple(kwargs.get("asset_uuids") or ())))
+        self.refresh()
+
+    def _on_backend_assets_imported(self, **kwargs: Any) -> None:
+        """导入 worker 落了新资产（工作线程发射）：重拉当前相册列表。"""
+        logger.debug(
+            "content presenter: assets imported (%s) -> refresh", kwargs)
+        self.refresh()
 
     def on_stop(self) -> None:
         signal = self._theme_signal
@@ -218,12 +305,6 @@ class ContentPresenter(Presenter):
         if self._loader is not None:
             try:
                 self._loader.thumb_loaded.disconnect(self._on_thumb_loaded)
-            except (RuntimeError, TypeError):
-                pass
-        if self._thumb_service is not None:
-            try:
-                self._thumb_service.thumbnail_ready.disconnect(
-                    self._on_thumbnail_ready)
             except (RuntimeError, TypeError):
                 pass
 
@@ -289,10 +370,11 @@ class ContentPresenter(Presenter):
         self.apply_theme(getattr(parent, "theme", None))
 
     def apply_theme(self, theme: Any | None) -> None:
-        """把主题的 ``favorite_icon`` 装成格子的收藏角标。
+        """把主题的 ``favorite_icon`` 装成格子的收藏爱心。
 
-        ``theme`` 为 ``None``（或主题里没有这张图）时委托回退成 ``★`` 文本，
-        不会出现「没有图标就什么都不画」的空状态。
+        ``theme`` 为 ``None``（或主题里没有这张图）时把图标交还给委托：它会
+        回退到随包资源里的同一张 ``favorite_icon.svg``，再不行才退回矢量手绘
+        的心形 —— 不会出现「已收藏却什么都没画」的空状态。
         """
         path = None
         if theme is not None:
@@ -310,7 +392,7 @@ class ContentPresenter(Presenter):
             icon = QIcon(str(path))
             if icon.isNull():
                 icon = None
-        self._delegate.set_icon(icon, checked=True)
+        self._delegate.set_favorite_icon(icon)
         self._window.content.update()
 
     # ------------------------------------------------------------------ #
@@ -321,8 +403,8 @@ class ContentPresenter(Presenter):
         return self._model
 
     @property
-    def delegate(self) -> InfoCellDelegate:
-        """内容网格的委托（``AUTO`` 模式：逐格显示天数 / 收藏）。"""
+    def delegate(self) -> AssetThumbDelegate:
+        """内容网格的委托（软删倒计时 / 收藏爱心逐格判断）。"""
         return self._delegate
 
     @property
@@ -336,10 +418,7 @@ class ContentPresenter(Presenter):
     def set_album(self, album: Any | None) -> None:
         """切换到某个相册的资产集合（会清掉标签过滤）。"""
         self._album_uuid = None if album is None else album.uuid
-        self._include_deleted = (
-                album is not None
-                and self._scope_of(album.uuid) == SCOPE_DELETED
-        )
+        self._visibility = self._scope_visibility(self._album_uuid)
         self._tag_filter = None
         self.reload()
 
@@ -353,7 +432,8 @@ class ContentPresenter(Presenter):
         try:
             uuids = [
                 str(u)
-                for u in self._view_service.get_asset_uuids(self._album_uuid)
+                for u in self._view_service.get_asset_uuids(
+                    self._album_uuid, visibility=self._visibility)
             ]
         except Exception:  # noqa: BLE001 - 读列表失败按空相册处理
             logger.exception(
@@ -391,7 +471,7 @@ class ContentPresenter(Presenter):
             fresh = [
                 str(u)
                 for u in self._view_service.get_asset_uuids(
-                    self._album_uuid)
+                    self._album_uuid, visibility=self._visibility)
             ]
         except Exception:  # noqa: BLE001 - 读失败就保留现状
             logger.exception("content presenter: refresh failed")
@@ -505,6 +585,21 @@ class ContentPresenter(Presenter):
     # ------------------------------------------------------------------ #
     # 过滤
     # ------------------------------------------------------------------ #
+    def _scope_visibility(self, album_uuid: Any) -> AssetVisibility:
+        """相册 scope → 本页的可见性口径（**问服务要**，不在这里自己判）。
+
+        为什么要问：库视图（回收站 / 未挂载 / 被隐藏）的口径定义在
+        ``ViewService._VIRTUAL`` 里；界面再判一遍就会出现"网格按一种口径
+        取 uuid、缩略图按另一种口径取路径"的分叉。
+        """
+        if self._view_service is None:
+            return VISIBLE
+        try:
+            return self._view_service.scope_visibility(album_uuid)
+        except Exception:  # noqa: BLE001 - 拿不到就按默认口径（最保守）
+            logger.exception("content presenter: scope_visibility failed")
+            return VISIBLE
+
     def _scope_of(self, album_uuid: Any) -> str | None:
         if self._view_service is None:
             return None
@@ -523,7 +618,10 @@ class ContentPresenter(Presenter):
                 str(u)
                 for u in self._tag_service.asset_uuids(
                     self._tag_filter,
-                    scope=SCOPE_DELETED if self._include_deleted else "active",
+                    scope=(
+                        SCOPE_DELETED if self._visibility.include_deleted
+                        else "active"
+                    ),
                 )
             }
         except Exception:  # noqa: BLE001 - 过滤失败不如"不过滤"好用
@@ -562,7 +660,7 @@ class ContentPresenter(Presenter):
         # 按需生成：没有路径才提交（服务内部有去重 / 冷却）
         try:
             path = self._thumb_service.get_thumbnail_path(
-                asset_uuid, GRID_SPEC)
+                asset_uuid, GRID_SPEC, visibility=self._visibility)
         except Exception:  # noqa: BLE001
             logger.exception("content presenter: thumbnail path lookup failed")
             return
@@ -571,7 +669,7 @@ class ContentPresenter(Presenter):
                 self._thumb_requested.add(asset_uuid)
                 try:
                     self._thumb_service.request(
-                        asset_uuid, include_deleted=self._include_deleted)
+                        asset_uuid, visibility=self._visibility)
                 except Exception:  # noqa: BLE001
                     logger.exception(
                         "content presenter: thumbnail request failed")
@@ -588,7 +686,7 @@ class ContentPresenter(Presenter):
             return
         try:
             asset = self._view_service.get_asset(
-                asset_uuid, include_deleted=self._include_deleted)
+                asset_uuid, visibility=self._visibility)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "content presenter: get_asset failed: %s", asset_uuid)
@@ -633,8 +731,17 @@ class ContentPresenter(Presenter):
             self.tr("Move to album") if mutable
             else self.tr("Add to album"))
         move_menu.setObjectName("ContentContextMenuMoveMenu")
-        self._populate_move_menu(move_menu, asset_uuid)
+        # 聚合视图（「全部」）没有源相册可脱离：这一栏本质也是"加入"
+        self._populate_move_menu(move_menu, asset_uuid, add=not mutable)
         move_menu.setEnabled(move_allowed)
+
+        # 物理相册里除了"搬过去"还有"也加进去"：成员关系是多对多
+        # （``album_assets`` 的联合主键是 ``(album_id, asset_id)``），一张图
+        # 可以同时属于多个相册。早先只有"移动"，等于强制单归属。
+        if mutable:
+            add_menu = menu.addMenu(self.tr("Also add to album"))
+            add_menu.setObjectName("ContentContextMenuAddMenu")
+            self._populate_move_menu(add_menu, asset_uuid, add=True)
 
         remove_action = menu.addAction(self.tr("Remove from this album"))
         remove_action.setEnabled(mutable)
@@ -642,21 +749,40 @@ class ContentPresenter(Presenter):
             lambda _checked=False: self.remove_asset_from_album(asset_uuid))
         return menu
 
-    def _populate_move_menu(self, menu: QMenu, asset_uuid: str) -> None:
-        """填「移动到指定相册」二级菜单：可写相册 + 新建并移入。"""
+    def _populate_move_menu(
+            self, menu: QMenu, asset_uuid: str, *, add: bool = False) -> None:
+        """填「移动到 / 也加入指定相册」二级菜单：可写相册 + 新建并写入。
+
+        Args:
+            add: ``True`` = 用 ``add_to_album``（多挂，不脱离本相册）；
+                ``False`` = 用 ``move_between_albums``（搬走）。
+        """
         targets = self._movable_albums()
         if not targets:
             empty = menu.addAction(self.tr("(no other album yet)"))
             empty.setEnabled(False)
+
+        def write(uuid: Any) -> None:
+            if add:
+                self.add_asset_to_album(asset_uuid, uuid)
+            else:
+                self.move_asset_to_album(asset_uuid, uuid)
+
         for album in targets:
             action = menu.addAction(str(getattr(album, "title", "") or ""))
             action.triggered.connect(
-                lambda _checked=False, uuid=album.uuid: self.move_asset_to_album(
-                    asset_uuid, uuid))
+                lambda _checked=False, uuid=album.uuid: write(uuid))
         menu.addSeparator()
-        create_action = menu.addAction(self.tr("New album and move into it…"))
-        create_action.triggered.connect(
-            lambda _checked=False: self.create_album_and_move(asset_uuid))
+        if add:
+            create_action = menu.addAction(
+                self.tr("New album and add into it…"))
+            create_action.triggered.connect(
+                lambda _checked=False: self.create_album_and_add(asset_uuid))
+        else:
+            create_action = menu.addAction(
+                self.tr("New album and move into it…"))
+            create_action.triggered.connect(
+                lambda _checked=False: self.create_album_and_move(asset_uuid))
 
     def _movable_albums(self) -> list[Any]:
         """可选的目标相册：物理相册，且不是当前相册。"""
@@ -769,21 +895,67 @@ class ContentPresenter(Presenter):
         self.notice.emit(self.tr("Removed from this album"))
         return True
 
+    def add_asset_to_album(self, asset_uuid: str, target_uuid: Any) -> bool:
+        """把这一格**也**加进 ``target_uuid``（不脱离当前相册）。
+
+        与 :meth:`move_asset_to_album` 的差别只有一个：``add_to_album`` 只
+        插成员行，不会从源相册摘掉 —— 一张图可以同时在多个相册里
+        （``album_assets`` 是多对多表）。
+        """
+        if self._asset_ops is None:
+            self.error.emit(self.tr("The file service is unavailable"))
+            return False
+        target = self._get_album(target_uuid)
+        title = str(getattr(target, "title", "") or "")
+        try:
+            result = self._asset_ops.add_to_album(target_uuid, [asset_uuid])
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("content presenter: add_to_album failed")
+            self.error.emit(str(exc))
+            return False
+
+        added = getattr(result, "added", ()) or ()
+        existing = getattr(result, "existing", ()) or ()
+        if not added and not existing:
+            self.error.emit(self.tr("Could not add to the album"))
+            return False
+        self._after_membership_change()
+        if added:
+            self.notice.emit(
+                self.tr("Added to “{album}”").format(album=title) if title
+                else self.tr("Added"))
+        else:
+            self.notice.emit(self.tr("It is already in this album"))
+        return True
+
     def create_album_and_move(self, asset_uuid: str) -> bool:
         """新建相册并把这格资产移进去（取消 / 空标题 = 什么都不做）。"""
+        album = self._create_album_for(asset_uuid)
+        if album is None:
+            return False
+        return self.move_asset_to_album(asset_uuid, album.uuid)
+
+    def create_album_and_add(self, asset_uuid: str) -> bool:
+        """新建相册并把这格资产**也**加进去（不动当前相册）。"""
+        album = self._create_album_for(asset_uuid)
+        if album is None:
+            return False
+        return self.add_asset_to_album(asset_uuid, album.uuid)
+
+    def _create_album_for(self, asset_uuid: str) -> Any | None:
+        """问标题并建一张相册；取消 / 空标题 / 失败返回 ``None``。"""
         if self._album_service is None:
             self.error.emit(self.tr("The album service is unavailable"))
-            return False
+            return None
         title = self._ask_new_album_title()
         if not title:
-            return False
+            return None
         try:
-            album = self._album_service.create(AlbumCreate(title=title))
+            return self._album_service.create(AlbumCreate(title=title))
         except Exception as exc:  # noqa: BLE001
             logger.exception("content presenter: create album failed")
             self.error.emit(str(exc))
-            return False
-        return self.move_asset_to_album(asset_uuid, album.uuid)
+            return None
 
     def _ask_new_album_title(self) -> str:
         """弹「新建相册」标题输入框；取消 / 空输入返回空串。"""
@@ -824,8 +996,12 @@ class ContentPresenter(Presenter):
         # 否则默认委托会把图拉伸变形（缩略图文件本身保持原始宽高比）。
         self._model.set_pixmap(row, square_pixmap(pixmap, edge=GRID_EDGE))
 
-    def _on_thumbnail_ready(self, _sender: object, *, asset_uuid: str) -> None:
-        """缩略图生成完成（可能在别的 presenter 触发的）：补一次加载。"""
+    def _on_thumbnail_ready(self, *, asset_uuid: str) -> None:
+        """缩略图生成完成（可能在别的 presenter 触发的）：补一次加载。
+
+        由 :class:`~albuswall.ui.utils.signal_adapter.SignalAdapter` 排队调用，
+        槽签名不带 ``sender``（转接器默认丢弃它）。
+        """
         try:
             row = self._uids.index(str(asset_uuid))
         except ValueError:

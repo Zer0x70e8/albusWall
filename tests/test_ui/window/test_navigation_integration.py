@@ -229,8 +229,8 @@ def test_flow_1_tag_editing_cycle(window, dispatcher, qapp):
     assert navigated == ["u-2"]
 
 
-def test_flow_4_album_move_from_detail(window, dispatcher, qapp):
-    """选中资产 → 打开相册浮层 → j/k 选择 → Enter 移动。"""
+def test_flow_4_album_membership_from_detail(window, dispatcher, qapp):
+    """选中资产 → 打开相册浮层 → j/k 移动 → Space 勾上 → Enter 确认。"""
     from PySide6.QtTest import QTest
 
     detail = window.detail
@@ -243,15 +243,20 @@ def test_flow_4_album_move_from_detail(window, dispatcher, qapp):
     assert detail.open_album_picker() is True
 
     popup = detail.album_picker
-    chosen = _collect(detail.album_move_requested)
+    wanted = _collect(detail.album_membership_requested)
     qapp.processEvents()
     assert popup.current_album_id() == "al-1"
     QTest.keyClick(popup.view, Qt.Key.Key_J)
     qapp.processEvents()
     assert popup.current_album_id() == "al-2"
+    # 多选：先勾上目标，当前归属（al-1 由 set_album_choices 的 members 决定，
+    # 这里没给 → 空），确认时整组上报
+    QTest.keyClick(popup.view, Qt.Key.Key_Space)
+    qapp.processEvents()
+    assert popup.checked_album_ids() == ["al-2"]
     QTest.keyClick(popup.view, Qt.Key.Key_Return)
     qapp.processEvents()
-    assert chosen == ["al-2"]
+    assert wanted == [["al-2"]]
 
 
 def test_flow_2_source_add_entry_is_keyboard_reachable(window, dispatcher):

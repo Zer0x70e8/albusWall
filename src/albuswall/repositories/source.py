@@ -59,8 +59,8 @@ class IngestSourceRepository(BaseRepository):
 
     _ALL_COLUMNS: Final[str] = """
         id, title, description, tags, 
-        source_path, target_path, mount_point,
-        auto_mount, file_type_check, file_types, 
+        source_path, device, mount_point, fs_type, mount_options,
+        auto_mount, file_type_check, file_types, import_rules,
         subfolder_recursion, subfolder_recursion_depth,
         trigger_config, 
         disabled, is_deleted, 
@@ -74,13 +74,17 @@ class IngestSourceRepository(BaseRepository):
         "title": _EXACTLY,
         "description": _EXACTLY,
         "source_path": _EXACTLY,
-        "target_path": _EXACTLY,
+        "device": _EXACTLY,
         "mount_point": _EXACTLY,
+        "fs_type": _EXACTLY,
+        "mount_options": _EXACTLY,
         "auto_mount": int,
         "disabled": int,
         "file_type_check": lambda m: m.value,
         "file_types": _dump_json,
         "tags": _dump_json,
+        # 导入规则（JSON 数组）：写路径整份替换，语义在 service/importer/rules.py。
+        "import_rules": _dump_json,
         "subfolder_recursion": int,
         "subfolder_recursion_depth": _EXACTLY,
         "trigger_config": _dump_json,
@@ -160,17 +164,6 @@ class IngestSourceRepository(BaseRepository):
             (source_id,),
         )
 
-    def get_id_list(self) -> list[int]:
-        rows = self._fetchall(
-            """
-            SELECT id
-              FROM ingest_source
-             WHERE is_deleted = 0
-             ORDER BY id ASC
-            """
-        )
-        return [row["id"] for row in rows]
-
     # ==================================================================
     # 查询：触发配置（轻查询，只读两列）
     #
@@ -183,13 +176,22 @@ class IngestSourceRepository(BaseRepository):
     # ==================================================================
 
     def _parse_trigger(
-            self, raw_config: Optional[str], source_id: int
+            self,
+            raw_config: Optional[str],
+            source_id: int,
+            device: Optional[str] = None,
     ) -> Optional[TriggerConfig]:
         """把 ``trigger_config`` 原始 JSON 解析为强类型配置。
 
         - NULL / 空串 → ``None``（不报错）；
         - 解析失败 → WARNING + ``None``（单条脏数据不阻塞启动）；
-        - 成功 → 回填 ``config.id = source_id``（``TriggerConfig`` 可变）。
+        - 成功 → 回填 ``config.id = source_id``（``TriggerConfig`` 可变），
+          并用行里的 ``device`` 列补 ``device_trigger.target``。
+
+        为什么设备目标在**仓储**回填：``ingest_source.device`` 是设备身份的
+        唯一事实来源，``trigger_config`` 只描述"什么时候触发"。门面 / 设备
+        触发器只认 ``TriggerConfig.device_trigger.target``，这条翻译缝放在
+        唯一同时看得见两列的地方（这里），服务层就不用再关心 JSON 结构。
         """
         if not raw_config:
             return None
@@ -204,6 +206,9 @@ class IngestSourceRepository(BaseRepository):
         if config is None:
             return None
         config.id = source_id
+        device_trigger = getattr(config, "device_trigger", None)
+        if device_trigger is not None and not device_trigger.target:
+            device_trigger.target = (device or "").strip() or None
         return config
 
     def get_all_trigger_configs(self) -> list[TriggerConfig]:
@@ -220,7 +225,7 @@ class IngestSourceRepository(BaseRepository):
         """
         rows = self._fetchall(
             """
-            SELECT id, trigger_config
+            SELECT id, trigger_config, device
              FROM ingest_source
             WHERE trigger_config IS NOT NULL AND is_deleted = 0
               AND TRIM(trigger_config) != ''
@@ -229,7 +234,9 @@ class IngestSourceRepository(BaseRepository):
         )
         configs: list[TriggerConfig] = []
         for row in rows:
-            config = self._parse_trigger(row["trigger_config"], row["id"])
+            config = self._parse_trigger(
+                row["trigger_config"], row["id"], row["device"],
+            )
             if config is not None:
                 configs.append(config)
         return configs
@@ -243,14 +250,16 @@ class IngestSourceRepository(BaseRepository):
         * 解析失败（此时会打 WARNING）。
         """
         row = self._fetchone(
-            "SELECT id, trigger_config"
+            "SELECT id, trigger_config, device"
             "  FROM ingest_source"
             " WHERE id = ? AND is_deleted = 0",
             (source_id,),
         )
         if row is None:
             return None
-        return self._parse_trigger(row["trigger_config"], row["id"])
+        return self._parse_trigger(
+            row["trigger_config"], row["id"], row["device"],
+        )
 
     # ==================================================================
     # 写入：创建 / 更新
@@ -268,10 +277,12 @@ class IngestSourceRepository(BaseRepository):
         """
         query = """
             INSERT INTO ingest_source (
-                title, description, source_path, target_path, mount_point,
+                title, description, source_path, device, mount_point,
+                fs_type, mount_options,
                 auto_mount, disabled, file_type_check, file_types, tags,
+                import_rules,
                 subfolder_recursion, subfolder_recursion_depth, trigger_config
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         trigger_json = (
             None if source.trigger_config is None
@@ -281,13 +292,16 @@ class IngestSourceRepository(BaseRepository):
             source.title,
             source.description,
             source.source_path,
-            source.target_path,
+            source.device,
             source.mount_point,
+            source.fs_type,
+            source.mount_options,
             int(source.auto_mount),
             int(source.disabled),
             source.file_type_check.value,
             _dump_json(source.file_types),
             _dump_json(source.tags),
+            _dump_json(source.import_rules),
             int(source.subfolder_recursion),
             source.subfolder_recursion_depth,
             trigger_json,
@@ -349,10 +363,6 @@ class IngestSourceRepository(BaseRepository):
         )
         return row is not None
 
-    # alias：语义更贴近调用方
-    def has_source(self, source_id: int) -> bool:
-        return self.exists(source_id)
-
     def count_assets(self, source_id: int) -> int:
         """统计该源关联的 assets 数量（删除前置检查用）。"""
         row = self._fetchone(
@@ -410,18 +420,6 @@ class IngestSourceRepository(BaseRepository):
         return SourcePurgeReport(
             source_id=source_id, purged=True,
             asset_ids=asset_ids, asset_uuids=asset_uuids,
-        )
-
-    def list_deleted_dtos(self) -> list[IngestSource]:
-        """回收站列表：所有 is_deleted=1 的源，按删除时间倒序。"""
-        return self._fetch_all_dtos(
-            IngestSource,
-            f"""
-            SELECT {self._ALL_COLUMNS}
-            FROM ingest_source
-            WHERE is_deleted = 1 AND id != 0
-            ORDER BY deleted_at DESC, id DESC
-            """,
         )
 
     def soft_delete(self, source_id: int) -> bool:

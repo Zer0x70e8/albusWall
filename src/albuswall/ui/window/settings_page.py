@@ -256,7 +256,14 @@ class SettingsPage(OverlayPage):
         return False
 
     def edit_current_row(self) -> bool:
-        """``settings.edit_current``：在当前行打开编辑器（进入 ``edit`` 模式）。"""
+        """``settings.edit_current``：在当前行打开编辑器（进入 ``edit`` 模式）。
+
+        ``GridTable.edit`` 只在「鼠标刚命中某个可编辑子部件」时放行（那是为了挡住
+        ``SelectedClicked`` 把编辑器弹到说明文字上），所以键盘进来必须走
+        :meth:`~...GridTable.edit_cell`：由它按 ``first_editor_spec`` 选目标。
+        编辑器真的开出来了才切模式；这一行没有可编辑子部件（勾选框 / 段标题）
+        就什么都不做。
+        """
         if not self._view_has_focus():
             return False
         view = self.view.list_view
@@ -265,7 +272,8 @@ class SettingsPage(OverlayPage):
             return False
         if not index.flags() & Qt.ItemFlag.ItemIsEditable:
             return False
-        view.edit(index)
+        if not view.edit_cell(index):
+            return False
         if self._mode is not SettingMode.EDIT:
             self.set_mode(SettingMode.EDIT)
         return True

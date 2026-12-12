@@ -286,6 +286,55 @@ def test_clicking_a_value_opens_the_editor_on_that_subpart(qapp, rows, ensure_vi
         drop_page(page, qapp)
 
 
+def test_enter_can_open_the_editor_without_a_click(qapp, rows, ensure_visible):
+    """键盘路径（设置页的 ``Enter``）走 ``edit_cell``：不开鼠标也能开编辑器。
+
+    回归点：``GridTable`` 覆写了 ``edit()``，于是 Qt 那条 ``edit(index)`` 的便捷
+    重载被吃掉 —— 页面里的 ``view.edit(index)`` 曾直接抛
+    ``TypeError: missing 2 required positional arguments``，按 ``Enter`` 一点反应
+    都没有（只在日志里留一串 traceback）。
+    """
+    page = SettingView()
+    page.resize(720, 480)
+    page.set_entries(rows)
+    ensure_visible(page)
+    try:
+        index = page.model.index(page.model.row_of("ui.theme"), 0)
+        page.list_view.setCurrentIndex(index)
+
+        assert page.list_view.edit_cell(index) is True
+
+        assert page.list_view.state() == QAbstractItemView.State.EditingState
+        assert page.delegate.open_editor is not None
+        page.list_view.closeEditor(page.delegate.open_editor,
+                                   QAbstractItemDelegate.EndEditHint.NoHint)
+    finally:
+        drop_page(page, qapp)
+
+
+def test_edit_cell_on_a_toggle_row_opens_no_editor(qapp, ensure_visible):
+    """勾选框那一行没有可编辑子部件：``edit_cell`` 老实返回 ``False``。"""
+    page = SettingView()
+    page.resize(720, 320)
+    page.set_entries([SettingEntry(
+        name="ui.compact_mode", section="ui", key="compact_mode", value=False,
+        type_name="bool", file="config.ini", loaded=True,
+    )])
+    ensure_visible(page)
+    try:
+        index = page.model.index(page.model.row_of("ui.compact_mode"), 0)
+        assert page.list_view.edit_cell(index) is False
+        assert page.list_view.state() != QAbstractItemView.State.EditingState
+    finally:
+        drop_page(page, qapp)
+
+
+def test_edit_keeps_the_qt_convenience_signature(view):
+    """``edit(index)`` 这条便捷重载必须还在：参数有默认值，调用不炸。"""
+    index = view.model.index(view.model.row_of("ui.theme"), 0)
+    assert view.list_view.edit(index) is False     # 没有鼠标命中目标 → 不开编辑器
+
+
 def test_clicking_a_checkbox_toggles_without_an_editor(
         qapp, rows, ensure_visible):
     """勾选框是"点一下直接改值"，不开编辑器 —— 但仍然只发意图。"""

@@ -13,62 +13,62 @@
 <context>
     <name>AlbumPickerPopup</name>
     <message>
-        <location filename="../../ui/window/album_picker.py" line="136"/>
-        <source>Move to album</source>
-        <extracomment>列表项承载「相册标识」的 role（与导航缩略图条同一个来源）。 选中了一个相册（载荷：相册标识）。</extracomment>
-        <translation>アルバムに移動</translation>
+        <location filename="../../ui/window/album_picker.py" line="246"/>
+        <source>Albums this photo belongs to (Space toggles)</source>
+        <extracomment>列表项承载「相册标识」的 role（与导航缩略图条同一个来源）。 ``CheckStateRole`` 的&quot;勾上&quot;数值（枚举成员本身不能 int()）。 确认了一组勾选（载荷：``list[str]``，按列表顺序给出全部勾中的标识）。</extracomment>
+        <translation>この写真が属するアルバム（Space で切り替え）</translation>
     </message>
 </context>
 <context>
     <name>AlbumPresenter</name>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="397"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="594"/>
         <source>The album service is unavailable</source>
-        <extracomment>封面缩略图的解码边长（短边），paint 时不再放大。 回收站相册的行首图标（暂时用 emoji，将来换资源图只改这里）。 当前相册发生变化（载荷是 ``Album | None``）。 相册列表本身发生变化（新增 / 删除 / 重排）。 面向用户的操作结果 / 错误（窗口 toast）。 成功类提示（窗口 toast）。</extracomment>
+        <extracomment>封面缩略图的解码边长（短边），paint 时不再放大。 库视图的行首图标：``scope → 主题图标逻辑名``（``[ui]`` / ``[files]`` 的键， 见 ``common/constants/ui.py`` 的 ``ICON_KEYS``）。逻辑名在这里只出现一次， 路径由 :meth:`AlbumPresenter.apply_theme` 从当前主题解析（用户主题覆盖 同名图时自动跟着换）。 兼容旧名（回收站图标）—— 外部若还引着它不会断。值现在是**图标逻辑名**。 当前相册发生变化（载荷是 ``Album | None``）。 相册列表本身发生变化（新增 / 删除 / 重排）。 面向用户的操作结果 / 错误（窗口 toast）。 成功类提示（窗口 toast）。</extracomment>
         <translation>アルバムサービスを利用できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="399"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="596"/>
         <source>New album</source>
         <translation>新規アルバム</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="420"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="617"/>
         <source>Rename album</source>
         <translation>アルバム名を変更</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="446"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="643"/>
         <source>This album cannot be deleted</source>
         <translation>このアルバムは削除できません</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="451"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="648"/>
         <source>Delete album</source>
         <translation>アルバムを削除</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="453"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="650"/>
         <source>Delete the album “{album}”? Its members are kept and come back if the album is restored.</source>
         <translation>アルバム「{album}」を削除しますか？中の素材は残り、アルバムを復元すると戻ります。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="455"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="652"/>
         <source>Delete the current album?</source>
         <translation>現在のアルバムを削除しますか？</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="475"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="672"/>
         <source>Album deleted</source>
         <translation>アルバムを削除しました</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="476"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="673"/>
         <source>Deleted “{album}”</source>
         <translation>「{album}」を削除しました</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/album_presenter.py" line="482"/>
+        <location filename="../../ui/presenter/album_presenter.py" line="679"/>
         <source>Album title:</source>
         <translation>アルバムタイトル：</translation>
     </message>
@@ -76,12 +76,13 @@
 <context>
     <name>AssetThumbDelegate</name>
     <message>
-        <location filename="../../ui/delegate/asset_thumb_delegate.py" line="170"/>
+        <location filename="../../ui/delegate/asset_thumb_delegate.py" line="516"/>
         <source>Deleted today</source>
+        <extracomment>收藏爱心的图标文件名（随包主题里 ``themes/default/icons/`` 下那一张）。 渐变占格子高度的比例：底部这一段从透明压到灰色，其余高度完全透明。 软删格子的压暗色（底部渐变的最大不透明度落在这一层灰上）。 够暗才看得清「这格被删了」；倒计时是压在这层灰上的白字。 倒计时字号占格子高度的比例（格子放大 / 缩小都跟着走）。 苹果相册的口径：格子里这类角标文案是很小的辅助信息（在照片网格上按 「格子高度 ≈ 8~9pt 字」的量级），不是标题。所以这里给到 7.5%：128px 的 格子约 10px 字，384px 的格子约 29px —— 跟着格子长，但始终是&quot;小字&quot;。 文案与格子左右 / 下边的留白占格子宽高的比例。 爱心边长占格子短边的比例（格子放大 / 缩小都跟着走）。 同样按苹果风格收敛：128px 的格子约 9px 爱心（图标自身还有留白， 实际画出来的心形约 8px），贴着左下角，不抢照片本身。 爱心与格子左 / 下边的间距占格子宽高的比例。 选中高亮蒙版的 alpha（白，几乎透明）：整格压一层薄白，不再描边。 只有键盘光标、没有选中时的蒙版 alpha（比选中的更淡）。 字号 / 图标 / 留白的下限（像素）：格子再小也还看得见，但别小到糊。 手绘心形的填充色（资源图标读不到时的兜底）。 显式装上的收藏图标（``None`` = 还没装过 / 回退到随包资源）。 随包资源的爱心（懒加载一次，之后一直复用）。</extracomment>
         <translation>本日削除</translation>
     </message>
     <message>
-        <location filename="../../ui/delegate/asset_thumb_delegate.py" line="171"/>
+        <location filename="../../ui/delegate/asset_thumb_delegate.py" line="517"/>
         <source>%1 days left</source>
         <translation>残り%1日</translation>
     </message>
@@ -89,99 +90,118 @@
 <context>
     <name>ContentPresenter</name>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="628"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="726"/>
         <source>“Trash” is not an album, so assets cannot be moved or removed</source>
-        <extracomment>网格用的缩略图规格（格子边长在 128~512 之间时最合适）。 解码边长（与 ``GRID_SPEC`` 的像素档位一致；``ImageLoader`` 的缩略图缓存键）。 回收站保留天数（与 ``service/asset/trash`` 的 ``TRASH_GRACE`` 同口径）。 加载 token 前缀：区分「网格缩略图」与其它 presenter 的加载请求。 收藏角标的图标逻辑名 —— ``[ui]`` / ``[files]`` 的同名键，文件名与目录都由 配置的 ``${...}`` 组合（见 :mod:`albuswall.ui.presenter.theme`）。 这张「心形」是**缩略图角标**，不是按钮图标 —— 详情页的收藏按钮和其它动作 按钮一样用文字（见 :mod:`albuswall.ui.presenter.window_presenter`）。 用户点击 / 回车激活了某一格（载荷 asset_uuid）。 用户按空格「快速预览」了某一格（载荷 asset_uuid）：与回车（详情）分开。 键盘 / 鼠标光标切换（载荷 asset_uuid；空串 = 没有选中项）。 数据面变化（刷新完成；主 presenter 据此联动其它 presenter）。 面向用户的成功提示（窗口 toast）。 面向用户的错误提示（窗口 toast）；主 presenter 会自动接线。 内容网格的绘制委托：``AUTO`` = 逐格判断「回收站剩余天数 / 收藏状态」。 ``QListView`` 的默认委托只画图标和文字，角标必须由这里装。 主题信号（用于重新装收藏角标图标）；没有主 presenter 时为 ``None``。</extracomment>
+        <extracomment>网格用的缩略图规格（格子边长在 128~512 之间时最合适）。 解码边长（与 ``GRID_SPEC`` 的像素档位一致；``ImageLoader`` 的缩略图缓存键）。 回收站保留天数（与 ``service/asset/trash`` 的 ``TRASH_GRACE`` 同口径）。 加载 token 前缀：区分「网格缩略图」与其它 presenter 的加载请求。 收藏角标的图标逻辑名 —— ``[ui]`` / ``[files]`` 的同名键，文件名与目录都由 配置的 ``${...}`` 组合（见 :mod:`albuswall.ui.presenter.theme`）。 这张「心形」是**缩略图角标**，不是按钮图标 —— 详情页的收藏按钮和其它动作 按钮一样用文字（见 :mod:`albuswall.ui.presenter.window_presenter`）。 用户点击 / 回车激活了某一格（载荷 asset_uuid）。 用户按空格「快速预览」了某一格（载荷 asset_uuid）：与回车（详情）分开。 键盘 / 鼠标光标切换（载荷 asset_uuid；空串 = 没有选中项）。 数据面变化（刷新完成；主 presenter 据此联动其它 presenter）。 面向用户的成功提示（窗口 toast）。 面向用户的错误提示（窗口 toast）；主 presenter 会自动接线。 内容网格的绘制委托：软删 → 渐变压暗 + 居中倒计时；收藏 → 左下角爱心。 ``QListView`` 的默认委托只画图标和文字，角标必须由这里装。 内边距 / 圆角都交给样式表（``radius=0`` 保持格子铺满可见区域）。 主题信号（用于重新装收藏角标图标）；没有主 presenter 时为 ``None``。 本页的可见性口径：回收站页放行&quot;删除&quot;，其余走默认（什么都藏）。 与 ``ViewService`` / ``ThumbnailService`` 同一个对象，不另立布尔。</extracomment>
         <translation>「ゴミ箱」はアルバムではないため、アセットを移動・削除できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="633"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="731"/>
         <source>Move to album</source>
         <translation>アルバムに移動</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="634"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="732"/>
         <source>Add to album</source>
         <translation>アルバムに追加</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="639"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="742"/>
+        <source>Also add to album</source>
+        <translation>アルバムにも追加</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/content_presenter.py" line="746"/>
         <source>Remove from this album</source>
         <translation>このアルバムから削除</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="649"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="762"/>
         <source>(no other album yet)</source>
         <translation>（他のアルバムはまだありません）</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="657"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="778"/>
+        <source>New album and add into it…</source>
+        <translation>新しいアルバムを作って追加…</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/content_presenter.py" line="783"/>
         <source>New album and move into it…</source>
         <translation>新規アルバムを作成して移動…</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="709"/>
-        <location filename="../../ui/presenter/content_presenter.py" line="755"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="835"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="881"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="906"/>
         <source>The file service is unavailable</source>
         <translation>ファイルサービスを利用できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="722"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="848"/>
         <source>Album actions are unavailable in the trash view</source>
         <translation>ゴミ箱の表示ではアルバム操作を利用できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="737"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="863"/>
         <source>The asset is not in the current album; nothing was moved</source>
         <translation>アセットは現在のアルバムにないため、何も移動されませんでした。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="738"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="864"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="920"/>
         <source>Could not add to the album</source>
         <translation>アルバムに追加できませんでした。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="744"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="870"/>
         <source>Moved to “{album}”</source>
         <translation>「{album}」に移動しました。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="745"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="871"/>
         <source>Moved</source>
         <translation>移動しました。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="748"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="874"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="925"/>
         <source>Added to “{album}”</source>
         <translation>「{album}」に追加しました。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="749"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="875"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="926"/>
         <source>Added</source>
         <translation>追加しました。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="766"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="892"/>
         <source>The asset is not in the current album</source>
         <translation>アセットは現在のアルバムにありません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="769"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="895"/>
         <source>Removed from this album</source>
         <translation>このアルバムから削除しました。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="775"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="928"/>
+        <source>It is already in this album</source>
+        <translation>すでにこのアルバムに入っています</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/content_presenter.py" line="948"/>
         <source>The album service is unavailable</source>
         <translation>アルバムサービスを利用できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="791"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="963"/>
         <source>New album</source>
         <translation>新規アルバム</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/content_presenter.py" line="792"/>
+        <location filename="../../ui/presenter/content_presenter.py" line="964"/>
         <source>Album title:</source>
         <translation>アルバムタイトル：</translation>
     </message>
@@ -189,48 +209,48 @@
 <context>
     <name>Detail</name>
     <message>
-        <location filename="../../ui/window/detail.py" line="1384"/>
-        <source>Album: {name} — press a to move</source>
-        <extracomment>界面层的日志。默认**不出声**（``log_config.ini`` 里 ``albuswall.ui`` 跟着 root 的 WARNING 走）；排查「按键为什么没反应」时把 ``[log] level`` 设成 ``TRACE`` 就能看到这一页逐键的决策过程。 底部导航缩略图的边长（与网格间距一起决定导航条高度）。 导航条承载 chip 标识的 role。 单一来源在 ``albuswall.ui.model.roles.NavigationRole``，这里只是别名。 信息面板模型里「显示名 / 显示值」两个 role（整理态速览用）。 单一来源在 ``albuswall.ui.model.roles.MetadataRole``，这里只是别名。 整理态速览最多取几行（一行放不下更多，多了反而看不出重点）。 详情页键层的**默认**键位：动作标识 → 键位文本（PortableText，可多个）。 动作名就是配置项名（``[detail]`` 段，见 :data:`albuswall.configue.bootstrap.DETAIL_KEY_DEFAULTS`），外部可以用 :meth:`Detail.set_key_bindings` 整表替换 —— 视图只认「动作 → 一组键」， 具体键是什么由配置说了算。 三条约定： * 翻页键（``previous`` / ``next`` / ``first`` / ``last``）归控件层（见 :mod:`albuswall.ui.keymap.qt_binder` 第 4 条：方向键 / Home / End / PgUp / PgDn / Esc 永不进全局键位表）； * ``g`` 与 ``G`` 是同一颗键的两种按法（``G`` 键不带 Shift = 小写 g），所以 默认值里分别写成 ``G`` 与 ``Shift+G``； * 带 ``Ctrl`` / ``Alt`` / ``Meta`` 的键**不属于**这一层（它们归快捷键系统）， 配了也会被跳过并记一条 warning。 编辑态的字母键 → :data:`~albuswall.ui.window.detail_status_bar.EDIT_ACTIONS` 里的动作标识（``cancel`` 由 ``Esc`` 承担，这里不重复）。 翻页动作：这几个走「翻一张」而不是「发一个命令」。 内置键层认得的全部动作（``[detail]`` 段的合法键名）。 匹配时只看 Shift：Ctrl / Alt / Meta 的组合在 :meth:`Detail._handle_key` 开头就放行给快捷键系统了。 键位文本 → ``(键码, 是否带 Shift)``；解析不了 / 多步和弦 / 带 Ctrl 等 → ``None``。 导航键生效时忽略的修饰键：带了它们就是「别人的键」（快捷键 / 系统手势）。 注意 ``_key_code`` 里已经拒掉了这类绑定，这条是给**运行时按键**兜底的。 相册选择浮层要弹出了（外部在这时推进相册列表，见 set_album_choices）。 要把当前资产挪到某个相册（载荷：目标相册标识）。 状态变了（载荷：``&quot;browse&quot;`` / ``&quot;edit&quot;`` / ``&quot;organize&quot;``）。 编辑态占位按钮被点（载荷：动作标识，见 ``EDIT_ACTIONS``）。 导航位置变了（载荷：``(当前行, 总数)``，行号为 0 基、``-1`` = 未知）。 vim 键层：``(键码, 是否 Shift) → 动作``。先装内置默认，外部 （presenter 读 ``[detail]``）可以在 :meth:`set_key_bindings` 里整表替换。 原样的键位文本（``key_bindings()`` 读它，不做反推，保证写回一致）</extracomment>
-        <translation>アルバム：{name} — a で移動</translation>
+        <location filename="../../ui/window/detail.py" line="1395"/>
+        <source>Albums: {name} — press a to change</source>
+        <extracomment>界面层的日志。默认**不出声**（``log_config.ini`` 里 ``albuswall.ui`` 跟着 root 的 WARNING 走）；排查「按键为什么没反应」时把 ``[log] level`` 设成 ``TRACE`` 就能看到这一页逐键的决策过程。 底部导航缩略图的边长（与网格间距一起决定导航条高度）。 导航条承载 chip 标识的 role。 单一来源在 ``albuswall.ui.model.roles.NavigationRole``，这里只是别名。 信息面板模型里「显示名 / 显示值」两个 role（整理态速览用）。 单一来源在 ``albuswall.ui.model.roles.MetadataRole``，这里只是别名。 整理态速览最多取几行（一行放不下更多，多了反而看不出重点）。 详情页键层的**默认**键位：动作标识 → 键位文本（PortableText，可多个）。 动作名就是配置项名（``[detail]`` 段，见 :data:`albuswall.configue.bootstrap.DETAIL_KEY_DEFAULTS`），外部可以用 :meth:`Detail.set_key_bindings` 整表替换 —— 视图只认「动作 → 一组键」， 具体键是什么由配置说了算。 三条约定： * 翻页键（``previous`` / ``next`` / ``first`` / ``last``）归控件层（见 :mod:`albuswall.ui.keymap.qt_binder` 第 4 条：方向键 / Home / End / PgUp / PgDn / Esc 永不进全局键位表）； * ``g`` 与 ``G`` 是同一颗键的两种按法（``G`` 键不带 Shift = 小写 g），所以 默认值里分别写成 ``G`` 与 ``Shift+G``； * 带 ``Ctrl`` / ``Alt`` / ``Meta`` 的键**不属于**这一层（它们归快捷键系统）， 配了也会被跳过并记一条 warning。 编辑态的字母键 → :data:`~albuswall.ui.window.detail_status_bar.EDIT_ACTIONS` 里的动作标识（``cancel`` 由 ``Esc`` 承担，这里不重复）。 翻页动作：这几个走「翻一张」而不是「发一个命令」。 内置键层认得的全部动作（``[detail]`` 段的合法键名）。 匹配时只看 Shift：Ctrl / Alt / Meta 的组合在 :meth:`Detail._handle_key` 开头就放行给快捷键系统了。 键位文本 → ``(键码, 是否带 Shift)``；解析不了 / 多步和弦 / 带 Ctrl 等 → ``None``。 导航键生效时忽略的修饰键：带了它们就是「别人的键」（快捷键 / 系统手势）。 注意 ``_key_code`` 里已经拒掉了这类绑定，这条是给**运行时按键**兜底的。 相册选择浮层要弹出了（外部在这时推进相册列表，见 set_album_choices）。 要把当前资产的相册归属改成这一组（载荷：``list[str]``，勾中的全部标识）。 空列表 = 从所有相册里移出；差量由 presenter 算，视图只报&quot;想要的结果&quot;。 状态变了（载荷：``&quot;browse&quot;`` / ``&quot;edit&quot;`` / ``&quot;organize&quot;``）。 编辑态占位按钮被点（载荷：动作标识，见 ``EDIT_ACTIONS``）。 导航位置变了（载荷：``(当前行, 总数)``，行号为 0 基、``-1`` = 未知）。 vim 键层：``(键码, 是否 Shift) → 动作``。先装内置默认，外部 （presenter 读 ``[detail]``）可以在 :meth:`set_key_bindings` 里整表替换。 原样的键位文本（``key_bindings()`` 读它，不做反推，保证写回一致）</extracomment>
+        <translation>アルバム：{name} — a で変更</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1427"/>
+        <location filename="../../ui/window/detail.py" line="1446"/>
         <source>Album</source>
         <translation>アルバム</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1438"/>
+        <location filename="../../ui/window/detail.py" line="1460"/>
         <source>Restore</source>
         <translation>復元</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1438"/>
+        <location filename="../../ui/window/detail.py" line="1460"/>
         <source>Move to Trash</source>
         <translation>ゴミ箱に移動</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1457"/>
+        <location filename="../../ui/window/detail.py" line="1479"/>
         <source>Select</source>
         <translation>選択</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1459"/>
+        <location filename="../../ui/window/detail.py" line="1481"/>
         <source>Favorite</source>
         <translation>お気に入り</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1460"/>
+        <location filename="../../ui/window/detail.py" line="1482"/>
         <source>Info</source>
         <translation>情報</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1461"/>
+        <location filename="../../ui/window/detail.py" line="1483"/>
         <source>Edit</source>
         <translation>編集</translation>
     </message>
     <message>
-        <location filename="../../ui/window/detail.py" line="1570"/>
+        <location filename="../../ui/window/detail.py" line="1592"/>
         <source>Space to exit · Enter for details</source>
         <translation>Space で終了 · Enter で詳細</translation>
     </message>
@@ -329,6 +349,20 @@
     </message>
 </context>
 <context>
+    <name>ImportRuleListModel</name>
+    <message>
+        <location filename="../../ui/model/import_rules.py" line="160"/>
+        <source>invalid rule</source>
+        <extracomment>这一行对应的**原始规则 dict**（可写回、可复制）。 从 ``UserRole + 20`` 起：``UserRole`` / ``+1`` 已被委托占用（见 spec.py）， 设置页另外用到 ``+10``～``+12`` —— 换一个区段避免&quot;两条 role 撞号&quot;这种 只在某一行才炸的事故。 左侧条件占几列（12 栅格的前半）。 规则名（``name``；没写时为空串）。 命中条件的一段话（``dirs: walls · suffix: .png``；不限制时 ``*``）。 命中后做什么的一段话（``set city=Shanghai · album W · tags a/b``）。 原始规则 dict（写回 / 复制用）。 导入链路能不能理解这条规则（``False`` 时那一行按&quot;读不懂&quot;显示）。 ``dict -&gt; 一行文字``；presenter 通过 :meth:`ImportRuleListModel.set_format_rule` 注入（默认见 :func:`plain_rule_row`）。 ``dict -&gt; ImportRuleRow``（默认 :func:`plain_rule_row`）。 与 ``_rules`` 一一对应的渲染快照；一次性算好，``paint`` 不再重复解析。</extracomment>
+        <translation>不正なルール</translation>
+    </message>
+    <message>
+        <location filename="../../ui/model/import_rules.py" line="164"/>
+        <source>no action</source>
+        <translation>処理なし</translation>
+    </message>
+</context>
+<context>
     <name>InformationPanel</name>
     <message>
         <location filename="../../ui/window/panel.py" line="135"/>
@@ -340,12 +374,12 @@
 <context>
     <name>IngestSource</name>
     <message>
-        <location filename="../../ui/window/source/core.py" line="209"/>
+        <location filename="../../ui/window/source/core.py" line="210"/>
         <source>Apply</source>
         <translation>適用</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/core.py" line="210"/>
+        <location filename="../../ui/window/source/core.py" line="211"/>
         <source>Add</source>
         <translation>追加</translation>
     </message>
@@ -353,150 +387,280 @@
 <context>
     <name>IngestSourceDetailWidget</name>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="422"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="887"/>
         <source>Meta info</source>
+        <extracomment>后缀下拉的默认候选（常见图片 / 视频）；下拉可编辑，手写的后缀照样能用。 字段名 → 类型说明（presenter 给，用来做 tooltip / 空值提示）。 用户打开「设备接入」分组 → 请求设备候选列表（由 presenter 提供并回填）。 视图自己不探测系统：``lsblk`` / ``diskutil`` 是基础设施的事。 回填表单时抑制&quot;控件变了 → 写回规则&quot;（见 ``_load_rule_into_controls``）。</extracomment>
         <translation>メタ情報</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="423"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="888"/>
         <source>Title</source>
         <translation>タイトル</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="424"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="889"/>
         <source>New ingest source</source>
         <translation>新規取り込み元</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="425"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="890"/>
         <source>Description</source>
         <translation>説明</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="426"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="891"/>
         <source>Example</source>
         <translation>例</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="427"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="892"/>
         <source>Tags:</source>
         <translation>タグ：</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="428"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="893"/>
         <source>Tag 1</source>
         <translation>タグ1</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="429"/>
-        <location filename="../../ui/window/source/detail_widget.py" line="436"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="894"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="901"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="921"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="948"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="950"/>
         <source>Add</source>
         <translation>追加</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="432"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="897"/>
         <source>Ingest Source</source>
         <translation>取り込み元</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="433"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="898"/>
         <source>Browse</source>
         <translation>参照</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="434"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="899"/>
         <source>Source path (library path)</source>
         <translation>ソースパス（ライブラリパス）</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="435"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="900"/>
         <source>File type(s)</source>
         <translation>ファイル種別</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="438"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="903"/>
         <source>File type verification method</source>
         <translation>ファイル種別の検証方法</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="439"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="904"/>
         <source>Suffix check</source>
         <translation>拡張子チェック</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="441"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="906"/>
         <source>Magic number check</source>
         <translation>マジックナンバーチェック</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="443"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="908"/>
         <source>Subfolder recursion</source>
         <translation>サブフォルダの再帰</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="445"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="910"/>
         <source>Subfolder recursion depth</source>
         <translation>サブフォルダの再帰深度</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="446"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="911"/>
         <source>No limit</source>
         <translation>制限なし</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="449"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="914"/>
+        <source>Import rules</source>
+        <translation>取り込みルール</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="916"/>
+        <source>Applied before an asset is written. Each row is one rule: the left half is when it matches (parent dirs relative to the source path / logical name without suffix / suffixes), the right half is what it does (rewrite fields, add to albums, attach tags). Edit the selected rule as JSON below.</source>
+        <translation>アセットを書き込む前に適用されます。各行が 1 つのルールです: 左半分が一致条件（ソースパス基準の親ディレクトリ / 拡張子を除いた論理名 / 拡張子）、右半分が一致したときの動作（フィールドの書き換え、アルバムへの追加、タグ付け）。選択中のルールは下の JSON で編集します。</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="922"/>
+        <source>Remove</source>
+        <translation>削除</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="923"/>
+        <source>Up</source>
+        <translation>上へ</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="924"/>
+        <source>Down</source>
+        <translation>下へ</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="1078"/>
+        <source>Invalid rule:</source>
+        <translation>ルールが不正です:</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="955"/>
         <source>Triggers</source>
         <translation>トリガー</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="450"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="927"/>
+        <source>optional label</source>
+        <translation>任意（ログ用）</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="929"/>
+        <source>walls, hyprland/*</source>
+        <translation>walls, hyprland/*</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="931"/>
+        <source>catppuccin-*, screenshot.*</source>
+        <translation>catppuccin-*, screenshot.*</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="932"/>
+        <source>Suffixes</source>
+        <translation>拡張子</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="933"/>
+        <source>Add to albums</source>
+        <translation>アルバムに追加</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="934"/>
+        <source>Attach tags</source>
+        <translation>タグを付ける</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="935"/>
+        <source>Rewrite fields</source>
+        <translation>フィールドを書き換え</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="937"/>
+        <source>Name</source>
+        <translation>名前</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="938"/>
+        <source>Parent dirs</source>
+        <translation>親ディレクトリ</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="939"/>
+        <source>Logical names</source>
+        <translation>論理名</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="943"/>
+        <source>any suffix</source>
+        <translation>任意の拡張子</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="944"/>
+        <source>album title</source>
+        <translation>アルバム名</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="945"/>
+        <source>tag path</source>
+        <translation>タグパス</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="949"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="951"/>
+        <source>not set</source>
+        <translation>未設定</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="956"/>
         <source>Scheduled update</source>
         <translation>定時更新</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="451"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="957"/>
         <source>Mode</source>
         <translation>モード</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="453"/>
-        <location filename="../../ui/window/source/detail_widget.py" line="469"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="959"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="1248"/>
         <source>Scheduled time</source>
         <translation>指定時刻</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="455"/>
-        <location filename="../../ui/window/source/detail_widget.py" line="469"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="961"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="1248"/>
         <source>Interval time</source>
         <translation>指定間隔</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="456"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="962"/>
         <source>e.g., 30m or 1h</source>
         <translation>例：30m または 1h</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="459"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="965"/>
         <source>Device insertion trigger</source>
         <translation>デバイス挿入トリガー</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="460"/>
-        <source>Target</source>
-        <translation>ターゲット</translation>
+        <location filename="../../ui/window/source/detail_widget.py" line="966"/>
+        <source>Device</source>
+        <translation>デバイス</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="462"/>
-        <source>Auto-mount (Linux only, requires permissions)</source>
-        <translation>自動マウント（Linux のみ・要権限）</translation>
+        <location filename="../../ui/window/source/detail_widget.py" line="968"/>
+        <source>UUID=… or /dev/sda1</source>
+        <translation>UUID=… または /dev/sda1</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="463"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="970"/>
+        <source>Auto-mount when the device is attached (asks for permission)</source>
+        <translation>デバイス接続時に自動マウント（権限の確認あり）</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="972"/>
         <source>Mount point</source>
         <translation>マウントポイント</translation>
     </message>
     <message>
-        <location filename="../../ui/window/source/detail_widget.py" line="540"/>
+        <location filename="../../ui/window/source/detail_widget.py" line="975"/>
+        <source>File system</source>
+        <translation>ファイルシステム</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="977"/>
+        <source>auto</source>
+        <translation>自動</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="978"/>
+        <source>Mount options</source>
+        <translation>マウントオプション</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="1090"/>
+        <source>Rules: {count}</source>
+        <translation>ルール: {count} 件</translation>
+    </message>
+    <message>
+        <location filename="../../ui/window/source/detail_widget.py" line="1376"/>
         <source>Select source directory</source>
         <translation>ソースディレクトリを選択</translation>
     </message>
@@ -567,43 +731,43 @@
 <context>
     <name>SettingView</name>
     <message>
-        <location filename="../../ui/setting/view.py" line="580"/>
+        <location filename="../../ui/setting/view.py" line="584"/>
         <source>Search settings…</source>
         <extracomment>用户点页头的 ⟳：请求 presenter 重新读一遍配置。 某个设置项被改成了新值：``(点号名, 新值)``。 视图只发意图；写回（校验 → 落盘 → 运行期生效）在 :class:`~albuswall.ui.presenter.settings_presenter.SettingsPresenter`。 一行被右键：带上那一行的 :class:`~albuswall.ui.setting.entries.SettingEntry`。 点在空白处（没有行）时带 ``None`` —— 菜单由 presenter 决定要不要弹。 页头概览（``11 sections · 91 settings``）变了：标题栏拿它当副标题。 页名与计数**不画在页面里**：四个浮层页的&quot;页名&quot;都在标题栏（相册页由 ``AlbumPresenter._apply_chrome`` 写，详情页干脆没有页名）。设置页照同一条 约定走，视图只把算好的文字说出去，写标题栏是 presenter 的事。 请求撤销 / 重做上一次改动（页面层 ``settings.undo`` / ``settings.redo`` 两个动作转来这里，见 ``SettingsPage.request_undo``）。 视图**不认识历史**：这一步能不能撤、要重放什么，全在 presenter 手里的 ``SettingHistory``（视图只把&quot;用户按了 U&quot;说出去）。 单条设置的例外（默认空表 = 全部照类型判断；由 :meth:`set_row_overrides` 注入）。 例外行里那些**视图自己造的**真控件：``点号名 -&gt; 控件``。 按名字缓存，模型重建（行号全变）时只是换个位置，不重造。</extracomment>
         <translation>設定を検索…</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="581"/>
+        <location filename="../../ui/setting/view.py" line="585"/>
         <source>Read the settings again</source>
         <translation>設定を再読み込み</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="583"/>
+        <location filename="../../ui/setting/view.py" line="587"/>
         <source>Type to filter · Enter jumps to the first match</source>
         <translation>入力で絞り込み · Enter で最初の一致へ移動</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="598"/>
+        <location filename="../../ui/setting/view.py" line="602"/>
         <source>{sections} sections · {settings} settings</source>
         <translation>{sections} セクション · {settings} 件の設定</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="605"/>
+        <location filename="../../ui/setting/view.py" line="609"/>
         <source>No settings to show</source>
         <translation>表示できる設定がありません</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="608"/>
+        <location filename="../../ui/setting/view.py" line="612"/>
         <source>{count} settings</source>
         <translation>{count} 件の設定</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="610"/>
+        <location filename="../../ui/setting/view.py" line="614"/>
         <source>No match</source>
         <translation>一致なし</translation>
     </message>
     <message>
-        <location filename="../../ui/setting/view.py" line="613"/>
+        <location filename="../../ui/setting/view.py" line="617"/>
         <source>{shown}/{total} matched</source>
         <translation>{shown}/{total} 件一致</translation>
     </message>
@@ -611,130 +775,130 @@
 <context>
     <name>SettingsPresenter</name>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="294"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="320"/>
         <source>Settings</source>
         <extracomment>容器键：快捷键注册表（``registry_shortcut_registry`` 写入）。 ``[shortcuts]`` 在表单里的段名（与 ``entries.SECTION_TITLES`` 的那一条同名）。 全局命令行的点号名前缀：``shortcuts.app.quit``。 命令路径本身带点（``app.quit``），所以名字里只有一个&quot;段 + 命令&quot;的分界： 前缀之外的部分原样就是命令（反过来拆不开，命令里也可能有别的点）。 全局键位所属的文件名（表单右端那句注解读它）。 写完要**立刻重读键位**的段（详情页的两套 ``QShortcut`` / 页面键层）。 面向用户的错误（主 presenter 统一转成窗口 toast）。 撤销 / 重做栈（纯数据；怎么重放是本类的事，见模块文档）。 上一次读盘的行快照（``点号名 -&gt; SettingEntry``）：撤销要&quot;改之前是什么&quot;， 而那个值只在上一次读盘的结果里。</extracomment>
         <translation>設定</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="345"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="666"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="371"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="692"/>
         <source>Cannot save %s: no main presenter</source>
         <translation>%s を保存できません：メインプレゼンターがありません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="351"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="399"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="409"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="457"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="672"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="782"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="377"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="425"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="435"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="483"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="698"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="808"/>
         <source>Cannot save %s: %s</source>
         <translation>%s を保存できません：%s</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="393"/>
-        <location filename="../../ui/presenter/settings_presenter.py" line="444"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="419"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="470"/>
         <source>Cannot save %s: no shortcut registry</source>
         <translation>%s を保存できません：ショートカットのレジストリがありません</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="448"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="474"/>
         <source>Cannot save %s: no such shortcut</source>
         <translation>%s を保存できません：そのショートカットはありません</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="507"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="533"/>
         <source>Undo</source>
         <translation>元に戻す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="510"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="536"/>
         <source>Step back one change</source>
         <translation>直前の変更を戻す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="513"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="539"/>
         <source>Redo</source>
         <translation>やり直す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="516"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="542"/>
         <source>Step forward one change again</source>
         <translation>戻した変更をやり直す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="520"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="546"/>
         <source>Reload</source>
         <translation>再読み込み</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="522"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="548"/>
         <source>Read the settings again</source>
         <translation>設定を再読み込み</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="547"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="573"/>
         <source>Undo this row</source>
         <translation>この行を元に戻す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="551"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="577"/>
         <source>Take back the most recent change to this setting</source>
         <translation>この設定の直前の変更を戻す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="559"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="585"/>
         <source>This setting declares no default</source>
         <translation>この設定には既定値がありません</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="565"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="591"/>
         <source>Restore the default keys</source>
         <translation>既定のキーに戻す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="569"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="595"/>
         <source>Drop this command&apos;s user override: the default table or the slot&apos;s own keys take over again</source>
         <translation>このコマンドのユーザー上書きを削除します：既定表かスロット自身のキーが再び使われます</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="577"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="603"/>
         <source>Set as default</source>
         <translation>既定値に設定</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="581"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="607"/>
         <source>Remove the line from the file: no configuration means the declared default</source>
         <translation>ファイルからその行を削除します。設定がなければ宣言された既定値になります。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="586"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="612"/>
         <source>Reset to the default value</source>
         <translation>既定値に戻す</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="590"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="616"/>
         <source>Write the declared default as this row&apos;s value (the row stays an ordinary setting)</source>
         <translation>宣言された既定値をこの行の値として書き込みます（行は通常の設定のままです）。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="612"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="638"/>
         <source>Clear all keys</source>
         <translation>すべてのキーを消去</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="615"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="641"/>
         <source>Unbind this row (write [] ): the key cells can only record a new key over an old one</source>
         <translation>この行のバインドを解除します：キー欄は新しいキーを録り直すことしかできないため、キーを減らすときは消去してから録り直します</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="783"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="809"/>
         <source>Cannot save %s</source>
         <translation>%s を保存できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/settings_presenter.py" line="808"/>
+        <location filename="../../ui/presenter/settings_presenter.py" line="834"/>
         <source>Cannot read the settings: %s</source>
         <translation>設定を読み込めません：%s</translation>
     </message>
@@ -742,43 +906,63 @@
 <context>
     <name>SourcePresenter</name>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="156"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="253"/>
+        <source>Scan failed for “{source}”: {error}</source>
+        <extracomment>新建草稿行的哨兵 id（不落库；提交后才变成真实 id）。 源列表发生变化（本地写成功 / 服务广播）。 面向用户的错误（窗口 toast）。 面向用户的提示（窗口 toast）：扫描结果这类&quot;发生了什么&quot;的事实。 当前选中项最后一次所在的**行号**。模型重建（``set_entries`` 会 reset）后 Qt 会丢掉光标，这个行号是&quot;相邻项补选&quot;的唯一依据。 用户刚写过的那条源：只把**它的**扫描结果说给用户听。 定时源的周期扫描、开机对账的首轮扫描都不打扰（见 :meth:`_on_scan_finished`）。</extracomment>
+        <translation>“{source}” のスキャンに失敗しました: {error}</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/source_presenter.py" line="258"/>
+        <source>“{source}” was removed or disabled; scan skipped</source>
+        <translation>“{source}” は削除または無効化されたため、スキャンをスキップしました</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/source_presenter.py" line="264"/>
+        <source>Scanning “{source}”: {count} new file(s)</source>
+        <translation>“{source}” をスキャン中: 新規 {count} 件</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/source_presenter.py" line="268"/>
+        <source>Scan finished: no new files in “{source}” ({count} scanned; check the path and file types)</source>
+        <translation>スキャン完了: “{source}” に新しいファイルはありません（{count} 件をスキャン済み。パスとファイル形式を確認してください）</translation>
+    </message>
+    <message>
+        <location filename="../../ui/presenter/source_presenter.py" line="292"/>
         <source>Untitled ingest source</source>
-        <extracomment>新建草稿行的哨兵 id（不落库；提交后才变成真实 id）。 源列表发生变化（成功写入后）。 面向用户的错误（窗口 toast）。 后端线程 → 主线程的刷新桥（``QueuedConnection``，槽里才碰 UI）。</extracomment>
         <translation>無題の取り込み元</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="229"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="427"/>
         <source>The ingest source service is unavailable</source>
         <translation>取り込み元サービスを利用できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="306"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="524"/>
         <source>Enable</source>
         <translation>有効化</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="306"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="524"/>
         <source>Disable</source>
         <translation>無効化</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="312"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="530"/>
         <source>Restore</source>
         <translation>復元</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="313"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="531"/>
         <source>Confirm delete</source>
         <translation>削除を確定</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="325"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="543"/>
         <source>Delete</source>
         <translation>削除</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/source_presenter.py" line="344"/>
+        <location filename="../../ui/presenter/source_presenter.py" line="562"/>
         <source>A virtual root ingest source cannot be deleted</source>
         <translation>仮想ルートの取り込み元は削除できません。</translation>
     </message>
@@ -912,23 +1096,23 @@
 <context>
     <name>ViewerPresenter</name>
     <message>
-        <location filename="../../ui/presenter/viewer_presenter.py" line="723"/>
+        <location filename="../../ui/presenter/viewer_presenter.py" line="815"/>
         <source>The album service is unavailable</source>
         <extracomment>presenter 日志：``albuswall.ui.presenter``（跟着 ``albuswall.ui`` 一起 静音 / 打开）。``getLogger`` 给同一个实例挂上 ``trace()``。 导航条缩略图的解码边长（与 ``Detail`` 的 THUMB_SIZE 一致）。 导航条缩略图规格。 ``[viewer]`` 段的默认值，按 ``{字段: 键位文本}`` 取。 与 :data:`albuswall.configue.bootstrap.VIEWER_KEY_DEFAULTS` 是**同一份**： 那边要在 ``load()`` 之前先把这些行声明出来（否则用户写进文件里的 ``[viewer]`` 行会被当成「未声明」跳过），这边是 owner 的再次声明。 字段名 → presenter 方法名：一份声明驱动一个动作。 键位是**配置值**（:data:`~albuswall.ui.keymap.KeyBinding`），不是 ``shortcuts.ini`` 里的槽：详情页的动作由这个 presenter 自己认领，读出来就是 ``SingleKey`` / ``Shortcut`` / ``KeyChord`` 之一，不用再解析一遍文本。 ``[detail]`` 段的默认值（与 :data:`DEFAULT_KEY_BINDINGS` 同一份内容）。 ``[detail]`` 的动作名（= 视图层认得的那一组）。 资产被写操作改过（载荷：uuid 字符串序列），内容网格据此刷新。 详情页当前展示的资产变了（载荷：asset_uuid）。打开 / 翻页都会发， 「跟随当前资产」的消费者（标签栏）据此刷新。 面向用户的错误 / 提示（窗口 toast）。 成功类提示（窗口 toast；主 presenter 统一把 ``error`` / ``notice`` 两类信号接到同一个吐司上）。 详情页被关闭。 详情页自己的键位（``[viewer]`` → ``QShortcut``），见 :meth:`reload_shortcuts`。</extracomment>
         <translation>アルバムサービスを利用できません。</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/viewer_presenter.py" line="740"/>
-        <source>Nothing was moved</source>
-        <translation>何も移動されませんでした。</translation>
+        <location filename="../../ui/presenter/viewer_presenter.py" line="846"/>
+        <source>Nothing was changed</source>
+        <translation>変更はありませんでした</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/viewer_presenter.py" line="744"/>
-        <source>Moved to another album</source>
-        <translation>別のアルバムに移動しました。</translation>
+        <location filename="../../ui/presenter/viewer_presenter.py" line="858"/>
+        <source>Albums updated</source>
+        <translation>アルバムを更新しました</translation>
     </message>
     <message>
-        <location filename="../../ui/presenter/viewer_presenter.py" line="1027"/>
+        <location filename="../../ui/presenter/viewer_presenter.py" line="1182"/>
         <source>This feature is not implemented yet</source>
         <translation>この機能はまだ実装されていません。</translation>
     </message>

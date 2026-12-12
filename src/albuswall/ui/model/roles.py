@@ -95,8 +95,9 @@ class ItemRole(IntEnum):
     Deleted = THUMBNAIL_ROLE_BAND + 7
     #: 资产数量（相册封面角标用）。
     AssetCount = THUMBNAIL_ROLE_BAND + 8
-    #: 行首图标（单行列表用；当前是 emoji 文本，将来可换 ``QIcon`` /
-    #: 资源路径，委托按「能转成 str 就画字」处理）。
+    #: 行首图标（单行列表用）：值通常是**图标文件路径**（主题解析出来的，
+    #: 见 ``AlbumPresenter.apply_theme``），委托认路径就画图；不是路径的值
+    #: 当文本画（emoji 也能用），空值表示这一行没有图标。
     Icon = THUMBNAIL_ROLE_BAND + 9
 
 

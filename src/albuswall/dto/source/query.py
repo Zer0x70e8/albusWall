@@ -27,8 +27,12 @@ from pathlib import Path
 from typing import Any, Dict, Final, List, Optional, Self
 
 from albuswall.common.enums import FileTypeCheckMode
-from albuswall.utils.path import is_valid_mount_point
-from albuswall.utils.decode_json import json_loads_dict, json_loads_list
+from albuswall.utils.path import is_valid_device, is_valid_mount_point
+from albuswall.utils.decode_json import (
+    json_loads_dict,
+    json_loads_dicts,
+    json_loads_list,
+)
 
 from albuswall.dto.trigger import TriggerConfig
 from albuswall.dto.utils import row_get, coerce_enum
@@ -69,11 +73,15 @@ class IngestSource:
 
     字段来源对应
     ------------
-    * ``target_path``  = 原 SyncCandidate.target / ViewDTO.target_path
-      （DB 列名 ``target_path``，此处统一采用 DB 命名）；
+    * ``device`` / ``mount_point`` / ``fs_type`` / ``mount_options``
+      = 设备源的四个配置字段（DB 列同名）。历史列 ``target_path`` 已彻底删除
+      （它同时被当成"设备"和"挂载目标目录"，是 device/mount_point 分家的起因）；
+      库里没有这一列，读路径也不做任何旧列兜底 —— 旧库由
+      ``Connector`` 的版本闸门直接拒绝，见 ``SchemaVersionError``。
     * ``title / description / tags / created_at / modified_at``
       = 原 ViewDTO 的展示字段；
-    * 语义方法（``is_void`` / ``get_allowed_extensions``）来自 SyncCandidate；
+    * 语义方法（``is_config_void`` / ``is_reachable`` / ``is_void`` /
+      ``get_allowed_extensions``）来自 SyncCandidate；
     * 展示方法（``display_name`` / ``is_manual``）来自 ViewDTO。
     """
 
@@ -82,20 +90,37 @@ class IngestSource:
 
     # ---- source 配置（同步逻辑需要）----
     source_path: str = ""
-    target_path: Optional[str] = None
+    #: 设备源的设备标识（``UUID=…`` / ``/dev/sda1`` / ``Z:`` / ``//server/share``）。
+    #: 非设备源为 ``None``。**这是设备身份的唯一事实来源**：``trigger_config``
+    #: 里的 ``device_trigger.target`` 只是读路径从本字段回填出来的运行时视图。
+    device: Optional[str] = None
+    #: 设备源在本机的挂载点（Linux/macOS 绝对目录，Windows 盘符）。
     mount_point: Optional[str] = None
+    #: 可选文件系统类型（``ntfs`` / ``ext4`` / …）；``None`` = 让系统探测。
+    fs_type: Optional[str] = None
+    #: 可选挂载参数（``uid=1000,gid=1000,utf8``）；``None`` = 平台默认。
+    mount_options: Optional[str] = None
+    #: 设备接入时是否自动挂载（设备触发的主要用途）。
     auto_mount: bool = False
     file_type_check: FileTypeCheckMode = FileTypeCheckMode.SUFFIX
     file_types: List[str] = field(default_factory=list)
+    #: 导入规则（存储形态：JSON 数组 → ``list[dict]``）。语义 / 匹配 / 动作
+    #: 的实现只有一个地方：``service/importer/rules.py``；本 DTO 只承载原始行，
+    #: 读路径解析失败降级为 ``[]``（脏数据不阻塞源读取）。
+    #: 空列表 = 该源在导入期不做任何处理（默认值，与 schema DEFAULT 一致）。
+    import_rules: List[Dict[str, Any]] = field(default_factory=list)
     subfolder_recursion: bool = False
     subfolder_recursion_depth: Optional[int] = None
     trigger_config: Optional[Dict[str, Any]] = None
 
     # ---- 用户显式禁用 ----
-    # 与 ``is_void`` 的"环境不成立"正交：
-    #   * disabled=True  → 用户主动禁用，语义上不可用；
-    #   * is_void()      → 目录不存在 / 挂载失效等环境原因，语义上不可用。
-    # 二者任一为真，SourceService 都会把该源从跟踪集里剔除。
+    # 与"环境不成立"正交：
+    #   * disabled=True        → 用户主动禁用，语义上不可用；
+    #   * is_config_void()     → 配置本身不成立（缺路径 / 缺设备 / 挂载点非法）；
+    #   * is_reachable()       → 环境原因（目录暂时不存在：设备没插 / 没挂载）。
+    # 三者任一为真，SourceService 都会把该源从跟踪集里剔除；区别在于
+    # **配置错误永远不会自己好**（需要用户改配置），环境问题会在设备插上
+    # / 挂载完成后自己变好 —— 状态层的挂载时机就建立在这个区分上。
     disabled: bool = False
 
     # 删除标记，会在之后后台清理而不是立即完成
@@ -122,8 +147,10 @@ class IngestSource:
             title=row_get(row, "title") or "",
             description=row_get(row, "description"),
             source_path=row_get(row, "source_path") or "",
-            target_path=row_get(row, "target_path"),
+            device=row_get(row, "device"),
             mount_point=row_get(row, "mount_point"),
+            fs_type=row_get(row, "fs_type"),
+            mount_options=row_get(row, "mount_options"),
             auto_mount=bool(row_get(row, "auto_mount", 0)),
             file_type_check=coerce_enum(
                 row_get(row, "file_type_check"),
@@ -131,6 +158,7 @@ class IngestSource:
                 FileTypeCheckMode.SUFFIX,
             ),
             file_types=json_loads_list(row_get(row, "file_types")),
+            import_rules=json_loads_dicts(row_get(row, "import_rules")),
             tags=json_loads_list(row_get(row, "tags")),
             subfolder_recursion=bool(row_get(row, "subfolder_recursion", 0)),
             subfolder_recursion_depth=row_get(row, "subfolder_recursion_depth"),
@@ -144,18 +172,23 @@ class IngestSource:
         )
 
     # ------------------------------------------------------------------ 语义
-    def is_void(self) -> bool:
-        """该源是否不可用（用户显式禁用 / 缺少必要信息 / 环境不成立）。
+    @property
+    def is_device_source(self) -> bool:
+        """这个源是否来自一个（可能还没插上的）外部设备。"""
+        return bool((self.device or "").strip())
 
-        ``disabled`` 排在最前：用户主动禁用的源，无论环境是否成立都视为
-        不可用，从跟踪集里剔除。
+    def is_config_void(self) -> bool:
+        """**配置层面**是否不成立（用户禁用 / 缺字段 / 挂载点非法）。
+
+        与 :meth:`is_reachable` 分开的动机：配置错误需要用户改配置，而
+        "目录还不存在"往往只是设备还没插上 —— 后者应该等设备触发回调后
+        再挂载重试，不能被判死。
+
+        ``disabled`` 排在最前：用户主动禁用的源，无论环境如何都不可用。
         """
         if self.disabled:
             return True
-        if self.target_path is not None and (
-                not self.source_path.strip()
-                or not Path(self.source_path).is_dir()
-        ):
+        if not (self.source_path or "").strip():
             return True
         if self.file_type_check is FileTypeCheckMode.NONE:
             # 排除哨兵：NONE 是 Python 侧哨兵（schema CHECK 只允许
@@ -164,14 +197,36 @@ class IngestSource:
             # （off / magic_lax 以及未来的成员）默认放行。
             # 见 common/CONVENTIONS.md · 5.1 · FileTypeCheckMode.NONE。
             return True
-        if (
-                self.auto_mount
-                and self.target_path is not None
-                and self.mount_point is not None
-                and not is_valid_mount_point(self.mount_point)
-        ):
+        if self.is_device_source:
+            # 设备源的三条硬性要求：设备标识形态合法、挂载点是合法挂载点。
+            # （auto_mount 为假时也会用到 mount_point：它是"设备挂在哪"的
+            # 唯一声明，UI 与状态层都靠它判断"要不要等挂载"。）
+            if not is_valid_device(self.device or ""):
+                return True
+            if not is_valid_mount_point(self.mount_point or ""):
+                return True
+        elif self.mount_point and not is_valid_mount_point(self.mount_point):
             return True
         return False
+
+    def is_reachable(self) -> bool:
+        """``source_path`` 现在是不是一个存在的目录（环境事实）。"""
+        text = (self.source_path or "").strip()
+        if not text:
+            return False
+        try:
+            return Path(text).is_dir()
+        except OSError:
+            return False
+
+    def is_void(self) -> bool:
+        """该源**现在**是否不可用（配置不成立或环境不成立）。
+
+        等价于 :meth:`is_config_void` ``or not`` :meth:`is_reachable`。
+        需要区分"该不该等设备"的调用方（状态层）请分别用这两个方法：
+        只有配置成立、仅缺环境时，挂载才可能把它救回来。
+        """
+        return self.is_config_void() or not self.is_reachable()
 
     def is_valid(self) -> bool:
         """``is_void()`` 的语义取反，便于调用侧阅读。"""
@@ -216,16 +271,6 @@ class IngestSource:
         """是否为虚拟根 / 手动导入源。"""
         return self.id == MANUAL_SOURCE_ID
 
-    # ------------------------------------------------------------------ 兼容
-    @property
-    def target(self) -> Optional[str]:
-        """``target_path`` 的只读兼容别名（deprecated）。
-
-        新代码请直接使用 ``target_path``。此别名保留的唯一目的，
-        是不破坏既有调用方（``service/source.py`` 里的 ``source.target``）。
-        """
-        return self.target_path
-
     # ------------------------------------------------------------------ 触发配置
     # noinspection broad-exception
     @cached_property
@@ -238,6 +283,10 @@ class IngestSource:
 
         解析失败**不抛异常**：单条脏数据不应阻塞源读取。严格语义请在
         repo 侧走 ``get_trigger_config``。
+
+        设备目标回填：``trigger_config`` 的存储形态**不**记录设备标识
+        （唯一事实来源是 ``device`` 列），因此这里在 ``device_trigger.target``
+        为空时用本行的 ``device`` 补上 —— 门面与设备触发器只认这个字段。
         """
         if self.trigger_config is None:
             return None
@@ -254,6 +303,9 @@ class IngestSource:
         except Exception:
             # TriggerConfig 可能是 frozen；忽略注入失败。
             pass
+        device_trigger = getattr(cfg, "device_trigger", None)
+        if device_trigger is not None and not device_trigger.target:
+            device_trigger.target = (self.device or "").strip() or None
         return cfg
 
 

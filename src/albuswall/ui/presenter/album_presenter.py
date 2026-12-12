@@ -13,14 +13,41 @@
 所以「切换相册」只有一条路径：:meth:`set_album`。它广播
 ``album_changed``，由主 presenter 把新相册转给内容网格 / 详情页。
 
-相册页的两个列表按 scope 分流：**回收站（虚拟 Trash 相册）放底部**
-（``trash_view``），其余相册（含虚拟 All）放顶部网格（``album_view``）。
+相册页的两个列表按 scope 分流：**库视图放底部**（``trash_view``），其余相册
+（含虚拟 All）放顶部网格（``album_view``）。
+
+"库视图"是**虚拟相册里去掉 All 的那几个**（见
+``common/constants/albums.py`` 的 ``LIBRARY_ALBUM_UUIDS``）：
+
+============  ===========  ==================================================
+scope         标题          内容
+============  ===========  ==================================================
+``deleted``   回收站        ``assets.is_deleted = 1``
+``offline``   未挂载        源此刻离线（拔盘 / 挂载失败 / 目录消失）
+``hidden``    被隐藏        用户主动隐藏（``assets.is_hidden = 1``）
+============  ===========  ==================================================
+
+底栏就放这三条，图标逐条给（:data:`LIBRARY_ICONS` 把 scope 映到**主题图标
+逻辑名**，路径经 :meth:`Theme.icon` 解析后写进 ``ItemRole.Icon``），标题走
+``i18n_keys`` 的 ``library.<scope>`` 纯 key 通道（源文是服务层给的英文）。
+主题里没有那三张图时 ``ItemRole.Icon`` 是空串，委托退回「什么都不画」
+（图标是装饰，缺了不该让行错位）；见 :meth:`apply_theme`。
 两份模型都用 :class:`~albuswall.ui.model.AlbumModel`，共用同一份封面缓存。
 
 封面是派生数据（虚拟相册取 scope 首项、物理相册取 ``cover_asset_id``
 或最新资产），资产集合一变就要重新解析 —— 见 :meth:`reload_covers`。
 解码走 :class:`~albuswall.ui.widgets.widget.image_loader.ImageLoader`（后台线程），
 路径解析留在主线程，回填按 uuid 对齐。
+
+刷新由服务的事实驱动
+====================
+
+``AlbumService.album_changed``（契约 ``cb(sender, *, album_uuid, kind)``）是
+相册列表的**唯一**外部变更源：界面里的新建 / 改名 / 删除，与命令层 / IPC 里
+的同一操作，都会沿这条信号走到 ``_on_backend_album_changed`` —— 它经
+:class:`~albuswall.ui.utils.signal_adapter.SignalAdapter`（``queued=True``）
+排队回主线程，再 ``refresh()`` 一次。旧实现只在自己的写方法里刷新，于是
+"命令行建了个相册，窗口里看不到"。
 """
 
 from __future__ import annotations
@@ -34,9 +61,10 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
 
 from albuswall.dto.album.command import AlbumCreate
-from albuswall.ui.model import AlbumModel, AlbumRole
+from albuswall.ui.model import AlbumEntry, AlbumModel, AlbumRole
 from albuswall.ui.window.settings import window_state
 
+from ..i18n_keys import translate
 from ..widgets import get_loader
 from .base import Presenter, register_presenter
 from .thumbnails import square_pixmap
@@ -54,8 +82,18 @@ logger = logging.getLogger(__package__)
 #: 封面缩略图的解码边长（短边），paint 时不再放大。
 COVER_EDGE = 512
 
-#: 回收站相册的行首图标（暂时用 emoji，将来换资源图只改这里）。
-TRASH_ALBUM_ICON = "🗑️"
+#: 库视图的行首图标：``scope → 主题图标逻辑名``（``[ui]`` / ``[files]`` 的键，
+#: 见 ``common/constants/ui.py`` 的 ``ICON_KEYS``）。逻辑名在这里只出现一次，
+#: 路径由 :meth:`AlbumPresenter.apply_theme` 从当前主题解析（用户主题覆盖
+#: 同名图时自动跟着换）。
+LIBRARY_ICONS: dict[str, str] = {
+    "deleted": "library_deleted",   # 回收站
+    "offline": "library_offline",   # 未挂载：源不在场 / 没挂上
+    "hidden": "library_hidden",     # 被隐藏：看得见但被用户收起来了
+}
+
+#: 兼容旧名（回收站图标）—— 外部若还引着它不会断。值现在是**图标逻辑名**。
+TRASH_ALBUM_ICON = LIBRARY_ICONS["deleted"]
 
 
 class AlbumPresenter(Presenter):
@@ -96,6 +134,9 @@ class AlbumPresenter(Presenter):
         self._cover_paths: dict[str, str | None] = {}
         self._cover_inflight: dict[str, str] = {}
         self._loader = get_loader()
+        # 库视图图标：scope → 图标文件的绝对路径（主题换了要重新解析）。
+        self._library_icon_paths: dict[str, str] = {}
+        self._theme_signal = None
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -114,6 +155,9 @@ class AlbumPresenter(Presenter):
         if self._loader is not None:
             self._loader.thumb_loaded.connect(self._on_cover_loaded)
 
+        # 图标先跟主题对齐，再刷列表：refresh() 会把 ItemRole.Icon 写进去。
+        self._wire_theme()
+        self._bind_backend()
         self.refresh()
         # 恢复上次退出时的相册（``refresh`` 已经选好默认相册，这里再覆盖）。
         self.restore_state()
@@ -124,6 +168,57 @@ class AlbumPresenter(Presenter):
                 self._loader.thumb_loaded.disconnect(self._on_cover_loaded)
             except (RuntimeError, TypeError):
                 pass
+        signal = self._theme_signal
+        self._theme_signal = None
+        if signal is not None:
+            try:
+                signal.disconnect(self.apply_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+    # ------------------------------------------------------------------ #
+    # 服务信号（UI 状态同步）
+    # ------------------------------------------------------------------ #
+    def _bind_backend(self) -> None:
+        """订阅 ``AlbumService.album_changed``（缺服务时静默降级）。
+
+        ``queued=True``：相册写虽然目前总在主线程，但队列跳一次能让
+        「一次写操作引发的多次信号」合并成下一轮事件循环里的一次刷新，
+        也顺手挡住将来把写入口挪进工作线程的情况。
+        """
+        self.subscribe(
+            self._album_service, "album_changed",
+            self._on_backend_album_changed, queued=True)
+
+    def _on_backend_album_changed(self, **kwargs: Any) -> None:
+        """服务说相册变了（主线程排队执行）：列表 / 当前相册 / 封面刷一次。
+
+        * ``album_uuid`` 是变动的相册（``reordered`` 时为空串）；
+        * ``kind`` ∈ ``created`` / ``updated`` / ``deleted`` / ``restored`` /
+          ``reordered``。
+
+        按 kind 分两档，差别只在**要不要广播 ``album_changed``**：
+
+        * ``updated``（改名 / 换封面 / 换描述）—— 只有相册自己的展示字段变了，
+          资产集合没动：刷新列表与标题栏即可。走 ``refresh()`` 会顺带广播
+          ``album_changed``，而内容网格把它理解成"换相册"（会清掉标签过滤、
+          重拉列表）—— 改个相册名不该有这种副作用；
+        * 其余（新建 / 删除 / 恢复 / 重排）—— 列表本身或可见性变了：走
+          ``refresh()``，它自己会处理"当前相册还在不在"（不在了就回退到默认
+          相册），与用户手动删除相册后的表现一致。
+        """
+        kind = str(kwargs.get("kind") or "")
+        logger.debug(
+            "album presenter: backend change uuid=%s kind=%s",
+            kwargs.get("album_uuid"), kind)
+        if kind == "updated":
+            self._populate_list()
+            self._apply_chrome(self._current)
+            self._sync_selection(self._current)
+            self.album_list_changed.emit()
+            return
+        self.refresh()
+        self.album_list_changed.emit()
 
     def retranslate(self) -> None:
         """语言切换：相册列表的封面 / 标题都要重刷（默认标题是译文）。"""
@@ -139,7 +234,16 @@ class AlbumPresenter(Presenter):
 
     @property
     def trash_model(self) -> AlbumModel:
-        """底部回收站的模型（只含虚拟 Trash 相册）。"""
+        """底栏模型：库视图（回收站 / 未挂载 / 被隐藏）。
+
+        名字沿用 ``trash_model``（页面控件就叫 ``trash_view``），内容早就不止
+        回收站了 —— 见模块 docstring 的表格。
+        """
+        return self._trash_model
+
+    @property
+    def library_model(self) -> AlbumModel:
+        """``trash_model`` 的别名（按语义取名，新代码用这个）。"""
         return self._trash_model
 
     @property
@@ -231,10 +335,12 @@ class AlbumPresenter(Presenter):
         self.album_changed.emit(album)
 
     def _populate_list(self) -> None:
-        """拉相册 uuid 列表 → 按 scope 分流成「相册」与「回收站」两组。
+        """拉相册 uuid 列表 → 按 scope 分流成「相册」与「库视图」两组。
 
-        回收站是虚拟 Trash 相册（``scope == deleted``），固定放底部；
-        其余（含虚拟 All）放顶部网格。封面在两类之间共用一份缓存。
+        判定口径是 **scope**：``None``（物理相册）与 ``active``（虚拟 All）
+        进顶部网格；其余 scope（``deleted`` / ``offline`` / ``hidden``）进
+        底栏。这样加库视图不需要改这里 —— 服务层多一个虚拟相册就多一行。
+        封面在两类之间共用一份缓存。
         """
         if self._view_service is None:
             logger.warning("album presenter: view_service unavailable")
@@ -246,26 +352,27 @@ class AlbumPresenter(Presenter):
             return
 
         albums: list[Any] = []
-        trash: list[Any] = []
+        library: list[Any] = []
         for album_uuid in uuids:
             album = self._get_album(album_uuid)
             if album is None:
                 continue
-            if self._scope_of(album_uuid) == "deleted":
-                trash.append(album)
-            else:
+            scope = self._scope_of(album_uuid)
+            if scope is None or scope == "active":
                 albums.append(album)
+            else:
+                library.append(album)
 
         self._cover_paths.clear()
         self._cover_inflight.clear()
-        self._model.set_albums(albums)
-        # 回收站是单行列表（左图标 / 弹簧 / 右名称）：图标由这里统一下发，
-        # 名称仍取相册 DTO 的 title。
-        self._trash_model.set_albums(trash, icon=TRASH_ALBUM_ICON)
+        self._model.set_albums([self._display_entry(a) for a in albums])
+        # 底栏是单行列表（左图标 / 弹簧 / 右名称）：图标逐条给。
+        self._trash_model.set_albums(
+            [self._display_entry(a) for a in library])
         self.reload_covers()
         logger.debug(
-            "album presenter: %d albums + %d trash loaded",
-            len(albums), len(trash))
+            "album presenter: %d albums + %d library view(s) loaded",
+            len(albums), len(library))
 
     def _scope_of(self, album_uuid: Any) -> str | None:
         """相册 scope（``None`` = 物理相册，``"deleted"`` = 回收站）。"""
@@ -277,11 +384,101 @@ class AlbumPresenter(Presenter):
             logger.exception("album presenter: get_scope failed")
             return None
 
+    def _display_title(self, album: Any) -> str:
+        """相册的**展示**标题：虚拟相册走译文，物理相册是用户起的名字。
+
+        译文走 ``i18n_keys`` 的纯 key 通道（``library.<scope>``）——
+        这些标题是服务层给的数据（``ViewService._VIRTUAL``），``.ts`` 的
+        ``tr("字面量")`` 抓不到它们。
+        """
+        title = str(getattr(album, "title", "") or "")
+        scope = self._scope_of(album.uuid)
+        if scope is None:
+            return title
+        key_scope = "all" if scope == "active" else scope
+        return translate(f"library.{key_scope}", default=title)
+
+    def _display_entry(self, album: Any) -> Any:
+        """相册 DTO → 一行展示条目（虚拟相册补图标 + 译文标题）。
+
+        只对**虚拟相册**动手：物理相册的标题是用户起的名字，不能碰。
+        """
+        scope = self._scope_of(album.uuid)
+        if scope is None:
+            return album
+        return AlbumEntry(
+            uuid=str(album.uuid),
+            title=self._display_title(album),
+            description=str(getattr(album, "description", "") or ""),
+            icon=self._icon_path(scope),
+        )
+
     def _default_album(self) -> Any | None:
         """当前相册缺失时的兜底：顶部相册网格的第一个。"""
         if self._model.rowCount() <= 0:
             return None
         return self._get_album(self._model.uuid_at(0))
+
+    # ------------------------------------------------------------------ #
+    # 主题：库视图图标
+    # ------------------------------------------------------------------ #
+    def _wire_theme(self) -> None:
+        """跟主 presenter 的主题走：首次装图标 + 主题切换时重装。
+
+        与内容网格的收藏角标（``ContentPresenter._wire_theme``）同一条约定：
+        图标不写死在代码里，主题说什么就是什么；用户主题只换了两三张图时，
+        其余图标仍落到随包主题（:meth:`Theme.icon` 的目录兜底）。
+        """
+        parent = self.parent
+        signal = getattr(parent, "theme_changed", None)
+        if signal is not None:
+            try:
+                signal.connect(self.apply_theme)
+                self._theme_signal = signal
+            except (RuntimeError, TypeError):
+                logger.warning("album presenter: cannot hook theme_changed")
+        self.apply_theme(getattr(parent, "theme", None))
+
+    def apply_theme(self, theme: Any | None) -> None:
+        """按当前主题解析三个库视图图标，并把已经在屏幕上的行改过来。
+
+        ``theme`` 为 ``None``（单测直接构造 presenter / 还没套主题）时图标全
+        为空串 —— 委托退化成「只有名称」，不会画一个错位置的方块。
+        """
+        lookup = getattr(theme, "icon", None) if theme is not None else None
+        paths: dict[str, str] = {}
+        for scope, key in LIBRARY_ICONS.items():
+            path = None
+            if callable(lookup):
+                try:
+                    path = lookup(key)
+                except Exception:  # noqa: BLE001 - 主题坏了不该拖垮相册页
+                    logger.exception(
+                        "album presenter: theme icon lookup failed: %s", key)
+                    path = None
+            if path is not None:
+                paths[scope] = str(path)
+        if paths == self._library_icon_paths:
+            return
+        self._library_icon_paths = paths
+        logger.debug(
+            "album presenter: library icons resolved: %s", paths or "-")
+        self.reload_icons()
+
+    def reload_icons(self) -> None:
+        """把已解析的图标路径重新写进两份模型（按 scope 对齐，不重建列表）。"""
+        for model in (self._model, self._trash_model):
+            for row in range(model.rowCount()):
+                scope = self._scope_of(model.uuid_at(row))
+                if scope is None:
+                    continue
+                model.set_icon(row, self._icon_path(scope))
+
+    def _icon_path(self, scope: str) -> str:
+        """某个 scope 的图标文件绝对路径；主题里没有这张图时是空串。"""
+        if scope not in LIBRARY_ICONS:
+            return ""
+        return self._library_icon_paths.get(scope, "")
 
     # ------------------------------------------------------------------ #
     # 封面
@@ -354,7 +551,7 @@ class AlbumPresenter(Presenter):
         可能被配置覆盖；相册只是业务文案，只进 ``TitleBar.title_label`` /
         ``sub_title``，不参与窗口标题 —— 否则操作栏会把相册名当成窗口名。
         """
-        title = "" if album is None else str(getattr(album, "title", "") or "")
+        title = "" if album is None else self._display_title(album)
         description = (
             "" if album is None else str(getattr(album, "description", "") or "")
         )

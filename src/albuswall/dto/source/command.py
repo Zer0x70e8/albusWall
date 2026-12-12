@@ -13,10 +13,18 @@
 
 * 写：``IngestSourceForm.to_trigger_config()``（存储形态唯一出口）；
 * 读：``_apply_trigger_config_to_form``（存储形态 → 扁平表单字段）。
+
+``import_rules``（导入规则，JSON 数组）**不做**扁平化：它的形状由用户定义
+（触发条件 + 处理动作，见建表脚本里的结构示例）。界面用下拉 / 输入控件逐条
+编辑（``ui/window/source/detail_widget.py``），**命令行**仍然收整份 JSON，
+所以本模块只留一个入口：:func:`import_rules_from_text`（写路径：坏 JSON 抛
+``ValueError``，消息可直接展示给用户）。
 """
 
 from __future__ import annotations
 
+import copy
+import json
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Mapping, Optional, cast
 
@@ -33,6 +41,7 @@ __all__ = [
     "IngestSourceForm",
     "IngestSourceUpdate",
     "form_from_source",
+    "import_rules_from_text",
 ]
 
 
@@ -42,6 +51,53 @@ def _safe_call(fn: Any) -> Any:
         return fn()
     except Exception:
         return None
+
+
+def _normalize_import_rules(value: Any) -> List[Dict[str, Any]]:
+    """把写路径的 ``import_rules`` 归一成 ``list[dict]``。
+
+    写路径不静默降级（见 ``CONVENTIONS.md`` · 枚举容错）：给了非法形态就抛
+    ``ValueError``，而不是把用户的规则悄悄丢掉。空 / ``None`` 视为
+    "没有规则"（与 schema DEFAULT ``'[]'`` 一致）。
+    """
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"import_rules must be a list, got {type(value).__name__}")
+    rules: List[Dict[str, Any]] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"import_rules[{index}] must be an object, "
+                f"got {type(item).__name__}"
+            )
+        # 深拷贝：规则是嵌套结构（match / set / albums…），浅拷贝会让表单、
+        # DTO 与读模型共用同一批内层列表 —— 改一处三处一起动。
+        rules.append(copy.deepcopy(dict(item)))
+    return rules
+
+
+def import_rules_from_text(text: str) -> List[Dict[str, Any]]:
+    """JSON **文本** → ``list[dict]``（CLI ``--import-rules`` / UI 编辑框的入口）。
+
+    与 :func:`_normalize_import_rules` 的分工：那个收的是已经解析好的
+    Python 对象（IPC / presenter 传数组），这个收的是用户手写的文本。
+
+    写路径不静默降级：空文本 → ``[]``（清空规则是合法意图），非空但解析
+    不了 / 不是数组 / 元素不是对象 → ``ValueError``，消息里带行号列号，
+    可以直接弹给用户看。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"import rules are not valid JSON: {exc.msg} "
+            f"(line {exc.lineno}, column {exc.colno})"
+        ) from exc
+    return _normalize_import_rules(parsed)
 
 
 # noinspection broad-exception
@@ -93,12 +149,22 @@ class IngestSourceCreate:
     title: str
     source_path: str
     description: Optional[str] = None
-    target_path: Optional[str] = None
+    #: 设备标识（设备源专用；非设备源为 None），见 ``IngestSource.device``。
+    device: Optional[str] = None
+    #: 设备在本机的挂载点（设备源专用）。
     mount_point: Optional[str] = None
+    #: 可选文件系统类型（None = 系统探测）。
+    fs_type: Optional[str] = None
+    #: 可选挂载参数（None = 平台默认）。
+    mount_options: Optional[str] = None
+    #: 设备接入时是否自动挂载。
     auto_mount: bool = False
     file_type_check: FileTypeCheckMode = FileTypeCheckMode.SUFFIX
     file_types: List[str] = field(default_factory=list)
     tags: List[str] = field(default_factory=list)
+    #: 导入规则（JSON 数组，存储形态）。元素是 dict，语义见
+    #: ``service/importer/rules.py`` 与建表脚本里的结构示例；空列表 = 不处理。
+    import_rules: List[Dict[str, Any]] = field(default_factory=list)
     subfolder_recursion: bool = False
     subfolder_recursion_depth: Optional[int] = None
     trigger_config: Optional[Dict[str, Any]] = None
@@ -115,6 +181,7 @@ class IngestSourceCreate:
         self.file_type_check = mode
         self.file_types = list(self.file_types or [])
         self.tags = list(self.tags or [])
+        self.import_rules = _normalize_import_rules(self.import_rules)
         if self.trigger_config is not None:
             self.trigger_config = _normalize_trigger_dict(self.trigger_config)
 
@@ -139,12 +206,15 @@ class IngestSourceUpdate:
     title: PatchField[str] = UNSET
     description: PatchField[str] = UNSET
     source_path: PatchField[str] = UNSET
-    target_path: PatchField[str] = UNSET
+    device: PatchField[str] = UNSET
     mount_point: PatchField[str] = UNSET
+    fs_type: PatchField[str] = UNSET
+    mount_options: PatchField[str] = UNSET
     auto_mount: PatchField[bool] = UNSET
     file_type_check: PatchField[FileTypeCheckMode] = UNSET
     file_types: PatchField[List[str]] = UNSET
     tags: PatchField[List[str]] = UNSET
+    import_rules: PatchField[List[Dict[str, Any]]] = UNSET
     subfolder_recursion: PatchField[bool] = UNSET
     subfolder_recursion_depth: PatchField[int] = UNSET
     trigger_config: PatchField[Dict[str, Any]] = UNSET
@@ -166,6 +236,10 @@ class IngestSourceUpdate:
         if self.tags is not UNSET and self.tags is not None:
             # noinspection bad-argument-type
             self.tags = list(cast(List[str], self.tags))
+        if self.import_rules is not UNSET and self.import_rules is not None:
+            self.import_rules = _normalize_import_rules(
+                cast(List[Dict[str, Any]], self.import_rules)
+            )
         if self.trigger_config is not UNSET and self.trigger_config is not None:
             self.trigger_config = _normalize_trigger_dict(self.trigger_config)
 
@@ -204,9 +278,11 @@ class IngestSourceForm:
     scheduled_time_edit                   -> scheduled_time
     interval_time_edit                    -> scheduled_interval
     grp_device_insertion_trigger.checked  -> device_trigger_enabled
-    target_combo                          -> target_path
+    device_combo                          -> device
     auto_mount_checkbox                   -> auto_mount
     mount_point_edit                      -> mount_point
+    fs_type_combo                         -> fs_type
+    mount_options_edit                    -> mount_options
 
     注意：``disabled`` 是配置层开关，不与 detail widget 上的任何控件对应，
     因此本层**不**包含该字段。启用 / 禁用走 ``SourceService`` 的
@@ -220,8 +296,10 @@ class IngestSourceForm:
 
     # ---- source ----
     source_path: str = ""
-    target_path: Optional[str] = None
     file_types: List[str] = field(default_factory=list)
+    #: 导入规则（JSON 数组的 Python 形态）。编辑面是 JSON 文本，见
+    #: 界面用下拉 / 输入逐条编辑；命令行用 :func:`import_rules_from_text`。
+    import_rules: List[Dict[str, Any]] = field(default_factory=list)
     file_type_check: FileTypeCheckMode = FileTypeCheckMode.SUFFIX
     subfolder_recursion: bool = False
     subfolder_recursion_depth: Optional[int] = None
@@ -233,9 +311,13 @@ class IngestSourceForm:
     scheduled_interval: Optional[str] = None  # "30m" / "1h"
     device_trigger_enabled: bool = False
 
-    # ---- mount ----
+    # ---- mount / device ----
+    #: 设备标识；``device_trigger_enabled`` 为真时它也是触发目标。
+    device: Optional[str] = None
     auto_mount: bool = False
     mount_point: Optional[str] = None
+    fs_type: Optional[str] = None
+    mount_options: Optional[str] = None
 
     # ------------------------------------------------------------------ 规范化
     def __post_init__(self) -> None:
@@ -246,6 +328,7 @@ class IngestSourceForm:
         )
         self.file_types = list(self.file_types or [])
         self.tags = list(self.tags or [])
+        self.import_rules = _normalize_import_rules(self.import_rules)
 
         normalized = coerce_enum(
             self.update_mode,
@@ -360,13 +443,16 @@ def form_from_source(source: IngestSource) -> IngestSourceForm:
         description=source.description or "",
         tags=list(source.tags),
         source_path=source.source_path,
-        target_path=source.target_path,
         file_types=list(source.file_types),
+        import_rules=list(source.import_rules),
         file_type_check=source.file_type_check,
         subfolder_recursion=source.subfolder_recursion,
         subfolder_recursion_depth=source.subfolder_recursion_depth,
         auto_mount=source.auto_mount,
+        device=source.device,
         mount_point=source.mount_point,
+        fs_type=source.fs_type,
+        mount_options=source.mount_options,
     )
     _apply_trigger_config_to_form(source.trigger_config, form)
     return form

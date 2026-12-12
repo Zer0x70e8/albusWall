@@ -43,9 +43,9 @@ from albuswall.service.tag.errors import (
     TagNotFound, TagParentNotFound, TagRestoreConflict,
 )
 from albuswall.service.source.errors import (
-    SourceCreateFailed, SourceDeleteFailed, SourceMountFailed,
-    SourceNotFound, SourcePathInvalid, SourceServiceClosed, SourceUpdateFailed,
-    SourceVirtualRoot,
+    SourceCreateFailed, SourceDeleteFailed, SourceDeviceInvalid,
+    SourceMountFailed, SourceNotFound, SourcePathInvalid, SourceServiceClosed,
+    SourceUpdateFailed, SourceVirtualRoot,
 )
 
 __all__ = ["translate_service_error"]
@@ -106,6 +106,14 @@ class SourceUpdateFailedMapped(_MappedError):
     """更新源失败（PATCH 没写进库）。"""
     code = "source_update_failed"
     exit_code = ExitCode.SOFTWARE_ERROR
+
+
+class SourceDeviceInvalidMapped(_MappedError):
+    """设备源配置不成立（缺设备 / 设备形态非法 / 挂载点缺失或非法）。"""
+    code = "source_device_invalid"
+    exit_code = ExitCode.USAGE_ERROR
+
+    _fields = ("source_id", "device", "mount_point", "reason")
 
 
 class SourceMountFailedMapped(_MappedError):
@@ -249,6 +257,7 @@ _TABLE: tuple[
     (SourceDeleteFailed, SourceDeleteFailedMapped),
     (SourceCreateFailed, SourceCreateFailedMapped),
     (SourceUpdateFailed, SourceUpdateFailedMapped),
+    (SourceDeviceInvalid, SourceDeviceInvalidMapped),
     (SourceMountFailed, SourceMountFailedMapped),
     (SourceServiceClosed, SourceServiceClosedMapped),
     # ---- 资产域（具体在前，基类兜最后）----

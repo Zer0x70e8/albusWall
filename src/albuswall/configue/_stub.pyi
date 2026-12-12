@@ -276,6 +276,7 @@ def declare_config(
     detail_keys: Iterable[tuple[str, str]] = ...,
     base: ConfigFile | None = ...,
     state: Namespace | None = ...,
+    path_overrides: Mapping[str, str | Path] | None = ...,
 ) -> Namespace: ...
 
 # ── bootstrap: the container wiring (two boot phases) ────────────────────
@@ -295,12 +296,14 @@ def registry_config(
     *,
     namespace: Namespace | None = ...,
     config_file_name: ConfigFile = ...,
+    config_file: str | Path | None = ...,
     cache_file_name: str | None = ...,
     config_dir: ConfigFile | None = ...,
     cache_dir: ConfigFile | None = ...,
     app: str | None = ...,
     author: str | None = ...,
     builders: Iterable[tuple[str, Callable[..., Path]]] = ...,
+    path_overrides: Mapping[str, str | Path] | None = ...,
 ) -> ConfigSpec: ...
 def setup_config(container: Any) -> Configue: ...
 
@@ -430,6 +433,9 @@ def resolve_path(
     namespace: Namespace | None = ...,
     default_base: Any = ...,
 ) -> Path: ...
+def set_file_path(file: ConfigFile, path: Any) -> Path: ...
+def clear_file_path(file: ConfigFile) -> None: ...
+def file_path_of(file: ConfigFile) -> Path | None: ...
 def register_reader(
     name: str,
     reader: Callable[..., Iterator[Raw | Include]],

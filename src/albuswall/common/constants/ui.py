@@ -66,4 +66,8 @@ ICON_KEYS: tuple[str, ...] = (
     "search_button",
     "more_button",
     "favorite_icon",
+    # 相册页底栏（库视图）的行首图标：回收站 / 未挂载 / 被隐藏。
+    "library_deleted",
+    "library_offline",
+    "library_hidden",
 )

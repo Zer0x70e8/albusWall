@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- 淡灰色圆形背景（与 album_button / more_button 同一套观感） -->
+  <circle cx="12" cy="12" r="12" fill="#888" fill-opacity="0.2" />
+
+  <!-- 未挂载：插头（两脚 + 圆桶 + 引线），整枚图标压一道斜杠 -->
+  <g fill="none" stroke="#e0e0e0" stroke-width="1.6"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9.6 4.2v3.1" />
+    <path d="M14.4 4.2v3.1" />
+    <path d="M7.9 7.3h8.2v4.5a4.1 4.1 0 0 1-4.1 4.1h0a4.1 4.1 0 0 1-4.1-4.1z" />
+    <path d="M12 15.9v3.9" />
+  </g>
+  <!-- 断开 / 不在场：一条更亮的斜杠压在插头上 -->
+  <path d="M5.2 19.4L18.8 4.6" fill="none" stroke="#e0e0e0"
+        stroke-width="1.9" stroke-linecap="round" />
+</svg>

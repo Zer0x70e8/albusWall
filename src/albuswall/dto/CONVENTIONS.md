@@ -105,7 +105,7 @@
 
 保留名（已符合约定，不改）：`Album`、`Tag`、`TagCreate`、`TagUpdate`、`TagTreeNode`、`TagWithStats`、
 `TagMatch`、`IngestSource`、`IngestSourceCreate`、`IngestSourceUpdate`、`IngestSourceSnapshot`（别名）、
-`SourceScanFinished`、`SourcePurgeReport`、`ThumbnailPaths`、`MissingThumbnailRow`、`ThumbnailHashRow`、
+`SourceScanFinished`、`SourcePurgeReport`、`ThumbnailPaths`、`MissingThumbnailRow`、
 `ThumbnailStats`、`ThumbnailTaskInput`、`ThumbnailResult`、`BackpressureEvent`、`TaskServiceStats`、
 `TaskSpec`、`TriggerConfig`、`DeviceTrigger`、`ScheduledTrigger`、`UNSET`、`PatchField`、`MaybeUnset`、
 `MANUAL_SOURCE_ID`。
@@ -279,9 +279,9 @@
 - `dto/utils/convert.py`：DTO 层共享转换工具（`to_uuid` / `coerce_enum` / `row_get` / `dump_json` / `json_default` /
   `normalize_tag_name`），被所有 `from_row` / `__post_init__` / 写路径依赖。不映射表、不套表 DTO 契约；
   必须集中维护、不得各域自建私有副本。
-- `AssetCandidateCache`（`dto/import_.py`）：Command DTO，但同时提供 `from_row`。理由：`claim_next_candidate`
-  在同一个事务里 UPDATE（抢占）后回读整行，回读只喂给命令侧 worker（`process_candidate`），
-  不外流给查询路径或 UI。它仍带 `to_insert_params()`，写模型身份不变。
+- `AssetCandidateCache`（`dto/import_.py`）：Command DTO，但同时提供 `from_row`。理由：候选队列
+  （`CandidateRepository.get_pending_candidates`）从缓存库读回整行时，行只喂给命令侧 worker
+  （`process_candidate`），不外流给查询路径或 UI。它仍带 `to_insert_params()`，写模型身份不变。
 - `services/tag.py::RestoreResult`：仅由 `TagService.restore` 生产并消费的命令结果，不外流给 UI；
   按「命名契约」最后一条留在 service 内。一旦有第二个消费方，下沉到 `dto/tag/`。
 - `dto/thumbnail/paths.py::ThumbnailPaths`：共享值对象，两侧都允许 import；不得为某一侧复制一份。

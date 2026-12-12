@@ -13,8 +13,8 @@
 from __future__ import annotations
 
 from typing import Optional, Sequence
-from uuid import UUID
 
+from albuswall.dto.utils import UUIDLike
 from albuswall.service.errors import ServiceError
 
 __all__ = [
@@ -27,8 +27,6 @@ __all__ = [
     "TagParentNotFound",
     "TagRestoreConflict",
 ]
-
-_UUIDLike = UUID | str
 
 
 class TagError(ServiceError):
@@ -51,7 +49,7 @@ class TagNameConflict(TagError):
     def __init__(
             self,
             name: str,
-            existing_uuid: Optional[_UUIDLike] = None,
+            existing_uuid: Optional[UUIDLike] = None,
     ):
         super().__init__(f"tag name conflict: {name!r}")
         self.name = name

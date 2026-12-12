@@ -42,7 +42,7 @@ from one to the other: phase 2 re-derives nothing, it reads :data:`CONFIG_SPEC_K
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -56,7 +56,7 @@ from albuswall.__about__ import (
 from albuswall.utils import platform_path
 
 from .configue import DEFAULT_NAMESPACE_NAME, Configue
-from .loader import set_base_dir
+from .loader import clear_file_path, set_base_dir, set_file_path
 from .models import DEFAULTS, ConfigItem, Namespace
 from .registry import (
     DefaultNamespace,
@@ -161,12 +161,17 @@ SHIPPED_ITEMS: tuple[tuple[NodeKey, str], ...] = (
     (("path", "icons"), "${path:theme}/${ui:theme}/icons"),
     (("files", "log"), "log_config.ini"),
     (("files", "db"), "db.db"),
+    (("files", "cache_db"), "cache.db"),
     (("files", "main_window_qss"), "main_window.qss"),
     (("files", "app_icon"), "albuswall.svg"),
     (("files", "album_button"), "album_button.svg"),
     (("files", "search_button"), "search_button.svg"),
     (("files", "more_button"), "more_button.svg"),
     (("files", "favorite_icon"), "favorite_icon.svg"),
+    # 相册页底栏（库视图）的行首图标。
+    (("files", "library_deleted"), "library_deleted.svg"),
+    (("files", "library_offline"), "library_offline.svg"),
+    (("files", "library_hidden"), "library_hidden.svg"),
 )
 
 #: The interface-preferences file: ``[ui]`` lives in its own file
@@ -623,6 +628,7 @@ def declare_config(
     detail_keys: Iterable[tuple[str, str]] = DETAIL_KEY_DEFAULTS,
     base: ConfigFile | None = None,
     state: Namespace | None = None,
+    path_overrides: Mapping[str, str | Path] | None = None,
 ) -> Namespace:
     """Register the config file and its built-in items; return the namespace.
 
@@ -665,7 +671,14 @@ def declare_config(
       namespace's ``base_dir``, so it keeps reading there even when something later
       retargets the process-wide default;
     - the state namespace (:func:`state_namespace`, or ``state`` when passed) gets
-      the platform **state** directory as its own ``base_dir``.
+      the platform **state** directory as its own ``base_dir``;
+    - ``path_overrides`` replaces the platform default of one or more directories
+      *before* anything is registered, so the ``("path", <name>)`` items, every
+      ``${path:<name>}`` reference, the main config's base dir (``config``) and the
+      state namespace's base (``state``) all follow — the one way a caller moves a
+      directory without any consumer knowing (``--path data=<dir>``, a sandboxed
+      test run). A name no builder declares is a ``ValueError``: a typo must not
+      silently add a ``[path]`` row nobody reads.
 
     Every value that used to be a module constant is overridable here; passing
     ``None`` means "keep the default", except ``base``, where a blank string clears
@@ -694,6 +707,19 @@ def declare_config(
 
     # Built once: the items and the two bases below share the same values.
     paths = {name: build(app_name, app_author) for name, build in builders}
+    if path_overrides:
+        # The caller's statement beats the platform default: an overridden
+        # directory becomes the *item's default*, so every consumer that reads
+        # ``[path] <name>`` (and every ``${path:<name>}`` reference) follows it
+        # without the consumer knowing anything changed.
+        unknown = sorted(set(path_overrides) - set(paths))
+        if unknown:
+            raise ValueError(
+                f"no such platform directory: {', '.join(unknown)}; "
+                f"the names are {', '.join(sorted(paths))}"
+            )
+        for name, value in path_overrides.items():
+            paths[name] = Path(value).expanduser()
 
     for name, value in paths.items():
         if get_item(ns, file, ("path", name)) is not None:
@@ -806,6 +832,23 @@ def declare_config(
 # wiring: phase 1 — decide the environment, run the declarations
 # ---------------------------------------------------------------------------
 
+def _main_file_location(config_file: str | Path | None) -> Path | None:
+    """The caller's config-file spelling as an absolute location, or ``None``.
+
+    The path namespace of a process is its cwd, so a relative spelling is read
+    against it here — once, and never again: after this the location is absolute, so
+    a later ``os.chdir`` cannot re-point a key that was already decided. The result
+    is resolved (``strict=False``), so ``.`` / ``..`` collapse and the file a read
+    opens is the file a write-back replaces.
+    """
+    if config_file is None:
+        return None
+    location = Path(config_file).expanduser()
+    if not location.is_absolute():
+        location = Path.cwd() / location
+    return location.resolve(strict=False)
+
+
 @dataclass(frozen=True)
 class ConfigSpec:
     """What phase 1 decided; phase 2 re-derives none of it.
@@ -830,12 +873,14 @@ def registry_config(
     *,
     namespace: Namespace | None = None,
     config_file_name: ConfigFile = CONFIG_FILE_NAME,
+    config_file: str | Path | None = None,
     cache_file_name: str | None = None,
     config_dir: ConfigFile | None = None,
     cache_dir: ConfigFile | None = None,
     app: str | None = None,
     author: str | None = None,
     builders: Iterable[tuple[str, Callable[..., Path]]] = PATH_BUILDERS,
+    path_overrides: Mapping[str, str | Path] | None = None,
 ) -> ConfigSpec:
     """Phase 1: register the config files and collect the spec in the container.
 
@@ -843,17 +888,22 @@ def registry_config(
 
     1. the application identity (``app`` / ``author``): the caller's, else
        :data:`APP_NAME` / :data:`APP_AUTHOR` (``albuswall.__about__``);
-    2. :func:`declare_config` — main file, ``path.*`` items, the two base dirs;
-    3. the cache directory: ``cache_dir``, else the ``("path", "cache")`` item the
+    2. the *location* of the main config file: when ``config_file`` is given, that
+       path is pinned on the main file's key (:func:`set_file_path`) and its
+       directory becomes the ``config`` directory of step 3, so a file outside the
+       platform config directory is read, written and re-seeded where it lives
+       while every ``@configclass(file=...)`` declaration keeps matching;
+    3. :func:`declare_config` — main file, ``path.*`` items, the two base dirs;
+    4. the cache directory: ``cache_dir``, else the ``("path", "cache")`` item the
        declaration just registered (the platform cache directory by default);
-    4. the cache namespace: a fresh :class:`~.models.Namespace` with one manually
+    5. the cache namespace: a fresh :class:`~.models.Namespace` with one manually
        registered file and the cache directory as its base;
-    5. both directories are **seeded** (:func:`albuswall.infrastructure.seed.
+    6. both directories are **seeded** (:func:`albuswall.infrastructure.seed.
        ensure_config_files`): the shipped ``config.ini`` / ``ui.ini`` /
        ``log_config.ini`` and the cache template are copied in when missing, an
        existing file is never overwritten, and a directory seeded by an older config
        *resource version* gets the files that version did not have yet;
-    6. ``container.set(CONFIG_SPEC_KEY, spec)``.
+    7. ``container.set(CONFIG_SPEC_KEY, spec)``.
 
     No config file is *read* here: the first read happens in :func:`setup_config`.
 
@@ -868,18 +918,42 @@ def registry_config(
         container: duck-typed mapping (``set`` at minimum).
         namespace: main namespace; ``None`` → :data:`DefaultNamespace`.
         config_file_name: main config file key (``__about__``'s name by default).
+        config_file: the main config file's **location** — a file path, relative
+            to the cwd or absolute. ``None`` → the key stays base-bound, i.e. read
+            from ``<config_dir>/<config_file_name>``. When given, the path's
+            directory also becomes the config directory (unless ``config_dir`` says
+            otherwise), so the files next to it (``ui.ini``, ``log_config.ini`` via
+            ``${path:config}``, the theme root) are resolved there too — the whole
+            point of a self-contained run directory. ``None`` also drops a pin
+            left by an earlier call, so "no file given" means "read it from the
+            base dir", never "keep whatever that other boot decided".
         cache_file_name: cache file key; ``None`` → the cache seeder's
             ``CACHE_FILE_NAME``.
-        config_dir: main config directory override; ``None`` → the platform one.
+        config_dir: main config directory override; ``None`` → the platform one
+            (or ``config_file``'s directory when that was given).
         cache_dir: cache directory override; ``None`` → the ``path.cache`` item.
         app / author: identity overrides for the directory builders.
         builders: the ``(item name, builder)`` table of :func:`declare_config`.
+        path_overrides: per-directory overrides, ``{name: directory}`` over
+            :data:`PATH_BUILDERS`' names (``config`` / ``data`` / ``cache`` /
+            ``state`` / ``log`` / ``runtime`` / ``temp`` / ``preference``);
+            ``None`` → the platform directories. ``{"config": <dir>}`` is the same
+            statement as ``config_dir``.
 
     Returns:
         The :class:`ConfigSpec`, also stored under :data:`CONFIG_SPEC_KEY`.
     """
     app_name = APP_NAME if app is None else app
     app_author = APP_AUTHOR if author is None else author
+
+    overrides: dict[str, Path] = {
+        name: Path(value).expanduser() for name, value in (path_overrides or {}).items()
+    }
+    main_path = _main_file_location(config_file)
+    if main_path is not None:
+        # The pinned location *is* the config directory: a file the caller pointed
+        # at carries its neighbours with it (ui.ini, log config, themes).
+        overrides.setdefault("config", main_path.parent)
 
     main_ns = DefaultNamespace if namespace is None else namespace
     declare_config(
@@ -889,7 +963,14 @@ def registry_config(
         author=app_author,
         builders=builders,
         base=config_dir,
+        path_overrides=overrides or None,
     )
+    # After the declaration, never before: declare_config owns the key's default
+    # spelling, the pin only moves its location.
+    if main_path is not None:
+        set_file_path(config_file_name, main_path)
+    else:
+        clear_file_path(config_file_name)
 
     selected_cache = (
         Path(cache_dir) if cache_dir is not None

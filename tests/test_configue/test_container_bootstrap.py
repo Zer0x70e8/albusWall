@@ -39,9 +39,13 @@ from albuswall.configue import (
     Configue,
     DefaultNamespace,
     configclass,
+    file_path_of,
     get_value,
     registry_config,
+    resolve_path,
+    set_value,
     setup_config,
+    state_namespace,
 )
 from albuswall.configue.bootstrap import CONFIG_FILE_NAME, PATH_BUILDERS
 from albuswall.core import Container
@@ -285,3 +289,118 @@ def test_setup_config_flush_is_a_no_op_when_nothing_changed(container, tmp_path)
     assert facade.flush() == {DEFAULT_NAMESPACE_NAME: 0, CACHE_NAMESPACE_NAME: 0,
                               STATE_NAMESPACE_NAME: 0}
     assert config.read_text(encoding="utf-8") == before
+
+
+# ===========================================================================
+# 启动位置：config_file（主配置文件在哪）+ path_overrides（目录在哪）
+# ===========================================================================
+
+def test_config_file_pins_the_main_file_and_its_directory(container, tmp_path):
+    """``--config <file>``：文件按路径读，它旁边的 ui.ini 也跟着那里。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    config = run_dir / CONFIG_FILE_NAME
+    config.write_text("[path]\ndata = ${path:config}/data\n", encoding="utf-8")
+    (run_dir / __ui_config_file_name__).write_text(
+        "[ui]\ntheme = custom\n", encoding="utf-8")
+
+    spec = registry_config(container, config_file=config)
+    setup_config(container)
+
+    assert spec.namespace.base_dir == run_dir.resolve()
+    assert resolve_path(CONFIG_FILE_NAME, spec.namespace) == config.resolve()
+    # 配置目录换了，于是它旁边的偏好文件也是这份，而不是平台目录里的那份。
+    assert spec.namespace.files[__ui_config_file_name__].loaded is True
+    assert get_value(DefaultNamespace, __ui_config_file_name__,
+                     ("ui", "theme")) == "custom"
+    # 文件里那行 ``data = ${path:config}/data`` 展开成**这份配置的**目录，
+    # 不是用户的真目录：``${path:config}`` 跟着 pin 走了。
+    assert Path(get_value(DefaultNamespace, CONFIG_FILE_NAME,
+                          ("path", "data"))) == run_dir / "data"
+
+
+def test_config_file_may_have_another_name(container, tmp_path):
+    """文件名与随包的不一样也行：键还是 ``config.ini``，位置是那个文件。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    custom = run_dir / "mine.ini"
+    custom.write_text("[s]\na = mine\n", encoding="utf-8")
+    configclass(CONFIG_FILE_NAME, ("s",))(                      # declared, so it is filled
+        type("S", (), {"__annotations__": {"a": str}, "a": ""}))
+
+    spec = registry_config(container, config_file=custom)
+    setup_config(container)
+
+    assert resolve_path(CONFIG_FILE_NAME, spec.namespace) == custom.resolve()
+    assert get_value(DefaultNamespace, CONFIG_FILE_NAME, ("s", "a")) == "mine"
+
+
+def test_config_dir_wins_over_the_config_files_own_directory(container, tmp_path):
+    """``--path config=<dir>`` 是更直接的说法：文件仍按 pin 读，目录听它的。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cold = tmp_path / "neighbour"
+    cold.mkdir()
+    config = cold / CONFIG_FILE_NAME
+    config.write_text("[s]\na = 1\n", encoding="utf-8")
+
+    spec = registry_config(container, config_file=config, path_overrides={"config": run_dir})
+
+    assert spec.namespace.base_dir == run_dir.resolve()
+    assert resolve_path(CONFIG_FILE_NAME, spec.namespace) == config.resolve()
+
+
+def test_path_overrides_move_every_directory(container, tmp_path):
+    """8 个目录都能换：item 值（``[path] <name>``）与状态命名空间一起跟着走。"""
+    overrides = {name: tmp_path / name for name, _ in PATH_BUILDERS}
+
+    spec = registry_config(container, path_overrides=overrides)
+
+    for name in overrides:
+        assert get_value(DefaultNamespace, CONFIG_FILE_NAME, ("path", name)) == (
+            overrides[name].resolve())
+    assert spec.cache_dir == overrides["cache"].resolve()
+    assert spec.namespace.base_dir == overrides["config"].resolve()
+    assert state_namespace().base_dir == overrides["state"].resolve()
+
+
+def test_an_unknown_path_override_is_rejected(container, tmp_path):
+    with pytest.raises(ValueError, match="no such platform directory"):
+        registry_config(container, path_overrides={"bogus": tmp_path})
+
+
+def test_no_config_file_means_no_pin(container, tmp_path):
+    """没给 ``--config`` 就回到「键 + 基础目录」，并且不留上一次的 pin。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    config = run_dir / CONFIG_FILE_NAME
+    config.write_text("[s]\na = 1\n", encoding="utf-8")
+    registry_config(container, config_file=config)
+
+    spec = registry_config(Container(), config_dir=tmp_path)
+
+    assert file_path_of(CONFIG_FILE_NAME) is None
+    assert resolve_path(CONFIG_FILE_NAME, spec.namespace) == (tmp_path / CONFIG_FILE_NAME)
+
+
+def test_the_pinned_file_is_what_flush_writes_back(container, tmp_path):
+    """写回走同一个解析器：pin 的那份文件改，base 目录里的同名文件根本不出现。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    base = tmp_path / "base"                    # 没有 config.ini 的「配置目录」
+    config = run_dir / CONFIG_FILE_NAME
+    config.write_text("[s]\na = 1\n", encoding="utf-8")
+
+    @configclass(CONFIG_FILE_NAME, ("s",))
+    class S:
+        a: str = ""
+
+    registry_config(container, config_file=config, config_dir=base, cache_dir=tmp_path)
+    facade = setup_config(container)
+
+    set_value(DefaultNamespace, CONFIG_FILE_NAME, ("s", "a"), "changed")
+    facade.flush()
+
+    assert "a = changed" in config.read_text(encoding="utf-8")
+    # base 目录里那份是播种出来的模板（阶段 1 只补缺失文件），一个字节都没被写。
+    assert "a = changed" not in (base / CONFIG_FILE_NAME).read_text(encoding="utf-8")

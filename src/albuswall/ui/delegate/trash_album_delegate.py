@@ -9,8 +9,9 @@
     │  🗑️                    ← 弹簧 →       Trash  │
     └──────────────────────────────────────────────┘
 
-* **左**：``ItemRole.Icon``（当前是 emoji 文本，见
-  :data:`~albuswall.ui.model.AlbumModel` 的 ``icon`` 字段）；
+* **左**：``ItemRole.Icon`` —— 主题的 SVG 图标（资源**路径**，见
+  :data:`~albuswall.ui.presenter.album_presenter.LIBRARY_ICONS`）。取到的值
+  不像路径（或文件不在）时退回原来的写法：把值当**文本**画（emoji / 字母都行）；
 * **中**：弹簧（图标与名称之间全部留白，随行宽伸缩）；
 * **右**：``ItemRole.Title``（缺省回落到 ``DisplayRole``），右对齐 + 省略号。
 
@@ -21,10 +22,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from ..model.roles import ItemRole
@@ -37,6 +46,10 @@ DEFAULT_ROW_HEIGHT = 40
 DEFAULT_PADDING = 10
 #: 图标与名称之间的最小间隙（弹簧被压到最小时仍留出的空）。
 DEFAULT_GAP = 12
+#: 行首图标边长 = 行高 × 这个比例（40px 的行 → 20px 的图标）。
+DEFAULT_ICON_RATIO = 0.5
+#: 认作"图标文件"的后缀；命中且文件存在时按图片画，否则当文本画。
+ICON_SUFFIXES = frozenset({".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico"})
 
 
 class TrashAlbumDelegate(QStyledItemDelegate):
@@ -61,6 +74,7 @@ class TrashAlbumDelegate(QStyledItemDelegate):
             icon_role: int = int(ItemRole.Icon),
             title_role: int = int(ItemRole.Title),
             title_color: QColor | None = None,
+            icon_ratio: float = DEFAULT_ICON_RATIO,
     ) -> None:
         super().__init__(parent)
         self._row_height = max(1, int(row_height))
@@ -70,6 +84,9 @@ class TrashAlbumDelegate(QStyledItemDelegate):
         self._icon_role = int(icon_role)
         self._title_role = int(title_role)
         self._title_color = QColor(title_color or self.TITLE_COLOR)
+        self._icon_ratio = max(0.1, float(icon_ratio))
+        # 图标按 (路径, 边长, dpr) 缓存解码结果：每帧重新渲染 SVG 太贵。
+        self._icon_cache: dict[tuple[str, int, float], QPixmap] = {}
         # 字体按 option.font 动态重建（跟随 QSS 的字号）
         self._font_key: tuple[Any, ...] | None = None
         self._icon_font: QFont | None = None
@@ -123,6 +140,10 @@ class TrashAlbumDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
         return QSize(0, self._row_height)
 
+    def icon_size(self) -> int:
+        """行首图标的边长（像素；图标只在拿到资源文件时才画）。"""
+        return max(8, round(self._row_height * self._icon_ratio))
+
     def paint(self, painter: QPainter, option, index) -> None:
         painter.save()
         try:
@@ -144,29 +165,19 @@ class TrashAlbumDelegate(QStyledItemDelegate):
                 return
 
             self._ensure_fonts(option.font)
-            icon_text = self._text_data(index, self._icon_role)
+            icon_value = self._text_data(index, self._icon_role)
             title = self._text_data(index, self._title_role)
 
-            # ---- 左：图标 ----
+            # ---- 左：图标（先试资源文件，拿不到退回文本） ----
             left = inner.left()
-            icon_font = self._icon_font
-            if (icon_text and icon_font is not None
-                    and self._icon_fm is not None):
-                icon_width = self._icon_fm.horizontalAdvance(icon_text)
-                icon_rect = QRect(
-                    left,
-                    inner.top(),
-                    min(icon_width, inner.width()),
-                    inner.height(),
-                )
-                painter.setFont(icon_font)
-                painter.setPen(self._title_color)
-                painter.drawText(
-                    icon_rect,
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                    icon_text,
-                )
-                left = icon_rect.right() + self._gap
+            pixmap = self.icon_pixmap(
+                icon_value,
+                device_ratio=painter.device().devicePixelRatioF() or 1.0,
+            )
+            if pixmap is not None:
+                left = self._draw_pixmap(painter, inner, left, pixmap)
+            else:
+                left = self._draw_icon_text(painter, inner, left, icon_value)
 
             # ---- 右：名称（弹簧就是 left 与 right 之间的留白） ----
             right = inner.right()
@@ -218,6 +229,87 @@ class TrashAlbumDelegate(QStyledItemDelegate):
                 painter.drawRoundedRect(
                     accent, accent_width / 2, accent_width / 2)
 
+    def icon_pixmap(
+            self,
+            value: str,
+            *,
+            device_ratio: float = 1.0,
+    ) -> QPixmap | None:
+        """把 ``ItemRole.Icon`` 的值当**图标文件路径**解码；不是路径 → ``None``。
+
+        判据只有两条：后缀在 :data:`ICON_SUFFIXES` 里、文件确实存在。命中就按
+        行高比例解码成 ``QPixmap``（带 dpr，高分屏不糊），并缓存起来 —— 每帧
+        重新渲染一张 SVG 太贵。拿不到就返回 ``None``，调用方退回画文本。
+        """
+        path = str(value or "").strip()
+        if not path or Path(path).suffix.lower() not in ICON_SUFFIXES:
+            return None
+        edge = self.icon_size()
+        dpr = float(device_ratio or 1.0)
+        key = (path, edge, dpr)
+        cached = self._icon_cache.get(key)
+        if cached is not None:
+            return cached
+        if not Path(path).is_file():
+            return None
+        icon = QIcon(path)
+        if icon.isNull():
+            return None
+        pixmap = icon.pixmap(QSize(edge, edge), dpr)
+        if pixmap.isNull():
+            return None
+        self._icon_cache[key] = pixmap
+        return pixmap
+
+    def _draw_pixmap(
+            self,
+            painter: QPainter,
+            inner: QRect,
+            left: int,
+            pixmap: QPixmap,
+    ) -> int:
+        """在 ``left`` 处垂直居中画图标，返回"下一个元素"的左缘。"""
+        size = pixmap.deviceIndependentSize()
+        width = round(size.width())
+        height = round(size.height())
+        if width <= 0 or height <= 0:
+            return left + self._gap
+        target = QRectF(
+            float(left),
+            inner.top() + (inner.height() - height) / 2.0,
+            float(width),
+            float(height),
+        )
+        painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+        return int(target.right()) + self._gap
+
+    def _draw_icon_text(
+            self,
+            painter: QPainter,
+            inner: QRect,
+            left: int,
+            text: str,
+    ) -> int:
+        """退回文本图标（emoji / 字母）：没有主题资源时的兜底。"""
+        icon_font = self._icon_font
+        if not text or icon_font is None or self._icon_fm is None:
+            return left
+        icon_width = self._icon_fm.horizontalAdvance(text)
+        icon_rect = QRect(
+            left,
+            inner.top(),
+            min(icon_width, inner.width()),
+            inner.height(),
+        )
+        painter.setFont(icon_font)
+        painter.setPen(self._title_color)
+        painter.drawText(
+            icon_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
+        return icon_rect.right() + self._gap
+
     def _ensure_fonts(self, base: QFont) -> None:
         """跟随 ``option.font`` 重建图标 / 名称字体（只做一次缓存）。"""
         key = (base.family(), base.pointSizeF(), base.weight(), base.italic())
@@ -246,6 +338,8 @@ class TrashAlbumDelegate(QStyledItemDelegate):
         return "" if value is None else str(value)
 
     def _invalidate(self) -> None:
+        # 行高 / 内边距一变，图标的边长和排版都要重来：缓存里的解码结果作废。
+        self._icon_cache.clear()
         parent = self.parent()
         if parent is not None and hasattr(parent, "update"):
             parent.update()

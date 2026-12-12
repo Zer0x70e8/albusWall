@@ -14,7 +14,13 @@
 所属子模块 import，以便在 import 行上就能看出读写侧。
 """
 
-from .command import IngestSourceCreate, IngestSourceForm, IngestSourceUpdate, form_from_source
+from .command import (
+    IngestSourceCreate,
+    IngestSourceForm,
+    IngestSourceUpdate,
+    form_from_source,
+    import_rules_from_text,
+)
 from .events import SourcePurgeReport, SourceScanFinished
 from .query import MANUAL_SOURCE_ID, IngestSource, IngestSourceSnapshot
 
@@ -28,4 +34,5 @@ __all__ = [
     "SourcePurgeReport",
     "SourceScanFinished",
     "form_from_source",
+    "import_rules_from_text",
 ]

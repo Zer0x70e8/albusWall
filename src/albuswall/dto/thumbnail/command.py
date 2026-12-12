@@ -32,7 +32,7 @@ class ThumbnailTaskInput:
     """单个缩略图任务所需的全部上下文（命令侧写前读）。
 
     由 ``ThumbnailRepository.get_task_input(asset_id)``
-    或 ``ThumbnailRepository.get_task_input_by_uuid(uuid)`` 构造。
+    或 ``ThumbnailRepository.get_task_input(uuid)`` 构造。
 
     契约：``uuid`` 对外统一为 ``UUID``；``from_row`` 负责 ``str→UUID``。
     """

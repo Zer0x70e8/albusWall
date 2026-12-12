@@ -42,9 +42,25 @@ from .spec import GridSpec
 class GridTable(QTableView):
     """12 栅格自由排版的表格：一行可以摆任意多个子部件。"""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+            self,
+            parent: QWidget | None = None,
+            *,
+            delegate: DualRenderDelegate | None = None,
+    ) -> None:
+        """``delegate``：换一个**派生**委托（缺省用 :class:`DualRenderDelegate`）。
+
+        为什么要有这个口子：``setStyleSheet`` / ``set_show_grid`` 都是转发给
+        ``self._delegate`` 的，派生委托若用 ``setItemDelegate`` 另装一份，样式与
+        调试开关就只作用于没在用的那一个。传进来则由本视图持有同一个实例
+        （见 ``ui/delegate/import_rule_delegate.py``）。
+        """
         super().__init__(parent)
-        self._delegate = DualRenderDelegate(self)
+        self._delegate = (
+            delegate if delegate is not None else DualRenderDelegate(self)
+        )
+        if self._delegate.parent() is None:
+            self._delegate.setParent(self)
         self.setItemDelegate(self._delegate)
 
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -244,10 +260,41 @@ class GridTable(QTableView):
             self._delegate.set_edit_spec(self._delegate.first_editor_spec(index))
         super().keyPressEvent(event)
 
-    def edit(self, index, trigger, event) -> bool:  # noqa: N802 - Qt 命名
+    def edit(  # noqa: N802 - Qt 命名
+            self,
+            index,
+            trigger=QAbstractItemView.EditTrigger.AllEditTriggers,
+            event=None,
+    ) -> bool:
+        """只在**鼠标已经命中**某个可编辑子部件时放行（见模块文档）。
+
+        参数带默认值，是为了保住 Qt 那条 ``edit(index)`` 的便捷重载：覆写这个
+        方法会把 C++ 侧的重载签名一起吃掉，调用方只传 ``index`` 时就会撞上
+        ``missing 2 required positional arguments``。
+
+        程序化开编辑器（例如设置页的 ``Enter`` 动作）走 :meth:`edit_cell`：
+        它自己挑子部件，不依赖上一次鼠标落点。
+        """
         if self._delegate.edit_spec is None:
             return False
         return super().edit(index, trigger, event)
+
+    def edit_cell(self, index=None) -> bool:
+        """在 ``index``（默认当前行）的**第一个可编辑子部件**上开编辑器。
+
+        与鼠标路径的区别只在于"编辑目标是谁"：鼠标由落点决定，这里由键盘
+        语义决定 —— 取 :meth:`DualRenderDelegate.first_editor_spec`，和
+        ``AnyKeyPressed`` 触发编辑时的兜底是同一条规则。没有可编辑子部件
+        （说明文字 / 勾选框这类直接翻值的组件）时返回 ``False``，不开编辑器。
+        """
+        if index is None:
+            index = self.currentIndex()
+        if not index.isValid():
+            return False
+        spec = self._delegate.first_editor_spec(index)
+        if spec is None:
+            return False
+        return self._open_editor(index, spec, None)
 
     # --------------------------------------------------- 空地的位置维护 --
     # 真子控件的几何**不会**跟着滚动自动变（滚动只改绘制偏移），所以三个时机

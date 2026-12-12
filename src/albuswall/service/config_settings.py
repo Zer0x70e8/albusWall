@@ -66,6 +66,8 @@ from albuswall.configue import (
 from albuswall.configue.bootstrap import is_ui_mirror
 from albuswall.core import AppError, ExitCode
 from albuswall.log import getLogger
+from albuswall.service.shared import emit_quietly
+from albuswall.utils.signals import SignalDescriptor
 
 __all__ = [
     "ALL_NAMESPACES",
@@ -256,10 +258,30 @@ class ConfigSettingsService:
 
     构造参数是容器的 ``configue`` 键（:class:`~albuswall.configue.Configue`），
     一个进程只有一个实例，由 ``service.register_service`` 懒注册。
+
+    信号
+    ----
+    每个写动词成功后广播 :attr:`settings_changed`（契约
+    ``cb(sender: ConfigSettingsService, *, names: tuple[str, ...],
+    namespace: str)``）：设置页与"改完立刻生效"的分发都据此追平。信号声明在
+    **类**上（``SignalDescriptor``），所以 IPC / 命令层临时构造的实例发射的
+    信号同样能到达界面侧订阅者 —— 这正是"命令行改了配置，界面不刷新"的修法。
     """
+
+    #: 设置被写（``SignalDescriptor``：lazy 且实例间共享）。
+    #: 契约：``cb(sender, *, names: tuple[str, ...], namespace: str)``
+    settings_changed = SignalDescriptor("settings_changed")
 
     def __init__(self, configue: Configue) -> None:
         self._cfg = configue
+
+    def _notify(self, names: object, namespace: str) -> None:
+        """广播 :attr:`settings_changed`；订阅方异常不影响已完成的写。"""
+        payload = tuple(str(n) for n in (names or ()))
+        emit_quietly(
+            self.settings_changed, self,
+            names=payload, namespace=str(namespace),
+        )
 
     # -- 命名空间 --------------------------------------------------
 
@@ -408,6 +430,7 @@ class ConfigSettingsService:
         _, ns = self._scope(namespace)
         set_value(ns, target.file, target.path, self._coerce(ns, target, value))
         self._apply_immediately(target.name, ns)
+        self._notify((target.name,), namespace)
         return self.get(name, namespace=namespace)
 
     def reset(self, name: str, *, namespace: str = DEFAULT_NAMESPACE) -> Setting:
@@ -439,6 +462,7 @@ class ConfigSettingsService:
         _, ns = self._scope(namespace)
         delete_value(ns, target.file, target.path)
         self._apply_immediately(target.name, ns)
+        self._notify((target.name,), namespace)
         return self.get(name, namespace=namespace)
 
     def reset_value(self, name: str, *, namespace: str = DEFAULT_NAMESPACE) -> Setting:
@@ -465,6 +489,7 @@ class ConfigSettingsService:
         _, ns = self._scope(namespace)
         set_value(ns, target.file, target.path, target.default)
         self._apply_immediately(target.name, ns)
+        self._notify((target.name,), namespace)
         return self.get(name, namespace=namespace)
 
     def delete(self, name: str, *, namespace: str = DEFAULT_NAMESPACE) -> Setting:
@@ -484,6 +509,7 @@ class ConfigSettingsService:
         target = self.get(name, namespace=namespace)
         _, ns = self._scope(namespace)
         delete_value(ns, target.file, target.path)
+        self._notify((target.name,), namespace)
         return self.get(name, namespace=namespace)
 
     def flush(self, *, namespace: str | None = None) -> dict[str, Any]:

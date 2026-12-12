@@ -180,6 +180,27 @@ QCheckBox::indicator:checked {{
     background: rgba(0, 122, 255, 0.90);
     border: 1px solid rgba(150, 215, 255, 0.95);
 }}
+/* 已勾选的悬停 / 按下，以及三态里的"半选"：与主题 §1.7 的指示器四态同款，
+   只是这里必须重写一遍 —— 本页的值控件都在离屏渲染里，收不到视图那层 QSS。 */
+QCheckBox::indicator:checked:hover {{
+    background: rgba(0, 122, 255, 1.0);
+    border: 1px solid rgba(170, 225, 255, 0.98);
+}}
+QCheckBox::indicator:pressed {{
+    background: rgba(255, 255, 255, 0.22);
+    border: 1px solid rgba(0, 122, 255, 0.90);
+}}
+QCheckBox::indicator:indeterminate {{
+    background: rgba(0, 122, 255, 0.55);
+    border: 1px solid rgba(150, 215, 255, 0.85);
+}}
+QCheckBox::indicator:disabled {{
+    background: rgba(0, 0, 0, 0.20);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+}}
+QCheckBox:disabled {{
+    color: rgba(140, 140, 140, 0.75);
+}}
 QLabel[variant="caption"] {{
     color: rgba(178, 178, 178, 0.92);
     padding-left: 2px;

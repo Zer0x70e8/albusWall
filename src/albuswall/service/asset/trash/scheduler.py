@@ -34,6 +34,7 @@ from albuswall.common.enums import ExecutorType
 from albuswall.common.exceptions import TaskServiceShutdownError
 from albuswall.infrastructure.task.protocol import TaskServiceProtocol
 from albuswall.log import getLogger
+from albuswall.service.shared import Described
 
 from .service import TrashService
 
@@ -51,7 +52,7 @@ CLEANUP_PRIORITY = 10
 清理让位给导入 / 缩略图。"""
 
 
-class TrashCleanupScheduler:
+class TrashCleanupScheduler(Described):
     """定时把 ``TrashService.cleanup_expired`` 提交到 TaskService。
 
     并发保证
@@ -105,15 +106,13 @@ class TrashCleanupScheduler:
                 self._initial_delay, self._interval,
             )
 
-    def describe(self, *, verbose: bool = False) -> str:
+    def _describe_fields(self, *, verbose: bool):
         worker = self._worker
-        base = (
-            f"TrashCleanupScheduler(running={bool(worker and worker.is_alive())}, "
-            f"interval={self._interval}, initial_delay={self._initial_delay})"
-        )
+        yield f"running={bool(worker and worker.is_alive())}"
+        yield f"interval={self._interval}"
+        yield f"initial_delay={self._initial_delay}"
         if verbose:
-            base = base[:-1] + f", priority={self._priority})"
-        return base
+            yield f"priority={self._priority}"
 
     def stop(self, wait: bool = True) -> None:
         """停止 tick 线程。

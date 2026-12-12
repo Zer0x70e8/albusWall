@@ -30,8 +30,6 @@ from albuswall.dto.utils import to_uuid
 
 __all__ = ["AlbumCreate", "AlbumReorder", "AlbumUpdate"]
 
-_UUIDLike = UUID | str
-
 #: ``albums.album_type`` 的默认值（0 = 普通相簿）。
 ALBUM_TYPE_NORMAL: int = 0
 
@@ -44,7 +42,7 @@ class AlbumCreate:
     description: str = ""
     album_type: int = ALBUM_TYPE_NORMAL
     sort_order: int = 0
-    cover_uuid: Optional[_UUIDLike] = None
+    cover_uuid: Optional[UUIDLike] = None
 
     def __post_init__(self) -> None:
         title = (self.title or "").strip()
@@ -94,7 +92,7 @@ class AlbumUpdate:
 class AlbumReorder:
     """一次重排：按给定顺序重写 ``sort_order``（第 i 个 → i）。"""
 
-    album_uuids: Sequence[_UUIDLike]
+    album_uuids: Sequence[UUIDLike]
 
     def __post_init__(self) -> None:
         if not self.album_uuids:

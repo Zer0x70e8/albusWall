@@ -32,10 +32,12 @@ _T = TypeVar("_T")
 
 SCAN_BATCH_SIZE = 500
 
-# 批次上限必须落在 SQLite 单条查询的变量上限之内：
-# ``ImportRepository.find_missing_paths`` 的 SQL 固定占用 1 个变量
-# （source_id），因此单批最多能带 ``MAX_PATHS_PER_QUERY`` 个 path 占位符。
-# 调大 ``SCAN_BATCH_SIZE`` 前先看这里，否则会在运行期抛 ValueError。
+# 批次上限必须落在 SQLite 单条查询的变量上限之内：扫描时同一批路径要问两次
+# （``ImportRepository.existing_asset_paths`` 查主库的 assets，
+# ``CandidateRepository.existing_paths`` 查缓存库的候选），两条 SQL 的
+# ``source_id`` 各固定占用 1 个变量，因此单批最多能带 ``MAX_PATHS_PER_QUERY``
+# 个 path 占位符。调大 ``SCAN_BATCH_SIZE`` 前先看这里，否则会在运行期抛
+# ValueError。
 assert SCAN_BATCH_SIZE <= MAX_PATHS_PER_QUERY, (
     f"SCAN_BATCH_SIZE ({SCAN_BATCH_SIZE}) must be <= "
     f"MAX_PATHS_PER_QUERY ({MAX_PATHS_PER_QUERY})"

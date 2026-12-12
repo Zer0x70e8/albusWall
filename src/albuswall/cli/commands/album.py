@@ -75,6 +75,33 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         return rows
 
     @registry.command(
+        "album.library",
+        help_="列出相册页底部的库视图（回收站 / 未挂载 / 被隐藏）及其资产数",
+        params=(),
+    )
+    def album_library() -> list[dict[str, Any]]:
+        """库视图一览：这栏在界面上不占相册网格，只有 scope + 一份切片口径。
+
+        为什么要单独一条命令：它们是**虚拟相簿**，uuid 是固定的哨兵值，没有
+        名字可搜。``album.list`` 里能看到它们，但要拿到"这一栏有哪几个、
+        各自现在有多少资产、分别按什么口径筛"，一条命令比翻列表快。
+        """
+        rows: list[dict[str, Any]] = []
+        for album_uuid in view.list_album_uuids():
+            scope = view.get_scope(album_uuid)
+            if scope is None or scope == "active":
+                continue        # 物理相簿与虚拟 All 在顶部网格，不属这一栏
+            album = view.get_album(album_uuid)
+            rows.append({
+                "uuid": str(album_uuid),
+                "scope": scope,
+                "title": "" if album is None else str(album.title),
+                "assets": len(view.get_asset_uuids(album_uuid)),
+                "visibility": view.scope_visibility(album_uuid).describe(),
+            })
+        return rows
+
+    @registry.command(
         "album.get",
         help_="查看单个相簿（不存在返回 null）",
         params=(pos("album_uuid", help="相簿 uuid"),),

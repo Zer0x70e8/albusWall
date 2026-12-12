@@ -156,6 +156,9 @@ if TYPE_CHECKING:                        # static view only; never executed
         file_format,
         resolve_source,
         set_base_dir,
+        set_file_path,
+        clear_file_path,
+        file_path_of,
     )
 
 __all__ = [
@@ -245,6 +248,10 @@ __all__ = [
     "as_base_dir",
     "base_dir_of",
     "set_base_dir",
+    # a key pinned to an explicit location (``--config <file>``)
+    "set_file_path",
+    "clear_file_path",
+    "file_path_of",
     # value resolution: interpolate, then convert
     "interpolate",
     "convert",
@@ -427,6 +434,9 @@ _TABLE: dict[str, tuple[str, str | None]] = {
     "as_base_dir": ("loader", "as_base_dir"),
     "base_dir_of": ("loader", "base_dir_of"),
     "set_base_dir": ("loader", "set_base_dir"),
+    "set_file_path": ("loader", "set_file_path"),
+    "clear_file_path": ("loader", "clear_file_path"),
+    "file_path_of": ("loader", "file_path_of"),
     # ── facade ──
     "Configue": ("configue", "Configue"),
     "DEFAULT_NAMESPACE_NAME": ("configue", "DEFAULT_NAMESPACE_NAME"),

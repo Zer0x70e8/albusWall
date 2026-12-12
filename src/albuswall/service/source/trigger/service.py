@@ -39,6 +39,7 @@ from typing import Dict, Optional
 from albuswall.dto.trigger import TriggerConfig
 from albuswall.log import getLogger
 from albuswall.repositories.source import IngestSourceRepository
+from albuswall.service.shared import Described
 from albuswall.utils.signals import Signal
 
 from albuswall.infrastructure.trigger.trigger import TriggerFacadeService
@@ -50,7 +51,7 @@ __all__ = ["SourceTriggerService"]
 _logger = getLogger(__name__)
 
 
-class SourceTriggerService:
+class SourceTriggerService(Described):
     """把源配置信号桥接到 ``TriggerFacadeService``（仅 inbound 方向）。"""
 
     def __init__(
@@ -72,24 +73,10 @@ class SourceTriggerService:
         self._started = False
 
     # ------------------------------------------------------------------ 日志
-    def describe(self, *, verbose: bool = False) -> str:
-        base = f"SourceTriggerService(started={self._started})"
+    def _describe_fields(self, *, verbose: bool):
+        yield f"started={self._started}"
         if verbose:
-            base = base[:-1] + f", facade={type(self._facade).__name__})"
-        return base
-
-    def __str__(self) -> str:
-        return self.describe()
-
-    def __repr__(self) -> str:
-        return self.describe()
-
-    def __format__(self, spec: str) -> str:
-        if spec == "":
-            return self.describe()
-        if spec in ("v", "verbose"):
-            return self.describe(verbose=True)
-        raise ValueError(f"Unsupported format spec: {spec!r}")
+            yield f"facade={type(self._facade).__name__}"
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> None:

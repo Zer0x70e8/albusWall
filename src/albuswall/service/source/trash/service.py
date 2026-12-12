@@ -57,8 +57,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Dict, Optional, TypeVar
+from typing import TYPE_CHECKING, Dict, Optional
 
 from albuswall.dto.source.events import SourcePurgeReport
 from albuswall.dto.source.query import MANUAL_SOURCE_ID
@@ -67,6 +66,7 @@ from albuswall.infrastructure.reconcile.service import Reconciler
 from albuswall.log import Logger, getLogger
 from albuswall.repositories.source import IngestSourceRepository
 from albuswall.repositories.thumbnail import ThumbnailRepository
+from albuswall.service.shared import Described, MainThreadBound, emit_quietly
 from albuswall.utils.signals import SignalDescriptor
 
 from ..errors import SourceVirtualRoot
@@ -79,10 +79,8 @@ __all__ = ["SourceTrashService"]
 
 _logger: Logger = getLogger(__name__)
 
-T = TypeVar("T")
 
-
-class SourceTrashService:
+class SourceTrashService(Described, MainThreadBound):
     """源级回收站。配置与协作者全部由构造参数注入。"""
 
     # 类属性 → 必须用 SignalDescriptor（lazy、实例间共享）。
@@ -112,26 +110,15 @@ class SourceTrashService:
         self._register_reconciler()
 
     # ================================================================
-    # 线程边界 / 自省
+    # 自省
     # ================================================================
-    def _on_main(self, fn: Callable[[], T]) -> T:
-        """把 ``fn`` 送到主循环线程执行（已在该线程时直接跑）。"""
-        if self._main_loop is None:
-            return fn()
-        return self._main_loop.call(fn)
-
-    def describe(self, *, verbose: bool = False) -> str:
-        base = (
-            f"SourceTrashService(reconciler={self._config.reconciler_name!r}, "
-            f"debounce={self._config.debounce})"
-        )
+    def _describe_fields(self, *, verbose: bool):
+        yield f"reconciler={self._config.reconciler_name!r}"
+        yield f"debounce={self._config.debounce}"
         if verbose:
-            base = base[:-1] + (
-                f", sources={type(self._sources).__name__}, "
-                f"thumbs={type(self._thumbs).__name__}, "
-                f"reconciler={type(self._reconciler).__name__})"
-            )
-        return base
+            yield f"sources={type(self._sources).__name__}"
+            yield f"thumbs={type(self._thumbs).__name__}"
+            yield f"reconciler={type(self._reconciler).__name__}"
 
     # ================================================================
     # 公共 API（UI / IPC 写路径）
@@ -177,14 +164,20 @@ class SourceTrashService:
 
         self._log.info("source %d soft-deleted, scheduling purge", source_id)
         self._schedule(source_id)
-        self.sources_changed.emit(self, source_id=source_id, kind="soft_delete")
+        emit_quietly(
+            self.sources_changed, self,
+            source_id=source_id, kind="soft_delete",
+        )
         return True
 
     def _restore_source(self, source_id: int) -> bool:
         restored = self._sources.restore(source_id)
         if restored:
             self._log.info("source %d restored from trash", source_id)
-            self.sources_changed.emit(self, source_id=source_id, kind="restore")
+            emit_quietly(
+                self.sources_changed, self,
+                source_id=source_id, kind="restore",
+            )
         return restored
 
     # ================================================================
@@ -277,7 +270,10 @@ class SourceTrashService:
             source_id, len(report.asset_ids), len(thumbs),
         )
         self._remove_thumbnail_files(source_id, thumbs)
-        self.sources_changed.emit(self, source_id=source_id, kind="purged")
+        emit_quietly(
+            self.sources_changed, self,
+            source_id=source_id, kind="purged",
+        )
         return report
 
     def _remove_thumbnail_files(

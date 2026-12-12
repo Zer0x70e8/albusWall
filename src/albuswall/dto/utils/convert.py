@@ -9,10 +9,11 @@ import json
 import sqlite3
 import unicodedata
 from enum import Enum
-from typing import Any, TypeVar, overload
+from typing import Any, TypeVar, Union, overload
 from uuid import UUID
 
 __all__ = [
+    "UUIDLike",
     "none_or",
     "to_uuid",
     "coerce_enum",
@@ -23,6 +24,13 @@ __all__ = [
 ]
 
 E = TypeVar("E", bound=Enum)
+
+#: 全项目「uuid 入参」的唯一形态：``UUID`` 或 canonical 字符串。
+#:
+#: 契约：DTO / 仓储 / 服务的方法签名一律写 ``UUIDLike``，模块内**不要**再
+#: 各自 ``_UUIDLike = UUID | str`` —— 那样每加一层就多一份"同一个概念"，
+#: 改一处忘一处。转换点仍然只有 :func:`to_uuid` / ``as_uuid_str`` 两个。
+UUIDLike = Union[UUID, str]
 
 
 def none_or(v, factory):

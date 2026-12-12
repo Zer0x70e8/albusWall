@@ -31,6 +31,10 @@ eggs/
 tmp_probe.py
 .tmpdict/
 
+# 本地测试用的隔离运行目录（scripts/setup_test_dir.sh 建出来的，里面是用户配置的
+# 副本 + 一个空库；scripts/run_test_dir.sh 拿它跑一份隔离实例）
+/test_dir/
+
 # 本机开发用的符号链接（指向仓库外的 configue 源码树），不进仓库
 src/configue.ln
 

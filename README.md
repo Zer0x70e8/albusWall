@@ -215,6 +215,54 @@ The same switch has an environment form, which is what automation uses:
 that need a visible one ask for it themselves
 (`tests/test_ui/conftest.py::ensure_visible`).
 
+### Run against a copy of your configuration
+
+A main instance normally reads the platform config directory and writes the
+database, cache, state and logs into the platform directories. Three switches
+move a single run somewhere else (`albuswall/startup.py`; they only apply next to
+`--main` / `--headless`, so a client command's own `--path` argument is never
+mistaken for one):
+
+| Switch | Meaning |
+|---|---|
+| `--config <file\|dir>` | the main config file: read *and* written there; its directory also becomes the config directory (`ui.ini`, `log_config.ini`, the theme root follow it) |
+| `--config-name <name>` | the file name inside that directory (default `config.ini`) |
+| `--path <name>=<dir>` | override any of the eight platform directories (`config`, `data`, `cache`, `state`, `log`, `runtime`, `temp`, `preference`), repeatable |
+
+```bash
+env -C src uv run -m albuswall --main \
+    --config ../test_dir/config.ini --path data=../test_dir/data
+```
+
+Two scripts wrap the common case — a sandbox built from **your** configuration,
+so a configuration experiment cannot damage the real one:
+
+```bash
+scripts/run_test_dir.sh                # just run this: it builds test_dir/ on
+                                       # first use, then launches (--headless
+                                       # for no window, anything else is passed on)
+scripts/setup_test_dir.sh              # re-copy the config into test_dir/
+scripts/setup_test_dir.sh --force      # rebuild the whole test_dir/
+scripts/rebuild_test_dir_db.py         # rebuild test_dir's databases at the
+                                       # current schema, copying the rows over
+```
+
+`test_dir/` sits in the repository root (git-ignored): `setup_test_dir.sh` copies
+`config.ini` / `ui.ini` / `log_config.ini` + `resource.version` into it — never the
+`preference/` theme tree — and creates the eight directories there, `run_test_dir.sh`
+launches that copy. It starts with an empty database, and the bundled theme in
+`resources/themes/` is used because no user theme is copied.
+
+The launch line spells the sandbox as `../test_dir/...` because the working
+directory is `src/` there (`env -C src`); the scripts resolve the same directory
+from wherever you invoke them.
+
+Two paths are deliberately outside those eight directories, because the platform
+decides them rather than a `[path]` row: the IPC endpoint (a socket/authkey in the
+runtime directory — so a sandboxed instance still refuses to start while a real
+one is running) and, when `[thumbnail] xdg_enabled` is on, the shared XDG
+thumbnail cache.
+
 ---
 
 ## 🔌 Plugin & UI System
@@ -256,8 +304,16 @@ The built-in theme lives in `resources/themes/<name>/`:
 ```text
 resources/themes/default/
 ├─ main_window.qss     # 全量样式表（按 objectName / 类名选择器命中）
-└─ icons/              # 主题图标（标题栏按钮 / 收藏按钮 / 应用图标）
+└─ icons/              # 主题图标（标题栏按钮 / 收藏角标 / 应用图标 /
+                       #           相册页底栏的三个库视图图标）
 ```
+
+The page bodies of the album / import-source / settings pages share one "island
+card" surface (`main_window.qss` §1.13): a 22% light-grey glass with a 16px
+radius and a 1px outline, brightened on hover and turned Apple Blue on focus.
+Five surfaces use it — `#AlbumAlbumView`, `#AlbumTrashView`, `#ColumnListView`,
+`#IngestSourceDetailWidget`, `#SettingSetting` — and nothing else in the window
+draws that layer.
 
 Widgets get their `objectName` automatically (`auto_set_object_names`), e.g.
 `#TitleBarAlbumButton`, `#AlbumAlbumView`, `#AlbumTrashView`,
@@ -294,11 +350,14 @@ icons = ${path:theme}/${ui:theme}/icons      # icons/ of the *active* theme
 
 [files]
 main_window_qss = main_window.qss
-app_icon      = albuswall.svg
-album_button  = album_button.svg
-search_button = search_button.svg
-more_button   = more_button.svg
-favorite_icon = favorite_icon.svg
+app_icon         = albuswall.svg
+album_button     = album_button.svg
+search_button    = search_button.svg
+more_button      = more_button.svg
+favorite_icon    = favorite_icon.svg
+library_deleted  = library_deleted.svg   # album page bottom bar: trash
+library_offline  = library_offline.svg   # … not mounted
+library_hidden   = library_hidden.svg    # … hidden by the user
 ```
 
 ```ini
@@ -336,9 +395,13 @@ Consequences worth knowing:
   fall back to `default`).
 - **Every icon is configurable.** A button/target asks the theme for a *logical
   name* (`album_button`, `search_button`, `more_button`, `favorite_icon`,
-  `app_icon`); the file name comes from `[files] <same key>`, the directory from
-  `[path] icons`. Rename the file there, or point the `[ui]` key at any absolute
-  path.
+  `app_icon`, and the three album-page library views: `library_deleted`,
+  `library_offline`, `library_hidden`); the file name comes from
+  `[files] <same key>`, the directory from `[path] icons`. Rename the file there,
+  or point the `[ui]` key at any absolute path. The three library icons are
+  resolved by `AlbumPresenter.apply_theme` (re-resolved on every theme switch)
+  and land in `ItemRole.Icon` as file paths; a row without one simply shows its
+  title.
 - The defaults of the declaration classes (`ThemeConfig`, `Paths`, `Files`) are
   byte-for-byte the shipped `conf.ini` / `ui.ini` expressions, so a config file
   is optional — `tests/test_configue/test_declaration_only.py`
@@ -647,7 +710,7 @@ resources/
 ├── config/     conf.ini, ui.ini, log_config.ini, shortcuts.ini   # defaults copied to ~/.config
 ├── i18n/       albuswall_<lang>.{ts,qm} + keys.ini       # translations
 ├── icons/      albuswall.svg                             # application / window icon
-├── sql/        media_library_schema.sql
+├── sql/        media_library_schema.sql, cache_schema.sql
 └── themes/     default/main_window.qss + icons/
 ```
 
@@ -711,12 +774,40 @@ with `<cfg>` = `$XDG_CONFIG_HOME/Zer0x70e8/AlbusWall`:
 |---|---|---|
 | `${path:config}` | `<cfg>` | `config.ini`, `ui.ini`, `log_config.ini`, `shortcuts.ini` |
 | `${path:preference}` | `<cfg>/preference` | user-owned resources — the theme root is `preference/theme/<name>/` |
-| `${path:data}` | `$XDG_DATA_HOME/Zer0x70e8/AlbusWall` | the SQLite media library |
-| `${path:cache}` | `$XDG_CACHE_HOME/Zer0x70e8/AlbusWall` | thumbnails and other rebuildable data |
+| `${path:data}` | `$XDG_DATA_HOME/Zer0x70e8/AlbusWall` | the SQLite media library (`[files] db`) |
+| `${path:cache}` | `$XDG_CACHE_HOME/Zer0x70e8/AlbusWall` | thumbnails and other rebuildable data, including the cache database (`[files] cache_db`) |
 | `${path:state}` | `$XDG_STATE_HOME/Zer0x70e8/AlbusWall` | state that survives a restart (window geometry, MRU) |
 | `${path:log}` | `<state>/log` | rotating log files |
 | `${path:runtime}` | `$XDG_RUNTIME_DIR/Zer0x70e8/AlbusWall` | IPC socket + `authkey` (falls back to `<cache>/run-<uid>` when `/run` is not writable) |
 | `${path:temp}` | `/tmp/Zer0x70e8/AlbusWall` | scratch files |
+
+There are two SQLite databases, and they are two files:
+
+* the **main database** (`${path:data}/${files.db}`) holds user data — sources,
+  assets, albums, tags. It is never safe to delete;
+* the **cache database** (`${path:cache}/${files.cache_db}`) holds derived data —
+  the import candidate queue. Delete it at any time: it is recreated
+  (`cache_schema.sql`) on the next start, and the lost rows are just "files not
+  imported yet", which the next scan re-queues. It has no foreign keys into the
+  main database (a cross-file constraint is not expressible), so deleting it
+  can never break the main one.
+
+Each database gets its own connector (`db` / `cache_db` in the container) and
+its own repository: `ImportRepository` reads `assets`, `CandidateRepository`
+reads and writes `asset_candidate_cache`. The scan composes the two ("is this
+path an asset, or already queued?") and the import writes the asset, then the
+candidate's final state — two commits into two files, with no cross-database
+transaction.
+
+The schema has **exactly one shape** — there is no migration code. Structure
+changes edit `resources/sql/*.sql` and bump `SCHEMA_VERSION` in
+`infrastructure/database/connector.py`, which stamps each database's
+`PRAGMA user_version`. A file whose `user_version` differs raises
+`SchemaVersionError` at connect time instead of being quietly patched:
+delete it (the cache database always; the main database means a re-scan) and
+the next start recreates it from the packaged script.
+`scripts/rebuild_test_dir_db.py` does that for the `test_dir/` sandbox while
+copying the old rows over, which is handy right after a schema bump.
 
 Seeding (`infrastructure.seed`) copies the packaged templates into
 `${path:config}` **only when they are missing** — an existing file is never

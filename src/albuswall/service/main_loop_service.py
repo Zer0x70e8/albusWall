@@ -52,6 +52,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any, TypeVar
 
 from albuswall.log import getLogger
+from albuswall.service.shared import Described
 
 from .errors import MainLoopUnavailable, MainThreadTimeout
 
@@ -69,7 +70,7 @@ _logger = getLogger(__name__)
 DEFAULT_TIMEOUT = 3.0
 
 
-class MainLoopService:
+class MainLoopService(Described):
     """主循环线程执行器（容器 key：``main_loop_service``）。
 
     构造只做绑定，不启动任何线程；``loop`` 允许为 ``None``（未装配 / 测试），
@@ -93,22 +94,13 @@ class MainLoopService:
         self._closed = False
 
     # ------------------------------------------------------------------ 日志
-    def describe(self, *, verbose: bool = False) -> str:
-        base = (
-            f"MainLoopService(loop={type(self._loop).__name__}, "
-            f"closed={self._closed}, timeout={self._timeout})"
-        )
+    def _describe_fields(self, *, verbose: bool):
+        yield f"loop={type(self._loop).__name__}"
+        yield f"closed={self._closed}"
+        yield f"timeout={self._timeout}"
         if verbose:
-            base = base[:-1] + (
-                f", owner={self._owner.name!r}, pending={len(self._pending)})"
-            )
-        return base
-
-    def __str__(self) -> str:
-        return self.describe()
-
-    def __repr__(self) -> str:
-        return self.describe()
+            yield f"owner={self._owner.name!r}"
+            yield f"pending={len(self._pending)}"
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> None:

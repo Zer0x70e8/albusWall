@@ -1,42 +1,50 @@
 #
-"""ImportRepository：导入流程相关的 SQLite 仓储。
+"""``ImportRepository``：导入流程在**主库**（``db``）上的 SQLite 仓储。
+
+导入流程横跨两个库：
+
+* 主库（``db``）：``assets`` / ``ingest_source`` —— 用户数据，本仓储；
+* 缓存库（``cache_db``）：``asset_candidate_cache`` —— 派生数据，见
+  :mod:`albuswall.repositories.candidate`。
+
+两个库是两条连接，跨库操作在装配层组合两个仓储完成（扫描取"没见过的路径"、
+导入把资产写入主库后再把候选置终态）。本仓储因此**只**认主库，不 hold 缓存
+连接器，也不做任何跨库查询。
 
 约定：
     - 列清单 / INSERT 占位符全部从 DTO 派生（DTO.COLUMNS / to_insert_params），
       仓储层不再手写第二份，字段增删只动 DTO。
-    - 状态字面量统一走 CandidateStatus 枚举，禁止裸字符串。
-    - 读路径的枚举容错走 ``dto.utils.coerce_enum``（读降级、写抛错）。
+    - 枚举容错走 ``dto.utils.coerce_enum``（读降级、写抛错）。
+    - **本仓储不做字段加工**：入库前"能不能改资产字段"是服务层的事 ——
+      改写链在 :mod:`albuswall.service.importer.mutators`，由
+      ``ImportService._finalize`` 在调用 :meth:`ImportRepository.insert_asset`
+      **之前**跑完。仓储只管把拿到的 DTO 原样写进主库，这样"写了什么就存了
+      什么"在 SQL 边界上始终成立。
 """
 
 from __future__ import annotations
 
 import sqlite3
-from datetime import timedelta
-from typing import Optional, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from typing import Optional
 from uuid import UUID
 
-from albuswall.common.enums import CandidateStatus
-from albuswall.dto.import_ import AssetCandidateCache, AssetCreate
-from albuswall.dto.utils import coerce_enum
-from albuswall.utils.time import cutoff_str, now_str
+from albuswall.dto.import_ import AssetCreate
 
 from .base import BaseRepository
-from .utils.sql_helpers import as_uuid_str, placeholders
-
-# ---- 从 DTO 派生的 SQL 片段（单一事实源：DTO.COLUMNS） ----
-
-# 候选表 SELECT 列清单
-_CANDIDATE_COLUMNS = ", ".join(AssetCandidateCache.COLUMNS)
-
-# 候选表 INSERT 只写「用户提供」的列；其余列（id / created_at / status /
-# claimed_*）交给 schema DEFAULT。显式绑定 NULL 会绕过 DEFAULT，反而把
-# NOT NULL 列写坏，因此这里不能用 to_insert_params()。
-_CANDIDATE_INSERT_COLUMNS = ("uuid", "path", "source_id", "mime_type")
-_CANDIDATE_INSERT_SQL = (
-    "INSERT OR IGNORE INTO asset_candidate_cache "
-    f"({', '.join(_CANDIDATE_INSERT_COLUMNS)}) "
-    f"VALUES ({placeholders(len(_CANDIDATE_INSERT_COLUMNS))})"
+from .utils.sql_helpers import (
+    MAX_PATHS_PER_QUERY,
+    placeholders,
+    unique_batch,
 )
+
+__all__ = [
+    "MAX_PATHS_PER_QUERY",
+    "AssetInsertResult",
+    "AssetInsertStatus",
+    "ImportRepository",
+]
 
 # 资产 INSERT：列名与占位符均从 AssetCreate.COLUMNS 生成，
 # 与 AssetCreate.to_insert_params() 严格同序。
@@ -45,111 +53,63 @@ _INSERT_ASSET_SQL = (
     f"VALUES ({placeholders(len(AssetCreate.COLUMNS))})"
 )
 
-_UPDATE_CANDIDATE_STATUS_SQL = (
-    "UPDATE asset_candidate_cache SET status = ? WHERE id = ?"
-)
 
-# SQLite 默认 SQLITE_MAX_VARIABLE_NUMBER = 999；
-# 每次查询固定占用 1 个变量（source_id），故单批最多 998 个 path 占位符。
-#
-# 公开常量：``services/source.py`` 依赖它在导入时断言
-# ``_SCAN_BATCH_SIZE <= MAX_PATHS_PER_QUERY``，防止有人调大扫描批次后
-# 在运行期撞上 SQLite 的变量上限（find_missing_paths 会直接抛 ValueError）。
-MAX_PATHS_PER_QUERY = 998
+class AssetInsertStatus(Enum):
+    """一条 ``assets`` 插入的三种结局（候选的终态由调用方据此决定）。"""
 
-# 单次拉取 pending 的默认上限，避免无 limit 调用时全表扫描。
-_DEFAULT_PENDING_LIMIT = 500
+    #: 插入成功，``AssetInsertResult.uuid`` 是新资产的对外标识。
+    INSERTED = "inserted"
+    #: 撞唯一约束（重复导入）：不是失败，对应候选的 ``skipped``。
+    DUPLICATE = "duplicate"
+    #: 其它失败（NOT NULL / CHECK / 临时 DB 错误）：对应候选的 ``failed``。
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class AssetInsertResult:
+    """``ImportRepository.insert_asset`` 的返回值。
+
+    :status: 三种结局之一；
+    :uuid: 仅 ``INSERTED`` 时有值——assets 的对外标识（``assets.id`` 不外露）。
+    """
+
+    status: AssetInsertStatus
+    uuid: Optional[UUID] = None
 
 
 class ImportRepository(BaseRepository):
-    """导入流程仓储。"""
+    """导入流程仓储（主库）。"""
 
     # ---------- 读 ----------
 
-    def find_missing_paths(self, source_id: int, *paths: str) -> Sequence[str]:
-        """返回既不在 assets 也不在 asset_candidate_cache 中的路径。
+    def existing_asset_paths(self, source_id: int, *paths: str) -> set[str]:
+        """返回这批路径里**已经是资产**（``assets`` 有行）的那些。
 
-        路径语义：传入的 paths 必须与表内存储形式**完全一致**（相对
+        路径语义：必须与表内存储形式**完全一致**（相对
         ``ingest_source.source_path`` 的 POSIX 路径）。SQL 是纯字符串等值
-        比较，不在这里做绝对 / 相对归一——扫描侧自 ``SourceExecutor`` 修复
-        起写入的就是相对路径；老库里的绝对路径脏数据不做迁移（早期开发，
-        ``SCHEMA_VERSION = 0``），删库重建即可。
+        比较，不在这里做绝对 / 相对归一——扫描侧写入的本来就是相对路径。
+        库里的脏路径没有兼容 / 清洗路径：删库重新扫描即可（本项目不做数据
+        迁移，见 ``Connector`` 的 schema 版本闸门 ``SchemaVersionError``）。
+
+        调用方通常还要问一次缓存库（``CandidateRepository.existing_paths``），
+        两边合起来才是"见过的路径"。
 
         Raises:
             ValueError: 去重后的路径数超过单次查询的 SQLite 变量上限
                 (``MAX_PATHS_PER_QUERY``)。调用方需要自行分块后再调用，
                 而不是期望本方法静默返回全量路径。
         """
-        if not paths:
-            return paths
+        unique_paths = unique_batch(paths, what="existing_asset_paths() batch")
+        if not unique_paths:
+            return set()
 
-        unique_paths = list(dict.fromkeys(paths))
-        if len(unique_paths) > MAX_PATHS_PER_QUERY:
-            raise ValueError(
-                "find_missing_paths() received {} unique paths, exceeding "
-                "SQLite per-query variable limit ({}). "
-                "Split into batches before calling.".format(
-                    len(unique_paths), MAX_PATHS_PER_QUERY
-                )
-            )
-
-        ph = placeholders(len(unique_paths))
-
-        params = (source_id, *unique_paths)
-        rows_assets = self._fetchall(
+        rows = self._fetchall(
             f"SELECT file_path FROM assets "
-            f"WHERE source_id = ? AND file_path IN ({ph})",
-            params,
+            f"WHERE source_id = ? AND file_path IN "
+            f"({placeholders(len(unique_paths))})",
+            (source_id, *unique_paths),
         )
-        rows_cache = self._fetchall(
-            f"SELECT path FROM asset_candidate_cache "
-            f"WHERE source_id = ? AND path IN ({ph})",
-            params,
-        )
-
-        existing: set[str] = set()
-        if rows_assets:
-            existing.update(row["file_path"] for row in rows_assets)
-        if rows_cache:
-            existing.update(row["path"] for row in rows_cache)
-
-        return [p for p in unique_paths if p not in existing]
-
-    def get_pending_candidates(
-            self, limit: Optional[int] = None
-    ) -> Sequence[AssetCandidateCache]:
-        """获取状态为 pending 的候选记录，按 id 升序。
-
-        limit=None 时使用 _DEFAULT_PENDING_LIMIT，避免无界全量拉取。
-        """
-        effective_limit = _DEFAULT_PENDING_LIMIT if limit is None else limit
-        return self._fetch_all_dtos(
-            AssetCandidateCache,
-            f"SELECT {_CANDIDATE_COLUMNS} FROM asset_candidate_cache "
-            f"WHERE status = ? ORDER BY id LIMIT ?",
-            (CandidateStatus.PENDING.value, effective_limit),
-        )
-
-    def get_candidate_status(
-            self, candidate_id: int
-    ) -> Optional[CandidateStatus]:
-        """返回候选记录的当前状态；不存在时返回 None。
-
-        读路径按 DTO 契约用 ``coerce_enum`` 降级：脏状态不会抛错，
-        会落到 ``pending``（与 schema DEFAULT 一致）。
-
-        供 ImportService 在 finalize_candidate 返回 None 时，
-        判断终态是 SKIPPED（重复导入）还是 FAILED（真失败）。
-        """
-        row = self._fetchone(
-            "SELECT status FROM asset_candidate_cache WHERE id = ?",
-            (candidate_id,),
-        )
-        if row is None:
-            return None
-        return coerce_enum(
-            row["status"], CandidateStatus, CandidateStatus.PENDING
-        )
+        return {row["file_path"] for row in rows}
 
     def get_source_paths(self) -> dict[int, str]:
         """返回 {source_id: source_path}。
@@ -162,280 +122,48 @@ class ImportRepository(BaseRepository):
 
     # ---------- 写 ----------
 
-    def create_candidate_cache_batch(
-            self, candidates: Sequence[AssetCandidateCache]
-    ) -> int:
-        """批量插入资产候选缓存记录，返回**提交尝试**的行数。
-
-        仅写入 ``_CANDIDATE_INSERT_COLUMNS``（uuid / path / source_id /
-        mime_type）；其余列（id / created_at / status / claimed_*）交给
-        schema DEFAULT。``uuid`` 在写路径由 ``UUID→str`` 收口。
-
-        返回值口径
-        ----------
-        返回的是「源存活校验后仍要写入的行数」（``kept``），**不是**
-        ``SELECT COUNT(*)`` 的增量。原因是 INSERT 语句是 ``INSERT OR IGNORE``：
-
-        * 撞 ``(source_id, path)`` 唯一索引的重复行被**静默丢弃**；
-        * 违反列约束的行同样被静默丢弃——最典型的是 ``mime_type=None``
-          撞 ``mime_type TEXT NOT NULL``（``AssetCandidateCache.mime_type``
-          声明为 ``str``，传 ``None`` 属调用方违约）。
-
-        因此"调用了但表里没多出行"不一定是事务没提交：先看是不是被
-        ``OR IGNORE`` 吞掉了。事务边界由 :meth:`BaseRepository._transaction`
-        负责（正常路径 commit、异常 rollback），本方法不做额外处理。
-
-        源存活校验
-        ----------
-        ``asset_candidate_cache.source_id`` 外键指向 ``ingest_source(id)``。
-        扫描任务可能在排队期间赶上源被删除（回收站软删 → 异步 purge），
-        此时盲目插入会撞 ``FOREIGN KEY constraint failed``，把一次正常的
-        "源已消失" 演成事务回滚 + traceback。因此这里先在同一事务内把
-        源已不存在的候选剔除：候选本来就没有宿主，丢掉比报错安全。
-
-        校验与插入处于同一事务（``_WRITE_LOCK`` 覆盖整个上下文），
-        进程内不会有两份写入交叉。
-        """
-        if not candidates:
-            return 0
-
-        params = [
-            (as_uuid_str(c.uuid), c.path, c.source_id, c.mime_type)
-            for c in candidates
-        ]
-        source_ids = sorted({p[2] for p in params})
-
-        with self._transaction() as conn:
-            alive = self._live_source_ids(conn, source_ids)
-            dropped = [p for p in params if p[2] not in alive]
-            if dropped:
-                self.logger.warning(
-                    "Dropped %d candidate(s): source(s) %s no longer exist "
-                    "(deleted while scanning).",
-                    len(dropped), sorted({p[2] for p in dropped}),
-                )
-            kept = [p for p in params if p[2] in alive]
-            # 单出口：with 块内不 return。``_transaction`` 对"块内 return"
-            # 本来就会正常 commit（@contextmanager 走的是恢复 yield 的正常
-            # 路径，不是 throw），这里只是防御未来事务实现变化（try/finally
-            # 外部 commit、加 retry / 嵌套事务等），并让日志与返回值共用
-            # 同一处出口。
-            if kept:
-                conn.executemany(_CANDIDATE_INSERT_SQL, kept)
-
-        self.logger.debug(
-            "Inserted %d candidate cache records (ignored duplicates if any).",
-            len(kept),
-        )
-        return len(kept)
-
-    @staticmethod
-    def _live_source_ids(
-            conn: sqlite3.Connection, source_ids: Sequence[int]
-    ) -> set[int]:
-        """在给定连接（事务）内查回仍然有效（未软删）的 source id。"""
-        if not source_ids:
-            return set()
-        ph = placeholders(len(source_ids))
-        rows = conn.execute(
-            "SELECT id FROM ingest_source "
-            f"WHERE id IN ({ph}) AND is_deleted = 0",
-            tuple(source_ids),
-        ).fetchall()
-        return {row[0] for row in rows}
-
-    def create_asset(self, dto: AssetCreate) -> Optional[UUID]:
-        """插入新资产记录，成功返回资产 uuid；失败返回 None。
+    def insert_asset(self, dto: AssetCreate) -> AssetInsertResult:
+        """插入一条资产记录，并把结局分类给调用方。
 
         契约：仓储**不暴露** ``assets.id``（内部自增键），对外标识统一用
         ``uuid``（见 ``asset.py`` 的接口契约与 ``dto/CONVENTIONS.md`` ·
         UUID 统一）。
+
+        为什么把"重复"和"失败"分开：候选的终态不一样（``skipped`` 而不是
+        ``failed``），而这个区分只有 SQL 层说得准（唯一约束冲突）。分类留在
+        这里，调用方只负责把结局翻译成候选状态——它不需要知道
+        ``sqlite3.IntegrityError`` 这回事。
+
+        注意：本方法只写**主库**。候选状态是缓存库的另一条连接，必须在事务
+        之外由调用方写（见 :class:`CandidateRepository` 的模块文档：中间崩掉
+        时候选仍是 pending，下一轮会撞唯一约束落成 ``skipped``）。
         """
         try:
             with self._transaction() as conn:
                 conn.execute(_INSERT_ASSET_SQL, dto.to_insert_params())
-            return dto.uuid
-        except Exception as e:
-            self.logger.error(
-                "Failed to create asset (uuid=%s): %s", dto.uuid, e
-            )
-            return None
-
-    def claim_next_candidate(
-            self, worker_id: str
-    ) -> Optional[AssetCandidateCache]:
-        """原子性地领取一条 pending 状态的候选记录，标记为 processing。"""
-        claimed_at = now_str()
-
-        pending = CandidateStatus.PENDING.value
-        processing = CandidateStatus.PROCESSING.value
-
-        update_sql = """
-            UPDATE asset_candidate_cache
-            SET status = ?, claimed_by = ?, claimed_at = ?
-            WHERE id = ? AND status = ?
-        """
-        select_id_sql = (
-            "SELECT id FROM asset_candidate_cache "
-            "WHERE status = ? ORDER BY id LIMIT 1"
-        )
-        fetch_sql = (
-            f"SELECT {_CANDIDATE_COLUMNS} FROM asset_candidate_cache "
-            f"WHERE id = ?"
-        )
-
-        while True:
-            with self._transaction() as conn:
-                row = conn.execute(select_id_sql, (pending,)).fetchone()
-                if not row:
-                    return None
-                candidate_id = row["id"]
-                cursor = conn.execute(
-                    update_sql,
-                    (processing, worker_id, claimed_at, candidate_id, pending),
-                )
-                if cursor.rowcount == 0:
-                    # 被其它 worker 抢走，重试
-                    continue
-                full_row = conn.execute(
-                    fetch_sql, (candidate_id,)
-                ).fetchone()
-                if full_row is None:
-                    return None
-                return AssetCandidateCache.from_row(full_row)
-
-    def finalize_candidate(
-            self,
-            candidate_id: int,
-            dto: AssetCreate,
-    ) -> Optional[UUID]:
-        """在一个事务里完成「插入资产 + 候选置终态」。
-
-        返回值 / 候选终态：
-        - 插入成功                → 返回 ``dto.uuid``（资产对外标识），候选置 DONE
-        - 唯一约束冲突（重复导入）→ 返回 None，候选置 SKIPPED
-        - 其他异常                → 返回 None，候选置 FAILED
-
-        契约：仓储不暴露 ``assets.id``（内部自增键），返回值是资产 uuid。
-
-        注意：异常/IntegrityError 时外层 with 已经 rollback 完成，
-        再通过 _safe_set_candidate_status 用独立事务落状态，
-        避免状态更新被回滚吃掉（原实现的 P0）。
-        """
-        try:
-            with self._transaction() as conn:
-                conn.execute(_INSERT_ASSET_SQL, dto.to_insert_params())
-                conn.execute(
-                    _UPDATE_CANDIDATE_STATUS_SQL,
-                    (CandidateStatus.DONE.value, candidate_id),
-                )
-            return dto.uuid
+            return AssetInsertResult(AssetInsertStatus.INSERTED, dto.uuid)
 
         except sqlite3.IntegrityError as e:
             msg = str(e).lower()
             if "unique" in msg:
-                # 命中 assets.uuid / idx_assets_active_hash /
-                # idx_assets_source_file_path_active → 重复导入
+                # 命中 assets.uuid / idx_assets_source_file_path_active
+                # → 重复导入
                 self.logger.info(
-                    "Duplicate asset; marking candidate as skipped "
-                    "(candidate_id=%s, uuid=%s, file_path=%s, source_id=%s): %s",
-                    candidate_id, dto.uuid, dto.file_path, dto.source_id, e,
+                    "Duplicate asset; nothing inserted "
+                    "(uuid=%s, file_path=%s, source_id=%s): %s",
+                    dto.uuid, dto.file_path, dto.source_id, e,
                 )
-                self._safe_set_candidate_status(
-                    candidate_id, CandidateStatus.SKIPPED
-                )
-                return None
+                return AssetInsertResult(AssetInsertStatus.DUPLICATE)
 
             # 其它 IntegrityError（NOT NULL / CHECK 等）→ 真失败
             self.logger.exception(
-                "IntegrityError not caused by uniqueness "
-                "(candidate_id=%s, uuid=%s): %s",
-                candidate_id, dto.uuid, e,
+                "IntegrityError not caused by uniqueness (uuid=%s): %s",
+                dto.uuid, e,
             )
-            self._safe_set_candidate_status(
-                candidate_id, CandidateStatus.FAILED
-            )
-            return None
+            return AssetInsertResult(AssetInsertStatus.FAILED)
 
         except Exception as e:
             self.logger.exception(
-                "finalize_candidate failed (candidate_id=%s, uuid=%s): %s",
-                candidate_id, dto.uuid, e,
+                "insert_asset failed (uuid=%s): %s", dto.uuid, e,
             )
-            self._safe_set_candidate_status(
-                candidate_id, CandidateStatus.FAILED
-            )
-            return None
-
-    # noinspection broad-exception
-    def _safe_set_candidate_status(
-            self, candidate_id: int, status: CandidateStatus
-    ) -> None:
-        """在独立事务里更新候选状态；失败只记录日志，不再向上抛。
-
-        必须在外层 _transaction 之外调用：_execute 会取 _WRITE_LOCK 并 commit，
-        在活动事务内调用会被 BaseRepository 主动拒绝。
-        """
-        try:
-            self._execute(
-                _UPDATE_CANDIDATE_STATUS_SQL,
-                (status.value, candidate_id),
-            )
-        except Exception:
-            self.logger.exception(
-                "Failed to set candidate %s status=%s; "
-                "recover_stale_candidates will eventually recycle it.",
-                candidate_id, status.value,
-            )
-
-    def recover_stale_candidates(self, timeout_seconds: int = 3600) -> int:
-        """回收长时间停留在 processing 状态的候选记录，重置为 pending。"""
-        cutoff = cutoff_str(timedelta(seconds=timeout_seconds))
-
-        with self._transaction() as conn:
-            cursor = conn.execute(
-                "UPDATE asset_candidate_cache "
-                "SET status = ?, claimed_by = NULL, claimed_at = NULL "
-                "WHERE status = ? "
-                "  AND (claimed_at IS NULL OR claimed_at < ?)",
-                (
-                    CandidateStatus.PENDING.value,
-                    CandidateStatus.PROCESSING.value,
-                    cutoff,
-                ),
-            )
-            recovered = cursor.rowcount
-
-        if recovered:
-            self.logger.info(
-                "Recovered %d stale candidate(s) (timeout=%ds).",
-                recovered, timeout_seconds,
-            )
-        else:
-            self.logger.debug(
-                "No stale candidates to recover (timeout=%ds).",
-                timeout_seconds,
-            )
-        return recovered
-
-    def update_candidate_status(
-            self, candidate_id: int, status: CandidateStatus
-    ) -> None:
-        """更新候选缓存的状态。入参使用 CandidateStatus，禁止裸字符串。"""
-        current = self.get_candidate_status(candidate_id)
-        if current is not None and not current.can_transition_to(status):
-            raise ValueError(
-                f"illegal transition: {current.value} -> {status.value} "
-                f"(candidate_id={candidate_id})"
-            )
-
-        self._execute(
-            _UPDATE_CANDIDATE_STATUS_SQL,
-            (status.value, candidate_id)
-        )
-
-    def mark_candidate_done(self, candidate_id: int) -> None:
-        self.update_candidate_status(candidate_id, CandidateStatus.DONE)
-
-    def mark_candidate_failed(self, candidate_id: int) -> None:
-        self.update_candidate_status(candidate_id, CandidateStatus.FAILED)
+            return AssetInsertResult(AssetInsertStatus.FAILED)

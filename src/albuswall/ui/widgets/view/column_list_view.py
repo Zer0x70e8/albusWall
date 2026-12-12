@@ -8,7 +8,9 @@
 from PySide6.QtGui import (
     QPainter, QRegion, QWheelEvent, QFontMetrics,
 )
-from PySide6.QtWidgets import QAbstractItemView, QStyleOptionViewItem, QStyle
+from PySide6.QtWidgets import (
+    QAbstractItemView, QStyle, QStyleOption, QStyleOptionViewItem,
+)
 from PySide6.QtCore import (
     Qt, QRect, QPoint, QModelIndex,
     QItemSelectionModel, QItemSelection, QPersistentModelIndex, Property
@@ -438,7 +440,32 @@ class ColumnListView(QAbstractItemView):
         self.viewport().update()
 
     # ========== 绘制（只画视口内的项） ==========
+    def _paint_island_background(self) -> None:
+        """把**样式表给这一层的底**画出来（浮岛卡片：圆角 / 描边 / 底色）。
+
+        本类自己接管了 ``paintEvent``，基类那条"样式表自动铺底"的路径就不再生效
+        —— 于是主题里 ``#ColumnListView { background-color: …; border-radius: … }``
+        永远画不出来。``PE_Widget`` 正是 QSS 画容器底的原语，这里补一笔即可：
+        圆角 / 描边 / hover / focus 仍全部由主题决定（见 main_window.qss §1.13），
+        代码里没有一个色值。
+        """
+        painter = QPainter(self.viewport())
+        try:
+            option = QStyleOption()
+            option.initFrom(self)
+            self.style().drawPrimitive(
+                QStyle.PrimitiveElement.PE_Widget,
+                option,
+                painter,
+                self,
+            )
+        finally:
+            painter.end()
+
     def paintEvent(self, event):
+        # 样式表给这一层的底（圆角 / 描边 / 底色，见 main_window.qss §1.13）
+        self._paint_island_background()
+
         model = self.model()
         if not model:
             return

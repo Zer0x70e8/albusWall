@@ -30,6 +30,14 @@ def json_loads_list(raw: Any) -> List[str]:
     return [str(x) for x in parsed]
 
 
+def json_loads_dicts(raw: Any) -> List[Dict[str, Any]]:
+    """JSON 数组 → ``list[dict]``；非数组 / 非对象元素一律丢弃（读路径降级）。"""
+    parsed = decode_json(raw) if isinstance(raw, str) else raw
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
 def json_loads_dict(raw: Any) -> Optional[Dict[str, Any]]:
     if isinstance(raw, dict):
         return raw

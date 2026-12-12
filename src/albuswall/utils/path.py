@@ -34,6 +34,39 @@ def is_valid_mount_point(mount_point: str) -> bool:
     return False
 
 
+#: 设备标识可以接受的写法（**只校验形态**，不判断设备是否存在 / 是否已插入）。
+#:
+#: * ``/dev/sda1`` / ``/dev/disk/by-uuid/...``  —— Linux 设备节点；
+#: * ``UUID=...`` / ``LABEL=...`` / ``PARTUUID=...`` / ``PARTLABEL=...``
+#:   —— ``mount(8)`` 原生支持的标签写法（最佳选择：设备名会变，UUID 不会）；
+#: * ``//server/share`` / ``\\\\server\\share`` —— SMB / CIFS 共享；
+#: * ``Z:`` / ``Z:\\``                          —— Windows 卷；
+#: * ``disk2s1``                                —— macOS 的 ``diskutil`` 标识。
+_DEVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r'^/dev/\S+$'),
+    re.compile(r'^(UUID|LABEL|PARTUUID|PARTLABEL)=\S+$'),
+    re.compile(r'^//[^/\s]+/[^\s]+$'),
+    re.compile(r'^\\\\[^\\\s]+\\[^\s]+$'),
+    re.compile(r'^[A-Za-z]:\\?$'),
+    re.compile(r'^disk\d+(s\d+)?$'),
+)
+
+
+def is_valid_device(device: str) -> bool:
+    """检查设备标识的**形态**是否可接受（不探测设备是否存在）。
+
+    设备是否真的插着、是否可挂载，是操作系统的事实，只能在
+    ``infrastructure.mount.detect`` 里判断 —— 这里只挡明显写错的输入
+    （空串 / 混杂空格 / 随手打的路径），让配置错误在建源时就暴露。
+    """
+    if not device or not device.strip():
+        return False
+    spec = device.strip()
+    if any(ch in spec for ch in ("\n", "\r", "\t")):
+        return False
+    return any(pattern.match(spec) for pattern in _DEVICE_PATTERNS)
+
+
 def iter_files_depth_first(
         root: Union[str, Path],
         max_depth: Optional[int] = None,
