@@ -2,9 +2,19 @@
 -- AlbusWall 媒体库初始建表脚本（幂等）
 -- 创建表、索引、约束、触发器，保证数据完整性和查询性能
 --
--- 这是库的**唯一形态**：没有旧版兼容、没有迁移脚本。结构一变就改这里并把
--- ``infrastructure/database/connector.py`` 的 ``SCHEMA_VERSION`` +1；版本对不上
--- 的旧库会被直接拒绝启动（只能删库重建），见该模块的 ``SchemaVersionError``。
+-- 这是库的**当前形态**：新建的库永远按本脚本一次建成。结构一旦变化，三件事
+-- 要一起做，缺一不可：
+--
+--   1. 改本脚本（它只描述当前形态，不留旧列 / 旧索引的兼容写法）；
+--   2. 把 ``infrastructure/database/connector.py`` 的 ``SCHEMA_VERSION`` +1；
+--   3. 在 ``infrastructure/database/migrations/`` 下放一个
+--      ``v{旧}_to_v{新}.py``，把旧库搬到新形态。
+--
+-- 旧库由 ``Connector`` 按第 3 步的脚本自动升级（**升级时会打印 WARNING**，
+-- 每一次升级记进 ``schema_migrations``）；库比代码新则抛 ``SchemaVersionError``
+-- 拒绝启动（不提供降级）。版本号本身落在 ``PRAGMA user_version`` 上，元数据
+-- （建库时间 / 最近一次 schema 变更 / 最近一次动它的程序版本）落在
+-- ``schema_meta``，见文件末尾第 10 节。
 --
 -- 全局约定：
 --   - 所有时间字段均为 TEXT，ISO-8601 格式（UTC），由 SQLite 默认值生成
@@ -72,7 +82,8 @@ CREATE TABLE IF NOT EXISTS ingest_source (
     deleted_at              TEXT,
     created_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
     modified_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
-    -- 值域变更 = 改这里 + 升 SCHEMA_VERSION；老库不兼容，删库重建即可。
+    -- 值域变更 = 改这里 + 升 SCHEMA_VERSION + 一个 v{旧}_to_v{新}.py 迁移脚本
+    -- （CHECK 约束 ALTER 不了，迁移脚本得重建 ingest_source 表）。
     CONSTRAINT chk_file_type_check CHECK (file_type_check IN ('suffix', 'magic', 'off', 'magic_lax')),
     CONSTRAINT chk_auto_mount_bool CHECK (auto_mount IN (0,1)),
     CONSTRAINT chk_subfolder_recursion_bool CHECK (subfolder_recursion IN (0,1)),
@@ -308,6 +319,37 @@ CREATE TABLE IF NOT EXISTS asset_tags (
 -- 9. 资产候选缓存表**不在这里**：它是派生数据（处理完即可清理），住独立的
 --    缓存库 ``cache_schema.sql``，删掉只丢进度。主库只放用户数据。
 -- -----------------------------------------------------------------------------
+
+-- -----------------------------------------------------------------------------
+-- 10. schema 元数据表
+--     版本号本身落在 ``PRAGMA user_version``（和建表/迁移同事务、原子）；
+--     这两张表是给人和排查用的"账面记录"，由
+--     ``connector.record_schema_metadata`` 在**建库**或**真的迁移过**之后写，
+--     重放幂等的建表脚本时不写（否则"刚刚升级过"会被每次启动冲掉）。
+--
+--     ``schema_meta`` 的键（全部 TEXT 值）：
+--       - schema_version      ：与 ``PRAGMA user_version`` 一致，方便直接用 SQL 查
+--       - created_at          ：这个库第一次建成的时间（UTC ISO-8601）
+--       - schema_updated_at   ：最近一次 schema 变更（建库 / 迁移）的时间
+--       - app_version         ：最近一次建库 / 迁移它的**程序**版本（排查用：
+--                               「这个库被哪个版本的程序动过」）
+--     ``schema_migrations``：每一次升级一行，回答"v几搬到v几、谁搬的、什么时候"。
+--       ``script`` 是迁移脚本文件名（``migrations`` 目录下的 ``.py``）。
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key        TEXT PRIMARY KEY,               -- 元数据键，见上方键表
+    value      TEXT NOT NULL,                  -- 值（版本号 / 版本串 / ISO-8601 时间）
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now'))  -- 这一行最后被写的时间
+);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_version INTEGER NOT NULL,             -- 升级前的 schema 版本
+    to_version   INTEGER NOT NULL,             -- 升级后的 schema 版本
+    script       TEXT    NOT NULL,             -- 执行的迁移脚本文件名
+    app_version  TEXT    NOT NULL,             -- 执行升级的程序版本
+    applied_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now'))  -- 升级时间
+);
 
 -- =============================================================================
 -- 索引 —— 覆盖所有常用查询与排序，确保大数据量下的性能

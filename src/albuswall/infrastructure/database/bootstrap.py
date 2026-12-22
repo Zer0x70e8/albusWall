@@ -5,7 +5,12 @@ from albuswall.configue import configclass
 from albuswall.configue.bootstrap import CONFIG_FILE_NAME, Files, Paths
 from albuswall.core import Application, Container
 
-from .connector import CACHE_SCHEMA_FILE, Connector
+from .connector import (
+    CACHE_SCHEMA_FILE,
+    CACHE_SCHEMA_VERSION,
+    SCHEMA_VERSION,
+    Connector,
+)
 
 
 # noinspection bad-assignment
@@ -49,6 +54,15 @@ def register_database(
     为什么缓存库是独立文件：它的内容（导入候选）是派生数据——整份删掉只会
     丢导入进度，不会丢用户数据。它和主库之间没有外键（跨库约束表达不出来），
     因此也不存在"删了缓存库会破坏主库"的引用。
+
+    两个库的**版本策略**也是分开的（在各自的 Connector 上声明）：
+
+    * 主库：``schema_version=SCHEMA_VERSION`` + ``migrate=True``。库比代码旧时
+      按 ``migrations`` 目录的更新脚本自动升级（并打印 WARNING），库比代码新则
+      拒绝启动。
+    * 缓存库：``schema_version=CACHE_SCHEMA_VERSION`` +
+      ``rebuild_on_mismatch=True``。版本对不上就整份删掉按缓存 schema 重建
+      （并打印 WARNING）—— 派生数据不写迁移脚本。
     """
     def _make_connector() -> Connector:
         # 类视图读默认命名空间里的 ``[files] db`` / ``[path] data``：
@@ -57,15 +71,19 @@ def register_database(
         return Connector(
             Paths().data / Files().db,
             must_exist=bool(_settings()["must_exist"]),
+            schema_version=SCHEMA_VERSION,
+            migrate=True,
         )
 
     def _make_cache_connector() -> Connector:
         # 缓存库落在 ``[path] cache``（"可以随时重建的派生文件"目录），
-        # 用缓存库自己的 schema；``must_exist`` 不适用：缓存库天生可缺，
-        # 缺了就当空的建出来。
+        # 用缓存库自己的 schema 和**自己的**版本号；``must_exist`` 不适用：
+        # 缓存库天生可缺，缺了就当空的建出来。
         return Connector(
             Paths().cache / Files().cache_db,
             schema_file=CACHE_SCHEMA_FILE,
+            schema_version=CACHE_SCHEMA_VERSION,
+            rebuild_on_mismatch=True,
         )
 
     container.register("db", _make_connector, returns=Connector)

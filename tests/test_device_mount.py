@@ -11,8 +11,9 @@
   要报错、命令参数按平台组对；
 * ``privilege_candidates``：三平台"向用户要权限"的通道顺序；
 * ``DeviceTriggerService``：只在状态**翻转**时回调，持续在场不反复唤醒；
-* ``Connector`` 的 schema 版本闸门：旧库（``target_path`` 时代）**不迁移**，
-  直接抛 ``SchemaVersionError``；新建库被盖章成当前 ``SCHEMA_VERSION``；
+* ``Connector`` 的 schema 版本闸门：旧库（``target_path`` 时代）按
+  ``migrations`` 的更新脚本升级，**没有脚本就走不了** —— 抛
+  ``MigrationPathError`` 并原样留着库文件；新建库被盖章成当前 ``SCHEMA_VERSION``；
 * ``SourceStateService``：设备不在场不跟踪、挂载成功才跟踪、显式挂载失败
   抛 ``SourceMountFailed``。
 """
@@ -32,7 +33,7 @@ from albuswall.infrastructure.database.connector import (
     DEFAULT_SCHEMA_FILE,
     SCHEMA_VERSION,
     Connector,
-    SchemaVersionError,
+    MigrationPathError,
 )
 from albuswall.infrastructure.mount import device_trigger as device_trigger_mod
 from albuswall.infrastructure.mount.detect import MountedVolume
@@ -415,7 +416,7 @@ def test_device_trigger_probe_errors_are_treated_as_absent():
 
 
 # --------------------------------------------------------------------------- #
-# schema 版本闸门：不迁移旧库，版本对不上就直接拒绝
+# schema 版本闸门：版本对不上没路可走就拒绝，绝不悄悄改造旧库
 # --------------------------------------------------------------------------- #
 
 _LEGACY_INGEST_SOURCE = """
@@ -442,11 +443,12 @@ CREATE TABLE ingest_source (
 """
 
 
-def test_legacy_database_is_rejected_not_migrated(tmp_path):
+def test_legacy_database_without_a_migration_path_is_rejected(tmp_path):
     """旧结构的库（``user_version=0`` + 有表）必须**报错**，不能被悄悄改造。
 
-    这是「不留兼容代码」的唯一可观测契约：闸门一旦失守，旧列集会在某条
-    SQL 上炸得莫名其妙，所以这里钉死异常类型、两个版本号与提示里的文件路径。
+    版本比代码旧时程序会按 ``migrations`` 的更新脚本升级；但 ``v0`` 这种
+    "有表却没盖过版本号"的库没有、也不该有迁移脚本（那是更早年代的手工产物），
+    所以缺脚本时必须拒绝：不猜结构、不重放建表脚本，库文件原样留着。
     """
     db_file = tmp_path / "data" / "db.db"
     db_file.parent.mkdir(parents=True)
@@ -462,16 +464,26 @@ def test_legacy_database_is_rejected_not_migrated(tmp_path):
 
     connector = Connector(db_file, schema_file=DEFAULT_SCHEMA_FILE)
     try:
-        with pytest.raises(SchemaVersionError) as excinfo:
+        with pytest.raises(MigrationPathError) as excinfo:
             connector.connect()
-        assert excinfo.value.found == 0
-        assert excinfo.value.expected == SCHEMA_VERSION
+        assert "v0" in str(excinfo.value)
+        assert "v1" in str(excinfo.value)
         assert str(db_file.resolve()) in str(excinfo.value)
     finally:
         connector.close()
 
-    # 拒绝之后库文件原样留着（不删除、不改造），等用户自己决定。
+    # 拒绝之后库文件原样留着（不删除、不改造、版本号也没被盖章）。
     assert db_file.exists()
+    untouched = sqlite3.connect(db_file)
+    try:
+        assert untouched.execute("PRAGMA user_version").fetchone()[0] == 0
+        columns = {
+            row[1]
+            for row in untouched.execute("PRAGMA table_info(ingest_source)")
+        }
+        assert "target_path" in columns, "被拒绝的库不该被改过结构"
+    finally:
+        untouched.close()
 
 
 def test_new_database_is_stamped_with_current_schema_version(tmp_path):

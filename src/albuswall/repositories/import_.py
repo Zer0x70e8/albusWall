@@ -88,8 +88,8 @@ class ImportRepository(BaseRepository):
         路径语义：必须与表内存储形式**完全一致**（相对
         ``ingest_source.source_path`` 的 POSIX 路径）。SQL 是纯字符串等值
         比较，不在这里做绝对 / 相对归一——扫描侧写入的本来就是相对路径。
-        库里的脏路径没有兼容 / 清洗路径：删库重新扫描即可（本项目不做数据
-        迁移，见 ``Connector`` 的 schema 版本闸门 ``SchemaVersionError``）。
+        库里的脏路径没有兼容 / 清洗路径：schema 迁移只搬**结构**不洗**数据**，
+        脏行要靠重新扫描覆盖（旧行软删除后重新导入即为新路径）。
 
         调用方通常还要问一次缓存库（``CandidateRepository.existing_paths``），
         两边合起来才是"见过的路径"。

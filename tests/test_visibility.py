@@ -1032,8 +1032,12 @@ def test_visibility_commands_and_flags_are_registered():
 # --------------------------------------------------------------------------- #
 
 def test_schema_version_covers_the_hidden_columns(media_db):
-    """``is_hidden`` 是 schema 的一部分：版本号必须跟着走（无迁移策略）。"""
-    assert SCHEMA_VERSION >= 2
+    """``is_hidden`` 是 schema 的一部分：版本号必须跟着走。
+
+    版本号从 v1 重新起算（v1 = 第一个带迁移通道的版本），``is_hidden`` 就在这个
+    形态里；此后每次结构变更都要 +1 并配一个 ``v{旧}_to_v{新}.py``。
+    """
+    assert SCHEMA_VERSION >= 1
     columns = {
         row["name"] for row in media_db.connect().execute(
             "PRAGMA table_info(assets)").fetchall()

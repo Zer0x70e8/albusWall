@@ -370,6 +370,7 @@ favorite_icon    = favorite_icon.svg
 library_deleted  = library_deleted.svg   # album page bottom bar: trash
 library_offline  = library_offline.svg   # … not mounted
 library_hidden   = library_hidden.svg    # … hidden by the user
+unsupported_media_icon = unsupported_media_icon.svg  # no-preview placeholder
 ```
 
 ```ini
@@ -407,13 +408,26 @@ Consequences worth knowing:
   fall back to `default`).
 - **Every icon is configurable.** A button/target asks the theme for a *logical
   name* (`album_button`, `search_button`, `more_button`, `favorite_icon`,
-  `app_icon`, and the three album-page library views: `library_deleted`,
-  `library_offline`, `library_hidden`); the file name comes from
+  `app_icon`, the three album-page library views: `library_deleted`,
+  `library_offline`, `library_hidden`, and the no-preview placeholder
+  `unsupported_media_icon`); the file name comes from
   `[files] <same key>`, the directory from `[path] icons`. Rename the file there,
   or point the `[ui]` key at any absolute path. The three library icons are
   resolved by `AlbumPresenter.apply_theme` (re-resolved on every theme switch)
   and land in `ItemRole.Icon` as file paths; a row without one simply shows its
   title.
+- **The "no preview" placeholder is appearance-only config.** Where a picture
+  would be, an asset with **no** preview (video, audio, document, an image
+  format we cannot decode) draws an icon plus a caption instead of an empty
+  cell. Both are settings in `[ui]`: `unsupported_media_icon` (default: the
+  bundled `unsupported_media_icon.svg`, a crying media file) and
+  `unsupported_media_text` (default `{kind}`, replaced by the media kind —
+  `image` / `video` / `audio` / `document` / `unknown`). Leave a row empty to
+  drop that half, or both to turn the placeholder off. **Whether** something can
+  be previewed is *not* configurable: that answer comes from the asset format
+  (`albuswall.service.media`), and a cell that merely has no thumbnail yet (or
+  whose file is missing) stays blank so "not loaded" and "cannot be previewed"
+  never look alike.
 - The defaults of the declaration classes (`ThemeConfig`, `Paths`, `Files`) are
   byte-for-byte the shipped `conf.ini` / `ui.ini` expressions, so a config file
   is optional — `tests/test_configue/test_declaration_only.py`
@@ -811,15 +825,52 @@ path an asset, or already queued?") and the import writes the asset, then the
 candidate's final state — two commits into two files, with no cross-database
 transaction.
 
-The schema has **exactly one shape** — there is no migration code. Structure
-changes edit `resources/sql/*.sql` and bump `SCHEMA_VERSION` in
-`infrastructure/database/connector.py`, which stamps each database's
-`PRAGMA user_version`. A file whose `user_version` differs raises
-`SchemaVersionError` at connect time instead of being quietly patched:
-delete it (the cache database always; the main database means a re-scan) and
-the next start recreates it from the packaged script.
-`scripts/rebuild_test_dir_db.py` does that for the `test_dir/` sandbox while
-copying the old rows over, which is handy right after a schema bump.
+Both databases carry a schema version in `PRAGMA user_version`, and each one is
+its **own** number: `SCHEMA_VERSION` for the main database and
+`CACHE_SCHEMA_VERSION` for the cache database (both `1` in
+`infrastructure/database/connector.py`). The packaged `resources/sql/*.sql`
+always describes the **current** shape, and opening a file compares its
+`user_version` against the number the code expects:
+
+* **equal** — normal start. The idempotent schema script is replayed (it heals
+  indexes/triggers someone dropped by hand) without touching the version or
+  the metadata;
+* **the file is older** — the main database is upgraded by the update scripts in
+  `infrastructure/database/migrations/`, one version step at a time. A
+  migration script is a `.py` file whose **filename is the version range**:
+  `v{from}_to_v{to}.py` (optionally `_description`), and it exposes
+  `upgrade(conn)`. Each step runs in its own transaction with foreign keys off,
+  is verified with `PRAGMA foreign_key_check`, then stamps the new version and
+  is recorded in `schema_migrations`; a failing step is rolled back whole and
+  raises `MigrationError`. **Every upgrade prints WARNINGs** (one before, one per
+  script, one after) — a database file being rewritten is not a debug-level
+  event. A missing script raises `MigrationPathError`: the code never guesses a
+  version jump;
+* **the file is newer** — `SchemaVersionError` and no start. An old build does
+  not touch a database a newer build wrote (there is no downgrade path); update
+  the program instead.
+
+The cache database is derived data, so it never migrates: on any version
+mismatch (older *or* newer) its file is deleted and rebuilt from `cache.sql`
+with a WARNING, and the lost rows are just files the next scan re-queues.
+
+`scripts/rebuild_test_dir_db.py` is the escape hatch for the `test_dir/`
+sandbox — it rebuilds a database at the current schema while copying the old
+rows over, for the case the automatic path refuses (version newer than the
+code, or a migration script not written yet).
+
+Besides the version number, both databases keep a `schema_meta` table with the
+bookkeeping a version number alone cannot answer: `schema_version`,
+`created_at`, `schema_updated_at` and `app_version` (the **program** version
+that created or last upgraded the file), plus `schema_migrations` — one row per
+upgrade (`from_version`, `to_version`, `script`, `app_version`, `applied_at`).
+Those rows are written only when a database is created or actually upgraded,
+never by the replayed schema script.
+
+A schema change therefore touches three things together: edit
+`resources/sql/*.sql`, bump `SCHEMA_VERSION` (or `CACHE_SCHEMA_VERSION`), and
+drop a `v{old}_to_v{new}.py` into `migrations/` — the last one only for the
+main database; the cache database gets the bump and the rebuild.
 
 Seeding (`infrastructure.seed`) copies the packaged templates into
 `${path:config}` **only when they are missing** — an existing file is never

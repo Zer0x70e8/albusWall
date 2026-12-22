@@ -76,8 +76,10 @@ class IngestSource:
     * ``device`` / ``mount_point`` / ``fs_type`` / ``mount_options``
       = 设备源的四个配置字段（DB 列同名）。历史列 ``target_path`` 已彻底删除
       （它同时被当成"设备"和"挂载目标目录"，是 device/mount_point 分家的起因）；
-      库里没有这一列，读路径也不做任何旧列兜底 —— 旧库由
-      ``Connector`` 的版本闸门直接拒绝，见 ``SchemaVersionError``。
+      库里没有这一列，读路径也不做任何旧列兜底 —— 旧库由 ``Connector`` 按
+      ``infrastructure/database/migrations`` 的更新脚本升到当前形态（升级会打印
+      WARNING），库里的结构永远只有当前这一种；库比代码新则拒绝启动，见
+      ``SchemaVersionError``。
     * ``title / description / tags / created_at / modified_at``
       = 原 ViewDTO 的展示字段；
     * 语义方法（``is_config_void`` / ``is_reachable`` / ``is_void`` /

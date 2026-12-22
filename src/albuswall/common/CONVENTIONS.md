@@ -45,13 +45,22 @@ SQLite 的 `CHECK` 约束**无法 ALTER**，所以"加一个枚举值"必然同�
 - **存储层变 / 不变**：只改 `chk_file_type_check` 白名单。`asset_candidate_cache` **不**加
   `type_check` / `skip_reason` 列（`candidate.source_id` 已能反查源配置，`type_check` 由
   `ImportService` 每轮内存快照带给进程池）；`assets` / `ingest_source` 其他列、索引、触发器、
-  FK 全不动；**不迁移任何数据**（历史 `file_types` 的 `"jpg"` / `".jpg"` / `"*.jpg"` 与脏路径
-  都只在读取路径归一）。
-- **老库红线（已收紧为"直接拒绝"）**：任何 schema 结构变化都要把
-  `infrastructure/database/connector.py` 的 `SCHEMA_VERSION` +1，只改建表脚本；
-  库里的 `PRAGMA user_version` 对不上时 `Connector.connect()` 抛
-  `SchemaVersionError`，唯一升级路径是**删库重建**。仓库里没有、也不要再加
-  `ALTER TABLE` / 数据搬运 / migration 文件——兼容代码只为一次升级存在，之后永远是负担。
+  FK 全不动；**不搬运任何数据行**（历史 `file_types` 的 `"jpg"` / `".jpg"` / `"*.jpg"` 与脏路径
+  都只在读取路径归一）。（这条历史变更发生在还没有迁移通道的年代，所以没留迁移脚本；按下面的
+  现行口径，CHECK 白名单变更要附带一个重建 `ingest_source` 表的 `v{n}_to_v{n+1}.py`。）
+- **老库红线（对后续版本负责）**：任何 schema 结构变化都要**同时**动三处：
+  1. 改建表脚本 `resources/sql/*.sql`（它永远只描述**当前形态**，不留旧列兼容写法）；
+  2. 把 `infrastructure/database/connector.py` 的 `SCHEMA_VERSION` +1
+     （缓存库是 `CACHE_SCHEMA_VERSION`，两者各管各的）；
+  3. 在 `infrastructure/database/migrations/` 下放一个 `v{旧}_to_v{新}.py`（**文件名就是
+     版本区间**，模块暴露 `upgrade(conn)`），把旧库搬上来 —— 这一条**只有主库需要**。
+  库里的 `PRAGMA user_version` 与代码比较后只有三种结果：一致则正常启动；库旧则按上面的
+  脚本一步步升级（**一旦跑了更新脚本就打印 WARNING**，每步一个事务、失败整步回滚，成功
+  记进 `schema_migrations`）；库比代码新则抛 `SchemaVersionError` 拒绝启动（不提供降级）。
+  迁移脚本里**不要**自己 `BEGIN` / `COMMIT` —— 事务由 `Connector` 托管，迁移期间外键是关的
+  （SQLite 重建表必须如此），约束正确性靠每步结束前的 `PRAGMA foreign_key_check` 验收。
+  缺脚本就是 `MigrationPathError`：不猜、不跳版本。缓存库是派生数据，**不写迁移脚本**，
+  版本对不上就整份删掉按缓存 schema 重建（同样打印 WARNING）。
 - **哨兵不放行**：`FileTypeCheckMode.NONE` 仍只是 Python 侧哨兵；`is_void()` 用"排除哨兵"
   （`is NONE`）而不是白名单，保证新增成员默认放行（见 5.1）。
 

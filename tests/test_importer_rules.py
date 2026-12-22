@@ -652,7 +652,9 @@ def test_rules_create_album_and_tags_when_the_asset_lands(databases):
 def test_schema_has_the_import_rules_column(databases):
     from albuswall.infrastructure.database.connector import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION >= 3
+    # v1 是「第一个带迁移通道」的版本，编号从它重新起算；``import_rules`` 就在
+    # 这个形态里，所以当前版本号至少是 1。
+    assert SCHEMA_VERSION >= 1
     columns = {
         row["name"] for row in databases.connector.connect().execute(
             "PRAGMA table_info(ingest_source)").fetchall()

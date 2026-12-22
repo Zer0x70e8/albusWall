@@ -1,11 +1,18 @@
-"""一次性工具：把 test_dir 的库按当前 schema 重建（不做迁移，只搬运数据）。
+"""一次性工具：把 test_dir 的库按当前 schema **重建**（不做迁移，只搬运数据）。
 
 用法：  .venv/bin/python scripts/rebuild_test_dir_db.py [--dry-run]
 
-背景：仓库不再兼容旧库（见 ``connector.SchemaVersionError``），schema 一变
-就必须删库重建。主库里的数据是有价值的（源配置 / 资产行），所以这里按"新
-schema 建表 + 旧库逐表搬数据"来做，而不是真的删掉；缓存库是派生数据，直接
-按缓存 schema 重新建一个空库。
+什么时候用它：程序平时会自动处理版本差异 —— 旧库走
+``infrastructure/database/migrations`` 的更新脚本升级（升级时会打印 WARNING），
+版本比代码新的库直接拒绝启动（``connector.SchemaVersionError``）。这个脚本是
+那条自动通道之外的**逃生口**：迁移路径缺脚本、或者库的版本号比代码还新
+（比如 v1 这次把编号从 3 重新起算）时，用它把库文件整份重建成当前形态。
+
+主库里的数据是有价值的（源配置 / 资产行），所以这里按"新 schema 建表 + 旧库
+逐表搬数据"来做，而不是真的删掉；缓存库是派生数据，直接按缓存 schema 重新
+建一个空库。重建出来的库会同时盖上 ``PRAGMA user_version``（= ``SCHEMA_VERSION``
+/ ``CACHE_SCHEMA_VERSION``）和 ``schema_meta`` 元数据，和程序自己建出来的库
+长得一模一样。
 
 被新 schema 删掉的旧列（历史上只有 ``ingest_source.target_path``）会被丢弃，
 其余任何"旧列在新 schema 里不存在"的情况都会直接报错，要求人工决定。
@@ -58,6 +65,7 @@ def _rebuild(
         *,
         copy_tables: bool,
         dry_run: bool,
+        schema_version: int,
 ) -> dict[str, int]:
     staged = db_path.with_name(db_path.name + ".rebuild")
     if staged.exists():
@@ -101,9 +109,14 @@ def _rebuild(
             finally:
                 old.close()
 
-        from albuswall.infrastructure.database.connector import SCHEMA_VERSION
+        from albuswall.infrastructure.database.connector import (
+            record_schema_metadata,
+        )
 
-        new.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        # 版本号 + 元数据：和 Connector 新建库时写的一模一样（元数据表在
+        # schema 脚本里，刚跑完 executescript 就存在了）。
+        new.execute(f"PRAGMA user_version = {schema_version}")
+        record_schema_metadata(new, schema_version=schema_version, created=True)
         new.commit()
         for table in _tables(new):
             counts.setdefault(
@@ -135,21 +148,29 @@ def main(argv: list[str] | None = None) -> int:
 
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-    print(f"主库  ：{TEST_DIR / 'data' / 'db.db'}")
+    from albuswall.infrastructure.database.connector import (
+        CACHE_SCHEMA_VERSION,
+        SCHEMA_VERSION,
+    )
+
+    print(f"主库  ：{TEST_DIR / 'data' / 'db.db'}（schema v{SCHEMA_VERSION}）")
     main_counts = _rebuild(
         TEST_DIR / "data" / "db.db",
         SQL_DIR / "media_library_schema.sql",
         copy_tables=True,
         dry_run=args.dry_run,
+        schema_version=SCHEMA_VERSION,
     )
     print(f"  行数: {main_counts}")
 
-    print(f"缓存库：{TEST_DIR / 'cache' / 'cache.db'}（派生数据，重建为空）")
+    print(f"缓存库：{TEST_DIR / 'cache' / 'cache.db'}"
+          f"（派生数据，重建为空；schema v{CACHE_SCHEMA_VERSION}）")
     cache_counts = _rebuild(
         TEST_DIR / "cache" / "cache.db",
         SQL_DIR / "cache_schema.sql",
         copy_tables=False,
         dry_run=args.dry_run,
+        schema_version=CACHE_SCHEMA_VERSION,
     )
     print(f"  行数: {cache_counts}")
     print("完成" if not args.dry_run else "完成（dry-run，未改动文件）")

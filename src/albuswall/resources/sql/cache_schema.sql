@@ -10,9 +10,11 @@
 --     ``ingest_source`` 住在主库。跨库约束在这里表达不出来，改成由应用层保证
 --     （扫描前先问源还在不在，见 ``SourceExecutor``）；
 --   * 删库重建 = 删掉 ``[path] cache`` 下的 ``[files] cache_db`` 文件，下次启动
---     会按本脚本重新建表。**schema 变化后这是唯一的升级方式**：本库同样受
---     ``PRAGMA user_version``（= ``connector.SCHEMA_VERSION``）闸门约束，版本
---     对不上时 ``connect()`` 直接报错而不是迁移。
+--     会按本脚本重新建表。**schema 变化后这是唯一的升级方式**，也是自动发生的
+--     方式：本库有自己的版本号 ``connector.CACHE_SCHEMA_VERSION``（存在
+--     ``PRAGMA user_version`` 上，与主库的 ``SCHEMA_VERSION`` 各管各的）。
+--     版本一致就照常打开；对不上（旧或新）时 ``Connector`` 直接删文件按本脚本
+--     重建，并打印 WARNING —— 派生数据不值得写迁移脚本。
 --
 -- 全局约定（与主库一致）：
 --   - 所有时间字段均为 TEXT，ISO-8601 格式（UTC），由 SQLite 默认值生成
@@ -53,6 +55,28 @@ CREATE TABLE IF NOT EXISTS asset_candidate_cache (
     CONSTRAINT chk_candidate_status CHECK (
         status IN ('pending','processing','done','failed','skipped')
     )
+);
+
+-- -----------------------------------------------------------------------------
+-- 2. schema 元数据表（与主库同名同形，connector 用同一段代码写）
+--    本库也会盖版本号（``PRAGMA user_version`` = ``CACHE_SCHEMA_VERSION``）并写
+--    ``schema_meta`` —— 重建之后能查到"这份缓存是哪一版、什么时候、被哪个程序
+--    重建的"。``schema_migrations`` 在本库永远是空的：缓存库不迁移，版本对不上
+--    就整份重建（见文件头）。
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key        TEXT PRIMARY KEY,               -- schema_version / created_at / schema_updated_at / app_version
+    value      TEXT NOT NULL,                  -- 值（版本号 / 版本串 / ISO-8601 时间）
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now'))
+);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_version INTEGER NOT NULL,
+    to_version   INTEGER NOT NULL,
+    script       TEXT    NOT NULL,
+    app_version  TEXT    NOT NULL,
+    applied_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now'))
 );
 
 -- =============================================================================
