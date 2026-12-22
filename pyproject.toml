@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "albuswall"
-version = "1.2.1"
+version = "1.3.0"
 description = "A modular, plugin-driven image gallery for Hyprland ricing screenshots."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -46,11 +46,22 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# "完整安装"就是这个 extra：装了它就有界面，也有做视频缩略图用的那份 ffmpeg。
+#
+# imageio-ffmpeg 是一个**自带 ffmpeg 二进制**的 wheel：视频抽帧（
+# albuswall.utils.video）优先用 PATH 里的 ffmpeg，找不到才退回它自带的那个，
+# 所以装了 ui 之后不必再单独 `apt install ffmpeg`。它是可选的 —— 没有 ffmpeg
+# 时视频只是不出缩略图（走可重试失败，不会把资产烧成"永久失败"）。
 ui = [
-    "pyside6>=6.11.0", # Default UI.
+    # pyside6 是**元包**：它拉 PySide6-Essentials + PySide6-Addons。视频播放用的
+    # QtMultimedia（QMediaPlayer / QVideoSink / QAudioOutput）在 Addons 那一半，
+    # 所以"装了 ui"就有播放能力；只剩 Essentials 的环境会退回去显示抽出来的一帧。
+    "pyside6>=6.11.0", # Default UI (Essentials + Addons: QtWidgets + QtMultimedia).
+    "imageio-ffmpeg>=0.5.1", # Bundled ffmpeg binary: one frame per video for thumbnails.
 ]
 all = [
     "pyside6>=6.11.0",
+    "imageio-ffmpeg>=0.5.1",
 ]
 
 # 开发期依赖：`uv sync` 默认装 dev 组，装好就能直接 `uv run pytest`。

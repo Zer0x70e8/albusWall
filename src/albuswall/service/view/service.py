@@ -469,6 +469,29 @@ class ViewService:
             visibility=self._visibility(visibility),
         )
 
+    def get_cover_asset(
+            self,
+            album_uuid: UUIDLike,
+            *,
+            visibility: Optional[AssetVisibility] = None,
+    ) -> Optional[Asset]:
+        """取相册**封面资产**（不是它的路径）。
+
+        优先级与 :meth:`get_cover_full_path` 完全一致：
+
+        1. ``albums.cover_asset_id`` 指向的显式封面；
+        2. 物理相册内排序意义上的最新资产（见 :meth:`_fallback_cover`）；
+        3. ``None``。
+
+        单独暴露它的理由：封面**该解哪个文件**要看资产类型 —— 视频不能按图解码
+        （``QImageReader`` 读不了容器格式），得换成它那张缩略图。调用方只有拿到
+        资产 uuid 才问得到缩略图路径，光有原图路径是问不到的。
+        """
+        cover = self.get_album_cover(album_uuid, visibility=visibility)
+        if cover is None:
+            cover = self._fallback_cover(album_uuid, visibility=visibility)
+        return cover
+
     def get_cover_full_path(
             self,
             album_uuid: UUIDLike,
@@ -487,9 +510,7 @@ class ViewService:
         ``cover_asset_id`` 是 NULL，成员关系一变就必须按当前成员重新取首项，
         否则封面会一直停在空白上。
         """
-        cover = self.get_album_cover(album_uuid, visibility=visibility)
-        if cover is None:
-            cover = self._fallback_cover(album_uuid, visibility=visibility)
+        cover = self.get_cover_asset(album_uuid, visibility=visibility)
         if cover is None:
             return None
 

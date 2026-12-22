@@ -32,10 +32,13 @@ from typing import TYPE_CHECKING, Literal, Optional
 from urllib.parse import unquote, urlparse
 
 from albuswall.common.enums import FileTypeCheckMode
+from albuswall.common.media import MediaKind
+from albuswall.common.media import match_mime, read_head
 from albuswall.dto.import_ import AssetCandidateCache, AssetCreate
 from albuswall.dto.source.query import MANUAL_SOURCE_ID
 from albuswall.dto.utils import coerce_enum
 from albuswall.log import getLogger
+from albuswall.service.media import plan_for_mime
 
 if TYPE_CHECKING:  # 只为类型标注
     pass
@@ -45,11 +48,13 @@ try:
     # 约定：返回 dict，键包括 width / height / taken_at / exif_json。
     from albuswall.repositories.utils.exif import (
         extract_image_metadata as _shared_extract_image_metadata,
+        extract_video_metadata as _shared_extract_video_metadata,
     )
 
     HAS_EXIF = True
 except ImportError:  # pragma: no cover - 环境缺依赖时的降级路径
     _shared_extract_image_metadata = None  # type: ignore[assignment]
+    _shared_extract_video_metadata = None  # type: ignore[assignment]
     HAS_EXIF = False
 
 __all__ = [
@@ -64,55 +69,23 @@ _logger = getLogger(__name__)
 
 
 # ============================================================
-# 文件头（魔数）识别：内置表，不引第三方依赖
+# 文件头（魔数）识别：表在 ``common/media/magic.py``，这里只做薄封装
 # ============================================================
 #
-# 取舍：内置表 vs ``filetype`` 库。选内置表——进程池里每个候选都要识别一次，
-# 依赖越少冷启动越快；本项目只需要"是不是图片 / 音视频 / PDF"这一档粗粒度
-# 判断，识别不出的边缘格式由 ``MAGIC_LAX`` 兜底成 application/octet-stream。
+# 魔数表**不在本模块**：它属于"资产是什么格式"这件事，已经被收敛到
+# ``albuswall.common.media``（枚举 + 后缀 / 能力规格表 + 魔数表一处定义）。
+# 导入链路只要"按策略读不读文件头、读不出时跳过还是降级"，那是本模块的
+# 事（见 :func:`process_candidate` 的 ``type_check``）。
 #
-# 覆盖面（v1）：image/jpeg png gif webp heic avif；
-#              video/mp4 quicktime x-matroska；
-#              audio/mpeg flac wav；application/pdf。
-#
-# 表项 = (偏移, 签名, mime)，按顺序匹配，先具体后笼统：
-# ``ftyp`` 品牌（HEIC / AVIF）必须排在通用 ``ftyp → video/mp4`` 之前。
-_MAGIC_TABLE: tuple[tuple[int, bytes, str], ...] = (
-    (0, b"\xff\xd8\xff", "image/jpeg"),
-    (0, b"\x89PNG\r\n\x1a\n", "image/png"),
-    (0, b"GIF87a", "image/gif"),
-    (0, b"GIF89a", "image/gif"),
-    (8, b"WEBP", "image/webp"),  # RIFF....WEBP
-    (8, b"WAVE", "audio/wav"),  # RIFF....WAVE
-    (4, b"ftypheic", "image/heic"),
-    (4, b"ftypheix", "image/heic"),
-    (4, b"ftyphevc", "image/heic"),
-    (4, b"ftypheim", "image/heic"),
-    (4, b"ftypheis", "image/heic"),
-    (4, b"ftypmif1", "image/heic"),
-    (4, b"ftypmsf1", "image/heic"),
-    (4, b"ftypavif", "image/avif"),
-    (4, b"ftypavis", "image/avif"),
-    (4, b"ftypqt  ", "video/quicktime"),
-    (4, b"ftyp", "video/mp4"),
-    (0, b"\x1a\x45\xdf\xa3", "video/x-matroska"),  # EBML（mkv / webm）
-    (0, b"ID3", "audio/mpeg"),
-    (0, b"\xff\xfb", "audio/mpeg"),
-    (0, b"\xff\xf3", "audio/mpeg"),
-    (0, b"\xff\xf2", "audio/mpeg"),
-    (0, b"fLaC", "audio/flac"),
-    (0, b"%PDF", "application/pdf"),
-)
-"""内置魔数表；新增格式直接加表项，注意保持"先具体后笼统"的顺序。"""
-
-# 读多少字节做识别：表内最大偏移 8，4096 留足余量给未来表项。
-_MAGIC_HEADER_SIZE = 4096
+# 识别覆盖（v1）：image/jpeg png gif webp bmp tiff ico heic avif svg psd、
+#               video/mp4 quicktime x-matroska webm avi flv wmv mpeg、
+#               audio/mpeg flac wav ogg、application/pdf。
 
 HAS_MAGIC = True
 """魔数识别能力开关。
 
 内置表恒可用，故恒为 True。保留该标志是为了让"缺失 → 降级为只信后缀"
-这条路径可被测试/未来裁剪显式打开（置 False 后 ``MAGIC*`` 行为与
+这条路径可被测试 / 未来裁剪显式打开（置 False 后 ``MAGIC*`` 行为与
 ``SUFFIX`` 一致）。
 """
 
@@ -125,24 +98,19 @@ def detect_magic(path: Path) -> Optional[str]:
     * ``MAGIC`` 模式     → 跳过（严格，候选落 SKIPPED）；
     * ``MAGIC_LAX`` 模式 → 接受但把 mime 降级为 ``application/octet-stream``。
 
-    进程边界：只读文件前 ``_MAGIC_HEADER_SIZE`` 字节，不访问 DB、无模块级
-    可变状态，可安全地在进程池里并发调用。
+    魔数表、掩码与"任意版本"的匹配规则见
+    :mod:`albuswall.common.media.magic`；本函数只负责"读 4 KiB + 查表"。
+
+    进程边界：只读文件前 :data:`~albuswall.common.media.HEAD_SIZE` 字节，
+    不访问 DB、无模块级可变状态，可安全地在进程池里并发调用。
     """
-    try:
-        with open(path, "rb") as f:
-            head = f.read(_MAGIC_HEADER_SIZE)
-    except OSError as e:
-        _logger.warning("Failed to read file header %s: %s", path, e)
-        return None
-
+    # 读失败（权限 / 文件消失）与空文件都返回 None；前者记一条日志。
+    head = read_head(path)
     if not head:
+        if head is None:
+            _logger.warning("Failed to read file header %s", path)
         return None
-
-    for offset, signature, mime in _MAGIC_TABLE:
-        end = offset + len(signature)
-        if head[offset:end] == signature:
-            return mime
-    return None
+    return match_mime(head)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,10 +298,24 @@ def process_candidate(
         width = height = 0
         taken_at = None
         exif_json = None
-        # EXIF 时机：按**精判后**的 mime 判断（看 candidate.mime_type 会漏读
-        # 后缀是 .jpg 实为 PNG 的文件 —— 现在 mime 已经是 image/png）。
-        if mime_type.startswith("image/") and HAS_EXIF:
-            width, height, taken_at, exif_json = _extract_image_metadata(abs_path)
+        # EXIF 时机：按**精判后**的 mime 问类型服务（看 candidate.mime_type
+        # 会漏读后缀是 .jpg 实为 PNG 的文件 —— 现在 mime 已经是 image/png）。
+        #
+        # 闸门用 ``can_thumbnail``，但**解析器按大类分岔**：图片交给 Pillow
+        # （``extract_image_metadata``），视频交给 ffprobe
+        # （``extract_video_metadata`` → 宽高 / 拍摄时间 / 时长 / fps / 音轨）。
+        # 过去这里只有 Pillow 那一个入口，视频即使放行也只会白跑一次 Pillow
+        # 拿回空结果（库里因此留着 0×0 的视频行）；判据仍用 ``can_thumbnail``
+        # 是因为它表达的正是"这个格式我们有解码器" —— 音频 / 文档 / 认不出的
+        # 格式（Pillow 与 ffprobe 都读不了）照旧跳过，一次外部调用都不做。
+        plan = plan_for_mime(mime_type)
+        if HAS_EXIF and plan.can_thumbnail:
+            if plan.kind is MediaKind.VIDEO:
+                width, height, taken_at, exif_json = _extract_video_metadata(
+                    abs_path)
+            else:
+                width, height, taken_at, exif_json = _extract_image_metadata(
+                    abs_path)
 
         return ProcessResult("ok", dto=AssetCreate(
             uuid=candidate.uuid,
@@ -366,6 +348,35 @@ def _compute_file_hash(path: Path) -> str:
         for chunk in iter(lambda: f.read(4096), b""):
             sha256.update(chunk)
     return sha256.hexdigest()
+
+
+def _extract_video_metadata(path: Path):
+    """视频元数据（ffprobe）：``(width, height, taken_at, exif_json)``。
+
+    与 :func:`_extract_image_metadata` 同一个契约、同样**不抛异常**：
+    ffprobe 缺失 / 文件坏 / 字段脏 一律降级成 ``(0, 0, None, None)``，
+    不让单个坏视频把整个候选判为失败。
+    """
+    if not HAS_EXIF or _shared_extract_video_metadata is None:
+        return 0, 0, None, None
+
+    try:
+        meta = _shared_extract_video_metadata(path) or {}
+    except Exception as e:  # noqa: BLE001
+        _logger.warning("Failed to read video metadata %s: %s", path, e)
+        return 0, 0, None, None
+
+    def _to_int(v) -> int:
+        try:
+            return int(v) if v is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    width = _to_int(meta.get("width"))
+    height = _to_int(meta.get("height"))
+    taken_at = meta.get("taken_at")
+    exif_json = meta.get("exif_json")
+    return width, height, taken_at if taken_at else None, exif_json
 
 
 def _extract_image_metadata(path: Path):

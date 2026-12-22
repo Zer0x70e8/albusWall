@@ -111,6 +111,7 @@ from .importer import (
     RepositoryAssetActions,
 )
 from .main_loop_service import MainLoopService
+from .media import MediaTypeService
 from .source import (
     SourceRuntime,
     SourceService,
@@ -151,6 +152,8 @@ class Services(TypedDict):
     thumbnail_cleaner: ThumbnailCleaner           # 孤儿 PNG 清理（脏退出后跑）
     # ---- 可用性（源的运行时事实 → 读路径的排除集）----
     availability_service: AvailabilityService     # 只读翻译层（不自己判定）
+    # ---- 资产类型（格式 → 怎么处理：能否缩略 / 能否预览 / 画什么占位）----
+    media_type_service: MediaTypeService          # 唯一的"这个格式怎么办"入口
     # ---- 资产域（读写分离见 service/asset/__init__.py）----
     view_service: ViewService                     # 只读门面（相簿 / 资产查询）
     asset_ops_service: AssetOpsService            # 写：收藏 / 软删 / 相册成员
@@ -270,6 +273,11 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
         c.get("source_state_service"),
         c.get("view_repo"),
     ),
+    # ---- 资产类型 ----------------------------------------------------
+    # 无依赖、无状态的决策层：构造它就是拿个调用入口。所有方法都委托给
+    # ``service/media/service.py`` 的纯函数，所以界面线程 / 服务层 /
+    # 导入的进程池拿到的回答完全一致。
+    "media_type_service": lambda t, c: t(),
     # ---- 资产域 ------------------------------------------------------
     # ``availability`` 注入"当前离线源"门面：读路径的可见性过滤器要带上运行时
     # 那一段（软删 / 用户隐藏是持久段，仓储自己就能拼），见

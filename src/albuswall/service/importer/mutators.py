@@ -80,7 +80,8 @@ class AssetDraft:
     用法::
 
         def add_city(draft, context):
-            if context.candidate.mime_type.startswith("image/"):
+            # 判类型问服务，不要自己拼字符串前缀 / 后缀集合
+            if plan_for_mime(context.candidate.mime_type).can_thumbnail:
                 draft.city = "Shanghai"
 
     读 / 写都只认资产字段名；写不存在的字段名会抛 ``AttributeError``

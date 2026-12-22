@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
 
+from albuswall.common.media import MediaKind, formats_of
+
 # EXIF 拍摄时间标签，按优先级尝试
 _TAKEN_AT_TAGS = ("DateTimeOriginal", "DateTimeDigitized", "DateTime")
 
@@ -155,11 +157,21 @@ def parse_video_meta(path: Path) -> Dict[str, Any]:
 
 
 # ---------- 统一入口 ----------
+# 后缀集合从 ``common/media`` 的格式规格表派生，**不再在这里手写**：
+# 这里硬编码一份的下场是与导入 / 缩略图 / 界面三处各说各话（见
+# ``common/media/formats.py`` 的模块说明）。语义保持不变 ——
+# "本模块能解析的图片后缀" = 规格表里声明 ``thumbnail=True`` 的图片格式
+# （Pillow 解不开的不路由到 ``parse_image_exif``），视频同理。
 SUPPORTED_IMAGE_EXT = {
-    ".jpg", ".jpeg", ".png", ".tiff", ".bmp", ".gif", ".webp",
+    suffix
+    for fmt in formats_of(MediaKind.IMAGE)
+    if fmt.can_thumbnail
+    for suffix in fmt.suffixes
 }
 SUPPORTED_VIDEO_EXT = {
-    ".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v",
+    suffix
+    for fmt in formats_of(MediaKind.VIDEO)
+    for suffix in fmt.suffixes
 }
 
 
@@ -226,6 +238,101 @@ def _normalize_taken_at(raw: Any) -> Optional[str]:
     except ValueError:
         return None
     return dt.isoformat()
+
+
+#: ffprobe 里放"拍摄时间"的常见位置（format tags 先看，再看视频流 tags）。
+_VIDEO_TAKEN_AT_TAGS = (
+    "creation_time",
+    "com.apple.quicktime.creationdate",
+    "date",
+)
+
+
+def _normalize_video_taken_at(raw: Any) -> Optional[str]:
+    """ffprobe 的时间戳 → ISO8601（**去掉时区**，与图片口径一致）。
+
+    ``creation_time`` 是 ``"2026-10-13T23:43:26.000000Z"`` 这种带小数和时区
+    的写法；图片那边（EXIF 的 ``YYYY:MM:DD HH:MM:SS``）出来的是没有时区的
+    本地挂钟时间。库里 ``taken_at`` 只有一列，两种来源混用就等于拿 UTC 和
+    本地时间比大小 —— 排序会错，所以这里统一剥掉时区。
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=None).isoformat()
+
+
+def extract_video_metadata(path: Path) -> Dict[str, Any]:
+    """视频版的 :func:`extract_image_metadata`：ffprobe → 同一个扁平契约。
+
+    为什么单独一个入口而不是把两者合并：图片的解析器是 Pillow、视频的是
+    ffprobe，两个外部依赖各自可以缺失（``HAS_PILLOW`` / ``HAS_FFPROBE``），
+    合并成一个函数只会让"缺哪个"这件事被一个总的 ``except`` 吃掉。
+
+    返回:
+        {
+            "width":     int,             # 解析不出为 0
+            "height":    int,             # 解析不出为 0
+            "taken_at":  Optional[str],   # ISO8601（无时区），无则 None
+            "exif_json": Optional[str],   # 完整的 ffprobe 输出（含时长 / fps / 音轨）
+        }
+
+    任何失败（ffprobe 缺失 / 文件坏 / 脏数据）都返回空契约，不抛异常 ——
+    与图片那条路同一个契约（调用方只解包四元组）。
+    """
+    empty: Dict[str, Any] = {
+        "width": 0, "height": 0, "taken_at": None, "exif_json": None,
+    }
+    if not HAS_FFPROBE:
+        return empty
+    try:
+        meta = parse_video_meta(path)
+    except Exception:  # noqa: BLE001 - 边界函数：不向上抛任何异常
+        return empty
+
+    stream = meta.get("video") or {}
+    try:
+        width = int(stream.get("width") or 0)
+    except (TypeError, ValueError):
+        width = 0
+    try:
+        height = int(stream.get("height") or 0)
+    except (TypeError, ValueError):
+        height = 0
+
+    # 时间戳先看 format 级 tags，再看视频流自己的 tags（ mov 两种都写过）。
+    tags_sources: List[Dict[str, Any]] = [
+        meta.get("tags") or {},
+        (stream.get("tags") or {}),
+    ]
+    taken_at: Optional[str] = None
+    for tags in tags_sources:
+        for name in _VIDEO_TAKEN_AT_TAGS:
+            taken_at = _normalize_video_taken_at(tags.get(name))
+            if taken_at:
+                break
+        if taken_at:
+            break
+
+    try:
+        exif_json: Optional[str] = json.dumps(
+            meta, ensure_ascii=False, default=str,
+        )
+    except Exception:  # noqa: BLE001
+        exif_json = None
+
+    return {
+        "width": width,
+        "height": height,
+        "taken_at": taken_at,
+        "exif_json": exif_json,
+    }
 
 
 def extract_image_metadata(path: Path) -> Dict[str, Any]:

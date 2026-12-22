@@ -143,6 +143,67 @@ class ThumbnailStorage:
             _chmod_file(dest)  # rename 后重新 chmod
         return str(self._root)
 
+    # ------------------------------------------------------------------ #
+    # 永久失败标记的清理（渲染能力变了之后重跑）
+    # ------------------------------------------------------------------ #
+    def clear_fail_markers(self) -> int:
+        """删掉 ``<root>/fail`` 下的全部失败标记，返回删掉的数量。
+
+        best-effort：某个标记删不掉（权限 / 已经在别处被删）只跳过，不抛。
+        """
+        fail_dir = self._root / "fail"
+        if not fail_dir.is_dir():
+            return 0
+        removed = 0
+        try:
+            entries = list(fail_dir.iterdir())
+        except OSError as exc:
+            _logger.warning("thumb fail marker scan failed %s: %s", fail_dir, exc)
+            return 0
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError as exc:
+                _logger.debug(
+                    "thumb fail marker unlink failed %s: %s", entry, exc)
+        return removed
+
+    def sync_render_generation(self, generation: int) -> int:
+        """渲染能力代次变了就把旧失败标记清一遍；返回清掉的数量。
+
+        为什么要有这一步：永久失败标记是**跨进程**的 —— 上一版对视频写下
+        ``fail/<md5>.png``，这一版能抽帧了却会因为那段短路永远不再尝试。代次
+        记在 ``<root>/.render-generation``，不一致就清一次标记并写新代次，于是
+        "升级 + 启动"就等于"重跑之前被拒绝的那些"。
+
+        代次相同 = 什么都不做（一次读文件）；以前没有代次文件 = 当作 0。
+        """
+        marker = self._root / ".render-generation"
+        current = ""
+        try:
+            current = marker.read_text(encoding="utf-8").strip()
+        except OSError:
+            current = ""
+        if current == str(int(generation)):
+            return 0
+        removed = self.clear_fail_markers()
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True, mode=XDG_DIR_MODE)
+            marker.write_text(str(int(generation)), encoding="utf-8")
+            _chmod_file(marker)
+        except OSError as exc:  # 写不下代次 → 下次启动会再清一次，无害
+            _logger.warning(
+                "thumb render generation marker write failed %s: %s",
+                marker, exc)
+        if removed:
+            _logger.info(
+                "thumb render generation %s -> %d: cleared %d fail markers",
+                current or "<none>", int(generation), removed)
+        return removed
+
     def write_fail_marker(self, source_abs: str | Path) -> None:
         """永久失败标记：``<root>/fail/<md5>.png``，空文件即可（协议允许）。
 

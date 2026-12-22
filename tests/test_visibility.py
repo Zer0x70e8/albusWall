@@ -938,6 +938,9 @@ def test_library_view_cover_and_neighbours_use_the_same_slice(view_repo, seeded)
 
     cover = view.get_album_cover(VIRTUAL_ALBUM_HIDDEN_UUID)
     assert cover is not None and cover.uuid == UUID(seeded["hidden"])
+    # ``get_cover_asset`` 是同一份解析的"资产"出口（封面该解哪个文件看类型，
+    # 视频封面要走缩略图，那时候需要 uuid 而不是路径）
+    assert view.get_cover_asset(VIRTUAL_ALBUM_HIDDEN_UUID).uuid == cover.uuid
     # 封面路径同理：库视图的封面本来就在"那一类隐藏原因"里，默认口径会把它
     # 二次过滤成空白格（磁盘路径仍然取自 assets 行，不碰文件系统）
     assert view.get_cover_full_path(VIRTUAL_ALBUM_HIDDEN_UUID) is not None

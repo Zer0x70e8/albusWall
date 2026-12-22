@@ -174,6 +174,18 @@ can also install only what the built-in UI needs:
 pip install PySide6 Pillow psutil apscheduler
 ```
 
+**Complete install** is the `ui` extra — it is the GUI *and* the `ffmpeg` binary
+video thumbnails are extracted with:
+
+```bash
+pip install -e ".[ui]"
+```
+
+The `ffmpeg` that ships inside the `imageio-ffmpeg` wheel is only a fallback:
+a system `ffmpeg` on `PATH` (or `ALBUSWALL_FFMPEG`) is used first. Without any of
+them videos simply get no thumbnail — the failure is retried, never recorded as
+permanent.
+
 > The core is no longer hard-dependent on PySide6.  
 > If you only want to develop or test the core/plugin system, you may not need PySide6 until the built-in UI plugin is loaded.
 

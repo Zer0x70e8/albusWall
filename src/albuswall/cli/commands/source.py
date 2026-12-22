@@ -201,7 +201,7 @@ _SET_FIELD_NOTES: dict[str, str] = {
     "thumb_medium_path": "相对 thumb_path 的路径；null = 还没有",
     "thumb_large_path": "相对 thumb_path 的路径；null = 还没有",
     "original_name": "字符串，展示用的原名（通常就是文件名）",
-    "mime_type": "字符串，如 image/png；会参与「是不是图片」的判断",
+    "mime_type": "字符串，如 image/png；资产类型的**唯一**口径：能不能出缩略图 / 能不能在界面上预览 / 画什么占位都按它查（见 service.media 的 MediaTypeService）。改错了会直接决定这条资产在界面上的表现",
     "file_hash": "字符串，sha256 十六进制",
     "file_size": "整数，字节",
     "width": "整数，像素",

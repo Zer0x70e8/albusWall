@@ -12,7 +12,7 @@ from importlib.metadata import PackageNotFoundError, version
 __title__ = "AlbusWall"
 __author__ = "Zer0x70e8"
 __license__ = "MIT"
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 #: 主配置文件名
 #: 配置器（``configue.bootstrap``）注册的就是它，``[log]`` / 服务段的声明也以它

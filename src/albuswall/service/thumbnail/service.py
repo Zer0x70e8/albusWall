@@ -97,7 +97,7 @@ from .config import (
     thumbnail_config,
 )
 from .paths import build_thumb_paths
-from .renderer import is_permanent_render_error, render
+from .renderer import RENDER_GENERATION, is_permanent_render_error, render
 from .storage import ThumbnailFormatError, ThumbnailStorage
 
 if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配顺序依赖
@@ -194,9 +194,19 @@ class ThumbnailService(Described):
             yield f"availability={type(self._availability).__name__}"
 
     def start(self) -> None:
-        """容器启动时调用。**不**提交任何任务：生成是按需的。"""
+        """容器启动时调用。**不**提交任何任务：生成是按需的。
+
+        只做一件维护：**渲染能力代次变了就清掉旧的永久失败标记**（见
+        :meth:`ThumbnailStorage.sync_render_generation`）。否则上一版对视频
+        写下的 fail 标记会让它们永远不再尝试 —— 升级了也不出图。
+        失败只 warning：维护动作不该拦住启动。
+        """
         if self._stopped:
             raise RuntimeError("ThumbnailService is stopped")
+        try:
+            self._storage.sync_render_generation(RENDER_GENERATION)
+        except Exception:  # noqa: BLE001 - 维护动作 best-effort
+            _logger.exception("thumbnail: syncing the render generation failed")
         mode = "XDG shared" if self._xdg_enabled else "private"
         _logger.info(
             "ThumbnailService started (%s mode, root=%s, specs=%s, dirs=%s) "

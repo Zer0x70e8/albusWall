@@ -44,6 +44,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from albuswall.common.media import MediaKind, suffixes_of
+
 from ...delegate.import_rule_delegate import ImportRuleDelegate
 from ...i18n import Retranslatable
 from ...model.import_rules import ImportRuleListModel
@@ -54,11 +56,14 @@ from ...widgets.delegate import DataRole, GridTable
 __all__ = ["IngestSourceDetailWidget"]
 
 
-#: 后缀下拉的默认候选（常见图片 / 视频）；下拉可编辑，手写的后缀照样能用。
-_DEFAULT_SUFFIXES: tuple[str, ...] = (
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
-    ".heic", ".avif", ".tif", ".tiff",
-    ".mp4", ".webm", ".mkv", ".mov",
+#: 后缀下拉的默认候选；下拉可编辑，手写的后缀照样能用。
+#:
+#: 候选**不手写**：取自 ``common/media`` 的格式规格表（图片 / 视频 / 音频 /
+#: 文档），与导入魔数表、缩略图能力表、垃圾桶图标集合是同一份数据。过去
+#: 这里硬编码一份，结果 ``.heic`` 在下拉里有、在 exif 的图片集合里没有、
+#: 在魔数表里又是第三种说法。
+_DEFAULT_SUFFIXES: tuple[str, ...] = suffixes_of(
+    MediaKind.IMAGE, MediaKind.VIDEO, MediaKind.AUDIO, MediaKind.DOCUMENT,
 )
 
 
