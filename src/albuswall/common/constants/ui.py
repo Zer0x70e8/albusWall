@@ -70,4 +70,7 @@ ICON_KEYS: tuple[str, ...] = (
     "library_deleted",
     "library_offline",
     "library_hidden",
+    # 没有预览时的占位图（视频 / 音频 / 文档 / 解不开的图片格式）：不是按钮，
+    # 而是"这里本来该有一张图"的说明。默认是一张哭脸的媒体文件。
+    "unsupported_media_icon",
 )

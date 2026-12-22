@@ -172,6 +172,8 @@ SHIPPED_ITEMS: tuple[tuple[NodeKey, str], ...] = (
     (("files", "library_deleted"), "library_deleted.svg"),
     (("files", "library_offline"), "library_offline.svg"),
     (("files", "library_hidden"), "library_hidden.svg"),
+    # 没有预览时的占位图（视频 / 音频 / 文档 / 解不开的图片格式）。
+    (("files", "unsupported_media_icon"), "unsupported_media_icon.svg"),
 )
 
 #: The interface-preferences file: ``[ui]`` lives in its own file

@@ -42,7 +42,9 @@ _LAZY: dict[str, str] = {
     "SearchBarLayoutPlaceholder": "layout.search_bar_layout",
     # ---- view ----
     "ColumnListView": "view.column_list_view",
-    "ImageViewer": "view.image_viewer",
+    "MediaProgressBar": "view.media_progress_bar",
+    "MediaViewer": "view.media_viewer",
+    "MediaVolumeBar": "view.media_volume_bar",
     "SquareGridView": "view.square_grid",
     "TagChipView": "view.tag_chip_view",
     "TileView": "view.tile_view",
@@ -88,8 +90,10 @@ __all__ = [
     "FoldButton",
     "Grid12Layout",
     "ImageLoader",
-    "ImageViewer",
     "MarqueeLabel",
+    "MediaProgressBar",
+    "MediaViewer",
+    "MediaVolumeBar",
     "MaximizeButton",
     "MinimizeButton",
     "PassthroughStack",
@@ -122,7 +126,9 @@ if TYPE_CHECKING:  # pragma: no cover
     )
     from .view import (
         ColumnListView,
-        ImageViewer,
+        MediaProgressBar,
+        MediaViewer,
+        MediaVolumeBar,
         SquareGridView,
         TagChipView,
         TileView,

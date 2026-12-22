@@ -223,10 +223,10 @@ def test_zoom_keys_are_live(detail: Detail) -> None:
     pixmap = QPixmap(4, 4)
     pixmap.fill(Qt.GlobalColor.red)
     detail.set_image(pixmap)
-    baseline = detail.image_viewer.effective_scale
+    baseline = detail.media_viewer.effective_scale
 
     def scale() -> float:
-        return detail.image_viewer.effective_scale
+        return detail.media_viewer.effective_scale
 
     assert _press(detail, Qt.Key.Key_Plus) is True
     after_plus = scale()
@@ -340,7 +340,7 @@ def test_keys_work_while_the_tag_chips_have_focus(detail: Detail) -> None:
     # 翻页键在 chip 列表上也照样翻页（不该变成「在列表里挪一格」）
     assert detail._capture_mode(chips) is True
     assert detail._capture_mode(detail.item_line_viewer) is True
-    assert detail._capture_mode(detail.image_viewer) is None
+    assert detail._capture_mode(detail.media_viewer) is None
     assert _press(chips, Qt.Key.Key_Right) is True
     assert detail.current_navigation_id() == "u-2"
 

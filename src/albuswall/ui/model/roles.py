@@ -99,6 +99,14 @@ class ItemRole(IntEnum):
     #: 见 ``AlbumPresenter.apply_theme``），委托认路径就画图；不是路径的值
     #: 当文本画（emoji 也能用），空值表示这一行没有图标。
     Icon = THUMBNAIL_ROLE_BAND + 9
+    #: 媒体大类型（字符串，取值见 ``MediaKind``：``image`` / ``video`` /
+    #: ``audio`` / ``document`` / ``unknown``）。格子没有缩略图时，委托按它
+    #: 画占位（视频 / 音频 / 文档 / 认不出的格式一眼能分辨）；``None`` 表示
+    #: "还不知道" —— 委托什么都不画，不会把未知当成"未知格式"。
+    #:
+    #: 值由 presenter 从 ``MediaTypeService`` 取（委托自己不认识服务，也不
+    #: 认识 ``MediaKind`` 的历史包袱：它只拿一个字符串选图标）。
+    MediaKind = THUMBNAIL_ROLE_BAND + 10
 
 
 #: 相册格子的 role —— 与 :class:`ItemRole` 同槽位，只是语义别名。

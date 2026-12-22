@@ -38,6 +38,9 @@ class AssetEntry:
     favorite: bool | None = None
     days_left: int | None = None
     deleted: bool | None = None
+    #: 媒体大类型（``MediaKind`` 的字符串值）；``None`` = 还不知道。
+    #: 没有缩略图的格子靠它画占位 —— 视频 / 音频 / 文档 / 未知格式。
+    media_kind: str | None = None
 
     @classmethod
     def from_object(cls, asset: Any) -> "AssetEntry":
@@ -74,6 +77,7 @@ class AssetGridModel(EntryListModel[AssetEntry]):
         AssetRole.Favorite          → 收藏状态（``None`` = 未知）
         AssetRole.DaysLeft          → 回收站剩余天数（``None`` = 不在回收站）
         AssetRole.Deleted           → 软删标记（``None`` = 未知）
+        AssetRole.MediaKind         → 媒体大类型（无图时画占位用）
     """
 
     ROLE_FIELDS = {
@@ -83,6 +87,7 @@ class AssetGridModel(EntryListModel[AssetEntry]):
         AssetRole.Favorite: "favorite",
         AssetRole.DaysLeft: "days_left",
         AssetRole.Deleted: "deleted",
+        AssetRole.MediaKind: "media_kind",
     }
     DISPLAY_FIELD = "title"
     TOOLTIP_FIELD = "title"
@@ -144,6 +149,14 @@ class AssetGridModel(EntryListModel[AssetEntry]):
             return
         entry.favorite = favorite
         self.touch_row(row, (AssetRole.Favorite,))
+
+    def set_media_kind(self, row: int, media_kind: str | None) -> None:
+        """更新媒体大类型（无图格子的占位据此选择）。"""
+        entry = self.entry_at(row)
+        if entry is None or entry.media_kind == media_kind:
+            return
+        entry.media_kind = media_kind
+        self.touch_row(row, (AssetRole.MediaKind,))
 
     def set_days_left(self, row: int, days_left: int | None) -> None:
         """更新回收站倒计时并通知该行重绘。"""

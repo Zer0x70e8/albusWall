@@ -18,6 +18,20 @@
    （主题切换时 presenter 会把它换成当前主题的同一张图），资源读不到 / Qt
    解码不了 SVG 时退回矢量手绘的心形，保证「收藏一定有标记」。
 
+3. **无图占位**（:meth:`_draw_placeholder`）—— 没有缩略图的格子按
+   ``ItemRole.MediaKind`` 画一张**占位图**（默认是随包那张哭脸的媒体文件
+   ``unsupported_media_icon.svg``）加一句文案。外观是 :class:`PlaceholderStyle`
+   （图标文件 + 文案模板），**由 presenter 从 ``[ui]`` 推过来**
+   （``set_placeholder_style``）—— 委托自己不读配置、不认识服务、也不判断
+   格式，只做"按给定的图标和文案画一格"。
+
+   ``ItemRole.MediaKind`` 为 ``None``（这条资产**能**出缩略图，只是还没好 /
+   没找到文件）时一格都不画：空白表达"还没有"，占位表达"这类东西本来没有"。
+
+4. **视频角标**（:meth:`_draw_video_badge`）—— 视频**有**缩略图时在正中盖一个
+   半透明圆底 + 播放三角。视频的缩略图是 ffmpeg 抽的一帧静图，不盖个角标就和
+   图片长得一模一样；没有缩略图时那一格已经有 ``VIDEO`` 占位，角标不重复画。
+
 **相对大小**：渐变高度、字号、留白、爱心边长、选中蒙版全部按格子尺寸算比例
 （见 ``GRADIENT_RATIO`` / ``TEXT_SIZE_RATIO`` / ``ICON_RATIO`` 等常量），
 格子从 96px 放大到 512px 时倒计时和爱心跟着一起长，不会缩成一个小点。
@@ -41,7 +55,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRect, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -54,6 +68,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
 
 from ..model.roles import ItemRole
+from ..utils.media_placeholder import (
+    DEFAULT_PLACEHOLDER_STYLE,
+    PlaceholderStyle,
+)
 from .square_thumb_delegate import SquareThumbDelegate
 
 __all__ = ["FAVORITE_ICON_FILE", "AssetThumbDelegate", "resource_icon"]
@@ -100,6 +118,44 @@ MIN_MARGIN = 2
 
 #: 手绘心形的填充色（资源图标读不到时的兜底）。
 HEART_COLOR = QColor(255, 59, 48)
+
+#: 视频的 ``ItemRole.MediaKind`` 取值。委托**只认字符串**，不认识 ``MediaKind``
+#: 枚举（同一套约定见 ``ui/model/roles.py`` 的条目说明）。
+VIDEO_KIND = "video"
+
+#: 视频角标的圆底半径占格子短边比例（正好压在正中，不碰左下爱心 / 底部标题）。
+VIDEO_BADGE_RATIO = 0.18
+
+#: 视频角标的底色与三角颜色。
+VIDEO_BADGE_BACKGROUND = QColor(0, 0, 0, 130)
+VIDEO_BADGE_FOREGROUND = QColor(255, 255, 255, 240)
+
+#: 无图占位文案的字号占格子高度比例（与软删倒计时同一量级：小字）。
+PLACEHOLDER_TEXT_RATIO = 0.11
+
+#: 无图占位文案的颜色（中性灰，亮 / 暗主题下都读得清）。
+PLACEHOLDER_COLOR = QColor(150, 150, 150)
+
+#: 无图占位图标的边长占格子短边的比例（有文案时再让出底部一行）。
+PLACEHOLDER_ICON_RATIO = 0.46
+
+#: 占位图标 + 文案同时存在时，文案所占的高度比例（图标据此上移）。
+PLACEHOLDER_CAPTION_RATIO = 0.18
+
+
+def _play_triangle(center: QPoint, radius: float):
+    """播放三角的三个顶点（向右，``radius`` 为外接圆半径）。"""
+    import math
+
+    angles = (-90.0, 90.0, 30.0)   # 上、下、右 —— 绕中心转成"向右的三角"
+    points = []
+    for degree in angles:
+        rad = math.radians(degree)
+        points.append(QPoint(
+            int(round(center.x() + radius * math.cos(rad) * 0.9 + radius * 0.18)),
+            int(round(center.y() + radius * math.sin(rad) * 0.86)),
+        ))
+    return points
 
 
 def resource_icon(name: str) -> QIcon | None:
@@ -185,6 +241,12 @@ class AssetThumbDelegate(SquareThumbDelegate):
         self._icon_ratio = _clamp_ratio(icon_ratio)
 
         #: 显式装上的收藏图标（``None`` = 还没装过 / 回退到随包资源）。
+        #: 无图占位的外观（图标 + 文案模板）；presenter 通过
+        #: :meth:`set_placeholder_style` 推过来，缺省 = 没有图标、文案是大类名。
+        self._placeholder_style: PlaceholderStyle = DEFAULT_PLACEHOLDER_STYLE
+        #: 占位图标的解码缓存：``(路径, 边长) → QPixmap``。每帧重解码一张 SVG
+        #: 是这里唯一可能变慢的地方，所以按尺寸缓存；换风格时清空。
+        self._placeholder_pixmaps: dict[tuple[str, int], QPixmap] = {}
         self._favorite_icon: QIcon | None = None
         #: 随包资源的爱心（懒加载一次，之后一直复用）。
         self._resource_icon: QIcon | None = None
@@ -239,6 +301,25 @@ class AssetThumbDelegate(SquareThumbDelegate):
     def icon_ratio(self) -> float:
         return self._icon_ratio
 
+    def set_placeholder_style(self, style: PlaceholderStyle | None) -> None:
+        """装无图占位的外观（``None`` = 回到默认：没有图标、文案是大类名）。
+
+        由 presenter 从 ``[ui] unsupported_media_icon`` /
+        ``[ui] unsupported_media_text`` 解析后推过来（见
+        :mod:`albuswall.ui.presenter.media_placeholder`）；委托自己不读配置。
+        换风格会清掉图标解码缓存，并在有内容变化时重绘。
+        """
+        new_style = (
+            DEFAULT_PLACEHOLDER_STYLE if style is None else style)
+        if new_style == self._placeholder_style:
+            return
+        self._placeholder_style = new_style
+        self._placeholder_pixmaps.clear()
+
+    def placeholder_style(self) -> PlaceholderStyle:
+        """当前的无图占位外观。"""
+        return self._placeholder_style
+
     def set_favorite_icon(self, icon: QIcon | QPixmap | None) -> None:
         """装收藏爱心图标（``None`` = 回到随包资源里的 ``favorite_icon.svg``）。"""
         if isinstance(icon, QPixmap):
@@ -259,6 +340,106 @@ class AssetThumbDelegate(SquareThumbDelegate):
     # ------------------------------------------------------------------ #
     # 绘制
     # ------------------------------------------------------------------ #
+    def _draw_placeholder(
+            self,
+            painter: QPainter,
+            target: QRect,
+            option: QStyleOptionViewItem,  # noqa: ARG002 - 钩子签名统一
+            index,
+    ) -> None:
+        """没有缩略图的格子：按 ``ItemRole.MediaKind`` 画占位图 + 文案。
+
+        为什么不是"什么都不画"（改造前的行为）：一片空白的格子说不清
+        "还没加载"「加载失败」「这类东西本来就没有缩略图」这三件事，用户在
+        网格上看到的就是一堆无法区分的空位。占位（默认是一张哭脸的媒体文件）
+        让视频 / 音频 / 文档 / 认不出的格式一眼可辨，同时**不假装**它是张图。
+
+        ``MediaKind`` 为 ``None`` 时**一格都不画** —— 那表示"这条资产能出
+        缩略图，只是还没好 / 文件不在"，空白才是它该有的样子；把两种情况画成
+        同一个占位会让人以为图片丢了。外观由 ``_placeholder_style`` 决定（图标
+        路径 + 文案模板，presenter 推过来）。
+        """
+        kind = index.data(ItemRole.MediaKind)
+        style = self._placeholder_style
+        if kind is None or not style.enabled:
+            return
+
+        label = style.label_for(kind)
+        icon = self._placeholder_pixmap(style.icon, target)
+        if icon is None and not label:
+            return
+        edge = max(1, min(target.width(), target.height()))
+
+        painter.save()
+        try:
+            box = QRect(target)
+            if icon is not None and label:
+                # 图标在上、文案在下：图标居中于"让出底部一行"的区域
+                caption = max(1, int(round(edge * PLACEHOLDER_CAPTION_RATIO)))
+                box = QRect(
+                    target.left(), target.top(),
+                    target.width(), max(1, target.height() - caption))
+                self._draw_placeholder_icon(painter, box, icon)
+                self._draw_placeholder_text(
+                    painter, target, label, edge, bottom=True)
+            elif icon is not None:
+                self._draw_placeholder_icon(painter, box, icon)
+            else:
+                self._draw_placeholder_text(painter, target, label, edge)
+        finally:
+            painter.restore()
+
+    def _placeholder_pixmap(
+            self, path: str, target: QRect) -> QPixmap | None:
+        """取占位图标（按边长缓存）；没有图标 / 解码失败返回 ``None``。"""
+        if not path:
+            return None
+        edge = max(1, min(target.width(), target.height()))
+        side = max(1, int(round(edge * PLACEHOLDER_ICON_RATIO)))
+        key = (path, side)
+        if key in self._placeholder_pixmaps:
+            cached = self._placeholder_pixmaps[key]
+            # 空图 = 上次就解不开（记下来，别每帧重试一次）
+            return cached if not cached.isNull() else None
+        icon = QIcon(path)
+        pixmap = QPixmap() if icon.isNull() else icon.pixmap(side, side)
+        self._placeholder_pixmaps[key] = pixmap   # 失败也缓存：空图即"没有"
+        return None if pixmap.isNull() else pixmap
+
+    @staticmethod
+    def _draw_placeholder_icon(
+            painter: QPainter, box: QRect, pixmap: QPixmap) -> None:
+        """把占位图标居中画进 ``box``。"""
+        x = box.left() + max(0, (box.width() - pixmap.width()) // 2)
+        y = box.top() + max(0, (box.height() - pixmap.height()) // 2)
+        painter.drawPixmap(x, y, pixmap)
+
+    @staticmethod
+    def _draw_placeholder_text(
+            painter: QPainter,
+            target: QRect,
+            label: str,
+            edge: int,
+            *,
+            bottom: bool = False,
+    ) -> None:
+        """画占位文案：只有文案时居中，和图标一起时贴底部。"""
+        painter.save()
+        try:
+            font = QFont(painter.font())
+            font.setBold(True)
+            font.setPixelSize(
+                max(MIN_TEXT_SIZE, int(round(edge * PLACEHOLDER_TEXT_RATIO))))
+            painter.setFont(font)
+            painter.setPen(PLACEHOLDER_COLOR)
+            align = (
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
+                if bottom else Qt.AlignmentFlag.AlignCenter
+            )
+            painter.drawText(target, int(align), label)
+        finally:
+            painter.restore()
+
     def _draw_overlay(
             self,
             painter: QPainter,
@@ -277,6 +458,50 @@ class AssetThumbDelegate(SquareThumbDelegate):
         # 2) 收藏：左下角一颗爱心（与软删独立，回收站里的收藏也看得到）
         if self._show_favorite and index.data(ItemRole.Favorite) is True:
             self._draw_favorite_icon(painter, target)
+
+        # 3) 视频角标：只在**真有缩略图**时盖（没有图时那一格已经有占位了）
+        if self._has_video_badge(index):
+            self._draw_video_badge(painter, target)
+
+    def _has_video_badge(self, index) -> bool:
+        """该不该画视频角标：是视频 **并且**这一格已经画着缩略图。
+
+        ``MediaKind`` 为 ``None``（还没查过类型）时不算 —— 与占位同一套口径：
+        不知道就别画。
+        """
+        kind = index.data(ItemRole.MediaKind)
+        key = str(getattr(kind, "value", kind) or "").strip().lower()
+        if key != VIDEO_KIND:
+            return False
+        pixmap = index.data(self._decoration_role)
+        return isinstance(pixmap, QPixmap) and not pixmap.isNull()
+
+    @staticmethod
+    def _draw_video_badge(painter: QPainter, target: QRect) -> None:
+        """格子正中盖一枚"可播放"角标：半透明圆底 + 白色三角。
+
+        为什么放在正中：左下是爱心、右下是软删倒计时 / 角标、底部是标题，
+        只有中心不会被别的东西压住。
+        """
+        edge = max(1, min(target.width(), target.height()))
+        radius = max(6.0, edge * VIDEO_BADGE_RATIO)
+        center = target.center()
+
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(VIDEO_BADGE_BACKGROUND)
+            painter.drawEllipse(center, radius, radius)
+
+            # 三角：向右，视觉重心靠右一点点（几何重心在中间的三角会偏左）
+            inset = radius * 0.52
+            path = QPainterPath()
+            path.addPolygon(_play_triangle(center, inset))
+            painter.setBrush(VIDEO_BADGE_FOREGROUND)
+            painter.drawPath(path)
+        finally:
+            painter.restore()
 
     def _draw_selection(
             self,

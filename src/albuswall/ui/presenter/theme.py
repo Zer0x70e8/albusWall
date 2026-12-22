@@ -85,6 +85,8 @@ __all__ = [
     "DEFAULT_THEME",
     "ICON_DIR_NAME",
     "ICON_KEYS",
+    "PLACEHOLDER_ICON_KEY",
+    "PLACEHOLDER_TEXT_EXPR",
     "THEME_QSS_NAME",
     "Theme",
     "ThemeConfig",
@@ -117,6 +119,16 @@ ThemeSource = Literal["config", "bundled", "empty"]
 #: 默认值就是这一份，展开后与文件里写的组合式完全等价。
 STYLE_SHEET_EXPR = "${path:theme}/${ui:theme}/${files:main_window_qss}"
 ICON_EXPR = "${path:icons}/${files:%s}"
+
+#: "没有预览"占位的文案模板（``[ui] unsupported_media_text`` 的默认值）。
+#:
+#: ``{kind}`` 会被替换成资产大类（``image`` / ``video`` / ``audio`` /
+#: ``document`` / ``unknown``）。留空 = 不画文案（只剩图标）；模板写坏了
+#: （未知的大括号占位）也退回 ``{kind}``，不会把报错甩到绘制路径上。
+PLACEHOLDER_TEXT_EXPR = "{kind}"
+
+#: 占位图标的逻辑名（``[files]`` / ``[ui]`` / :data:`ICON_KEYS` 三处同名）。
+PLACEHOLDER_ICON_KEY = "unsupported_media_icon"
 
 
 def user_themes(layout: ThemeLayout | None = None) -> tuple[str, ...]:
@@ -204,6 +216,13 @@ class ThemeConfig:
     library_deleted: str = ICON_EXPR % "library_deleted"
     library_offline: str = ICON_EXPR % "library_offline"
     library_hidden: str = ICON_EXPR % "library_hidden"
+    # 无预览占位（视频 / 音频 / 文档 / 解不开的图片格式）：图标 + 文案模板。
+    #
+    # 这里只是**外观**；"能不能预览"由格式决定
+    # （:mod:`albuswall.service.media`），不可配置 —— 把两条都留空表示
+    # "什么都别画"，不是"让它去试试能不能预览"。
+    unsupported_media_icon: str = ICON_EXPR % PLACEHOLDER_ICON_KEY
+    unsupported_media_text: str = PLACEHOLDER_TEXT_EXPR
 
 
 def mirror_ui_theme(

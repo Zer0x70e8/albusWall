@@ -60,6 +60,7 @@ from PySide6.QtCore import QModelIndex, QItemSelectionModel, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
 
+from albuswall.common.enums import ThumbSpec
 from albuswall.dto.album.command import AlbumCreate
 from albuswall.ui.model import AlbumEntry, AlbumModel, AlbumRole
 from albuswall.ui.window.settings import window_state
@@ -81,6 +82,8 @@ logger = logging.getLogger(__package__)
 
 #: 封面缩略图的解码边长（短边），paint 时不再放大。
 COVER_EDGE = 512
+#: 封面用哪个缩略图档位：与解码边长同档（``COVER_EDGE``），Covers 是方的。
+COVER_SPEC = ThumbSpec.MEDIUM
 
 #: 库视图的行首图标：``scope → 主题图标逻辑名``（``[ui]`` / ``[files]`` 的键，
 #: 见 ``common/constants/ui.py`` 的 ``ICON_KEYS``）。逻辑名在这里只出现一次，
@@ -123,6 +126,10 @@ class AlbumPresenter(Presenter):
         self._title_bar = window.title_bar
         self._view_service = self.service("view_service")
         self._album_service = self.service("album_service")
+        #: 封面该解哪个文件要看资产类型（视频不能按图解码）→ 类型服务的口径。
+        self._media = self.service("media_type_service")
+        #: 视频封面的那张图来自缩略图链路（ffmpeg 抽的一帧）。
+        self._thumb_service = self.service("thumbnail_service")
 
         self._model = AlbumModel(parent=self)
         self._trash_model = AlbumModel(parent=self)
@@ -189,6 +196,11 @@ class AlbumPresenter(Presenter):
         self.subscribe(
             self._album_service, "album_changed",
             self._on_backend_album_changed, queued=True)
+        # 视频封面的那张图来自缩略图链路：帧生成完要回来重刷封面（工作线程
+        # 发射，排队回主线程 —— 槽里要写 Qt 模型）。
+        self.subscribe(
+            self._thumb_service, "thumbnail_ready",
+            self._on_thumbnail_ready, queued=True)
 
     def _on_backend_album_changed(self, **kwargs: Any) -> None:
         """服务说相册变了（主线程排队执行）：列表 / 当前相册 / 封面刷一次。
@@ -511,6 +523,17 @@ class AlbumPresenter(Presenter):
                         path, COVER_EDGE, f"cover:{album_uuid}")
 
     def _resolve_cover_path(self, album_uuid: Any) -> str | None:
+        """封面该解哪个文件。
+
+        图片：原图路径（与改造前一致，``ImageLoader`` 直接解它）。
+        视频：**换成它那张缩略图** —— ``QImageReader`` 读不了容器格式，解原图
+        只会得到一张空白，而那一帧现在已经由 ffmpeg 抽出来了。缩略图还没生成
+        时顺手请求一次，好了之后 ``thumbnail_ready`` 会带回来重刷（见
+        :meth:`_on_thumbnail_ready`）。
+        """
+        cover = self._cover_asset(album_uuid)
+        if cover is not None and self._cover_needs_thumbnail(cover):
+            return self._cover_thumbnail_path(cover)
         try:
             raw = self._view_service.get_cover_full_path(album_uuid)
         except Exception:  # noqa: BLE001 - 封面解析失败按"无封面"处理
@@ -518,6 +541,61 @@ class AlbumPresenter(Presenter):
                 "album presenter: resolve cover failed: %s", album_uuid)
             return None
         return str(raw) if raw else None
+
+    def _cover_asset(self, album_uuid: Any) -> Any | None:
+        """封面资产 DTO（取不到按"没有封面"处理，不抛）。"""
+        getter = getattr(self._view_service, "get_cover_asset", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(album_uuid)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "album presenter: cover asset lookup failed: %s", album_uuid)
+            return None
+
+    def _cover_needs_thumbnail(self, cover: Any) -> bool:
+        """这条封面资产能不能按图解码；不能（视频）就得走缩略图。
+
+        类型服务缺席时按"能"处理 —— 退回改造前的行为，不擅自换文件。
+        """
+        if self._media is None:
+            return False
+        try:
+            return not self._media.plan_for_asset(cover).can_preview
+        except Exception:  # noqa: BLE001 - 类型判断失败按老路走
+            logger.exception("album presenter: cover plan failed")
+            return False
+
+    def _cover_thumbnail_path(self, cover: Any) -> str | None:
+        """封面的缩略图路径；还没生成就请求一次，返回 ``None``（等广播）。"""
+        if self._thumb_service is None:
+            return None
+        asset_uuid = str(getattr(cover, "uuid", "") or "")
+        if not asset_uuid:
+            return None
+        try:
+            path = self._thumb_service.get_thumbnail_path(
+                asset_uuid, COVER_SPEC)
+        except Exception:  # noqa: BLE001
+            logger.exception("album presenter: cover thumbnail path failed")
+            return None
+        if path:
+            return str(path)
+        try:
+            self._thumb_service.request(asset_uuid)
+        except Exception:  # noqa: BLE001
+            logger.exception("album presenter: cover thumbnail request failed")
+        return None
+
+    def _on_thumbnail_ready(self, *, asset_uuid: str) -> None:
+        """某个资产的缩略图就绪：它可能就是某个相册的封面，重刷一遍封面。
+
+        按 uuid 过滤没有意义 —— 封面是按相册解析的（显式封面 / 排序兜底），
+        而 :meth:`reload_covers` 本身幂等且只对"路径变了 / 还没有图"的格子动作，
+        所以直接整体过一遍最省心。
+        """
+        self.reload_covers()
 
     def _on_cover_loaded(self, token: str, pixmap: QPixmap) -> None:
         if not token.startswith("cover:"):

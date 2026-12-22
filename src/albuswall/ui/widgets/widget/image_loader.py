@@ -3,7 +3,8 @@
 
 线程模型
 --------
-- worker 线程只做 ``QImageReader -> QImage``，**绝不触碰** QPixmap / QCache；
+- worker 线程只做 ``QImageReader -> QImage``（视频走 ffmpeg 抽帧，见
+  :func:`_video_frame_image`），**绝不触碰** QPixmap / QCache；
 - 所有 QPixmap 构造与缓存写入都被排队回 GUI 线程执行；
 - 每个请求携带 ``token``，调用方切资产时 ``cancel(token)`` 即可丢弃过期结果。
 """
@@ -25,6 +26,9 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 
 from albuswall.infrastructure.lru_cache import LRUCache
+from albuswall.log import getLogger
+
+logger = getLogger(__name__)
 
 
 def _pixmap_bytes(pm: QPixmap) -> int:
@@ -73,6 +77,68 @@ class PixmapCache:
         self._full.remove(path)
 
 
+#: 视频抽帧的长边上限（像素）。大图按**原分辨率**抽（2K 的片子就是 2560 宽），
+#: 但 8K 的源整帧解出来是 7680×4320×4 ≈ 130MB —— 一帧就把缓存吃光。压到 4K
+#: 之后绝大多数片子仍是 1:1 原分辨率，而内存有个上限。
+VIDEO_FRAME_MAX_EDGE = 4096
+
+
+def _video_frame_image(path: str) -> QImage:
+    """视频文件 → 抽一帧的 ``QImage``（失败返回空图）。
+
+    为什么在加载器里而不是 presenter 里：抽帧要解好几 MB 的视频，必须留在
+    worker 线程；presenter 只负责**说**"这条要抽帧"（它问类型服务才知道）。
+
+    分层约定：``ui/widgets`` 不许 import ``albuswall.service``（见
+    ``tests/test_ui/test_layering.py``），所以这里只能拿"要不要抽帧"这个
+    **布尔**，不能自己去判断格式 —— 判据在 presenter 那边（``MediaPlan``）。
+    """
+    from albuswall.utils.video import (
+        FfmpegUnavailable,
+        VideoFrameError,
+        extract_frame,
+    )
+
+    try:
+        frame = extract_frame(path, max_edge=VIDEO_FRAME_MAX_EDGE)
+    except FfmpegUnavailable as exc:
+        # 环境问题（没装 ffmpeg）：不是文件坏了，日志里要分得清
+        logger.warning("image loader: no ffmpeg for %s: %s", path, exc)
+        return QImage()
+    except VideoFrameError as exc:
+        logger.warning("image loader: no frame in %s: %s", path, exc)
+        return QImage()
+    try:
+        return _qimage_from_pil(frame)
+    finally:
+        try:
+            frame.close()
+        except Exception:  # noqa: BLE001 - 关闭失败不该影响结果
+            pass
+
+
+def _qimage_from_pil(frame) -> QImage:
+    """``PIL.Image`` → ``QImage``（RGBA 8888，深拷贝脱离 PIL 的缓冲区）。"""
+    rgba = frame
+    try:
+        if rgba.mode != "RGBA":
+            rgba = frame.convert("RGBA")
+        data = rgba.tobytes("raw", "RGBA")
+        image = QImage(
+            data, rgba.width, rgba.height, rgba.width * 4,
+            QImage.Format.Format_RGBA8888,
+        )
+        # copy() 让 QImage 自己持有像素：``data`` 是 Python bytes，出了作用域
+        # 就没了，不 copy 的话后续绘制读到的是野指针。
+        return image.copy()
+    finally:
+        if rgba is not frame:
+            try:
+                rgba.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 # --------------------------------------------------------------------------- #
 # 加载任务
 # --------------------------------------------------------------------------- #
@@ -81,15 +147,20 @@ class _ImageTask(QRunnable):
     KIND_THUMB = "thumb"
     KIND_PREFETCH = "prefetch"
 
-    __slots__ = ("_loader", "_path", "_token", "_kind", "_size", "_cancelled")
+    __slots__ = (
+        "_loader", "_path", "_token", "_kind", "_size", "_video_frame",
+        "_cancelled",
+    )
 
-    def __init__(self, loader, path, token, kind, size=0):
+    def __init__(self, loader, path, token, kind, size=0, video_frame=False):
         super().__init__()
         self._loader = loader
         self._path = path
         self._token = token
         self._kind = kind
         self._size = size
+        #: ``True`` = 不解码图片，改成让 ffmpeg 抽一帧（视频的"大图"）
+        self._video_frame = bool(video_frame)
         self._cancelled = False
         self.setAutoDelete(True)
 
@@ -114,6 +185,17 @@ class _ImageTask(QRunnable):
 
     def run(self) -> None:
         if self._cancelled:
+            return
+        if self._video_frame:
+            # 视频：没有"整段解码"这回事，抽一帧出来当大图
+            image = _video_frame_image(self._path)
+            if self._cancelled:
+                return
+            if image.isNull():
+                self._loader.emit_failed(self._token, self._path, self._kind)
+            else:
+                self._loader.emit_image(
+                    self._token, self._path, self._kind, self._size, image)
             return
         reader = QImageReader(self._path)
         reader.setAutoTransform(True)
@@ -200,8 +282,17 @@ class ImageLoader(QObject):
     def cache(self) -> PixmapCache:
         return self._cache
 
-    def load_full(self, path: str, token: str) -> None:
-        """异步加载原图。缓存命中时**同步** emit ``full_loaded``。"""
+    def load_full(
+            self, path: str, token: str, *, video_frame: bool = False,
+    ) -> None:
+        """异步加载原图。缓存命中时**同步** emit ``full_loaded``。
+
+        Args:
+            path: 源文件路径。
+            token: 本次请求的令牌（切资产时 ``cancel(token)`` 丢弃过期结果）。
+            video_frame: ``True`` = 这不是图片，让 ffmpeg 抽一帧当"大图"
+                （视频）。判据不在这里 —— 加载器不认识格式，由 presenter 说。
+        """
         if not path:
             self.load_failed.emit(token, "")
             return
@@ -212,7 +303,8 @@ class ImageLoader(QObject):
             return
 
         self._submit(_ImageTask(
-            self, path, token, _ImageTask.KIND_FULL))
+            self, path, token, _ImageTask.KIND_FULL,
+            video_frame=video_frame))
 
     def load_thumb(self, path: str, size: int, token: str) -> None:
         """异步加载缩略图。缓存命中时**同步** emit ``thumb_loaded``。"""
@@ -228,8 +320,8 @@ class ImageLoader(QObject):
         self._submit(_ImageTask(
             self, path, token, _ImageTask.KIND_THUMB, size))
 
-    def prefetch_full(self, path: str) -> None:
-        """后台预热原图缓存，不发任何信号。"""
+    def prefetch_full(self, path: str, *, video_frame: bool = False) -> None:
+        """后台预热原图缓存，不发任何信号（``video_frame`` 同 :meth:`load_full`）。"""
         if not path:
             return
         if self._cache.get_full(path) is not None:
@@ -241,7 +333,9 @@ class ImageLoader(QObject):
                 return
             self._prefetching.add(path)
 
-        task = _ImageTask(self, path, token, _ImageTask.KIND_PREFETCH)
+        task = _ImageTask(
+            self, path, token, _ImageTask.KIND_PREFETCH,
+            video_frame=video_frame)
         with self._lock:
             self._tasks[token] = task
         self._pool.start(task)

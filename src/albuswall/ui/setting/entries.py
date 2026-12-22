@@ -195,6 +195,8 @@ SETTING_LABELS: dict[str, str] = {
     "ui.language": "Language",
     "ui.theme": "Theme",
     "ui.ui": "Interface implementation",
+    "ui.unsupported_media_icon": "No-preview placeholder icon",
+    "ui.unsupported_media_text": "No-preview placeholder text",
     "log.level": "Log level",
     "log.config": "Log config file",
     "path.config": "Config directory",
@@ -211,6 +213,7 @@ SETTING_LABELS: dict[str, str] = {
     "files.db": "Database file name",
     "files.cache_db": "Cache database file name",
     "files.main_window_qss": "Theme stylesheet name",
+    "files.unsupported_media_icon": "Placeholder icon file name",
     "ipc.enabled": "IPC endpoint",
     "cli.enabled": "Command line",
     "db.must_exist": "Require an existing database",
@@ -229,6 +232,13 @@ SETTING_DESCRIPTIONS: dict[str, str] = {
     "ui.language": "Interface language. Switching takes effect immediately.",
     "ui.theme": "Name of the active theme: a folder under the theme directory.",
     "ui.ui": "Which UI implementation draws the window.",
+    "ui.unsupported_media_icon": "Icon drawn where a picture would be when the "
+                                 "asset has no preview (video, audio, document, "
+                                 "an undecodable image). Empty = no icon.",
+    "ui.unsupported_media_text": "Caption drawn with that icon. {kind} becomes "
+                                 "the media kind (image, video, audio, "
+                                 "document, unknown). Empty = no caption; "
+                                 "leaving both empty draws nothing.",
     "log.level": "Overrides the level from the log config file. "
                  "Empty leaves that file in charge.",
     "log.config": "Log configuration file to load (logging.config format).",
@@ -249,6 +259,8 @@ SETTING_DESCRIPTIONS: dict[str, str] = {
                       "directory. It can be deleted at any time: it only "
                       "holds import candidates.",
     "files.main_window_qss": "Stylesheet file name inside a theme directory.",
+    "files.unsupported_media_icon": "File name of the no-preview placeholder "
+                                    "icon, inside a theme's icons directory.",
     "ipc.enabled": "Bind the local endpoint the command line talks over. "
                    "The CLI needs it.",
     "cli.enabled": "Let the command line drive this instance.",

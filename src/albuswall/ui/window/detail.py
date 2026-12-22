@@ -105,6 +105,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
 
 from PySide6.QtCore import (
     QEvent,
@@ -134,7 +135,7 @@ from ..model import NavigationModel
 from ..state import StateMachine
 from ..model.roles import MetadataRole, NavigationRole
 from ..utils import set_widget_state
-from ..widgets import ImageViewer
+from ..widgets import MediaViewer
 
 from .album_picker import AlbumPickerPopup
 from .detail_status_bar import DetailState, DetailStatusBar
@@ -271,11 +272,14 @@ class Detail(OverlayPage):
     edit_action_requested = Signal(str)
     #: 导航位置变了（载荷：``(当前行, 总数)``，行号为 0 基、``-1`` = 未知）。
     navigation_position_changed = Signal(int, int)
+    #: 视频播放失败（解码器不认这个文件 / 文件坏了）。presenter 据此退回去
+    #: 显示抽出来的那一帧 —— 本页不决定"播不了怎么办"，只报事实。
+    playback_failed = Signal(str)
 
     # ---- 子控件声明（类型注解） ----
     main_layout: QVBoxLayout
     close_button: QPushButton
-    image_viewer: ImageViewer
+    media_viewer: MediaViewer
 
     overlay: QWidget
     content_layout: QGridLayout
@@ -339,7 +343,7 @@ class Detail(OverlayPage):
         # 本页自己也能拿焦点（默认 NoFocus）：浮层切到这一页时
         # ``PassthroughStack`` 会 ``setFocus`` 当前页，焦点落在这里最保险 ——
         # 否则一旦「焦点为空」，按键就落到窗口上，方向键 / 命令键整片失效。
-        # 具体看图仍然由 presenter 把焦点交给 ``image_viewer``。
+        # 具体看图仍然由 presenter 把焦点交给 ``media_viewer``。
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         #: vim 键层：``(键码, 是否 Shift) → 动作``。先装内置默认，外部
@@ -352,8 +356,8 @@ class Detail(OverlayPage):
 
         self._setup_ui()
         # 缩放比例直接喂状态栏（浏览态右侧那个百分比）
-        self.image_viewer.zoom_changed.connect(self.status_bar.set_zoom)
-        self.status_bar.set_zoom(self.image_viewer.effective_scale)
+        self.media_viewer.zoom_changed.connect(self.status_bar.set_zoom)
+        self.status_bar.set_zoom(self.media_viewer.effective_scale)
         self.retranslate_ui()
         # 默认浏览态：HUD 收起，只留底部一条状态线。
         self.set_state(self._state)
@@ -371,10 +375,15 @@ class Detail(OverlayPage):
         self.content_layout.setContentsMargins(0, 0, 0, 0)
         self.content_layout.setSpacing(0)
 
-        self.image_viewer = ImageViewer(content)
+        self.media_viewer = MediaViewer(content)
+        # 主题样式表按名字命中它（``#DetailMediaViewer``：**透明底**，见 qss
+        # §1.12）。名字由宿主给：控件本身是通用的，不该在 widget 里写死页面的名字。
+        self.media_viewer.setObjectName("DetailMediaViewer")
+        # 视频解不开 → 转给 presenter（它有一条"退回去显示静帧"的路）
+        self.media_viewer.playback_failed.connect(self.playback_failed)
         # 预览模式的空格 / 回车出口（见 eventFilter）
-        self.image_viewer.installEventFilter(self)
-        self.content_layout.addWidget(self.image_viewer, 0, 0)
+        self.media_viewer.installEventFilter(self)
+        self.content_layout.addWidget(self.media_viewer, 0, 0)
 
         self.overlay = QWidget(content)
         self.overlay.setObjectName("DetailOverlay")
@@ -421,7 +430,7 @@ class Detail(OverlayPage):
         # 变成移动光标，看起来就是「翻页失灵」（TagBar 自己的 returnPressed
         # 先跑，所以输入框内容照常提交）。
         self.tag_bar.tag_line_edit.returnPressed.connect(
-            self._focus_image_viewer)
+            self._focus_media_viewer)
 
         # 操作按钮（文案由 retranslate_ui() 统一填）
         self.multiple_choice_button = QPushButton("", self.overlay)
@@ -519,25 +528,74 @@ class Detail(OverlayPage):
     # 图片
     # ------------------------------------------------------------------ #
     def clear_image(self) -> None:
-        """清空大图。"""
-        self.image_viewer.clear()
+        """清空大图（同时撤掉无图占位）。"""
+        self.media_viewer.clear()
 
     def set_image(self, pixmap: QPixmap | None) -> None:
-        """显示一张图片；``None`` 表示清空。"""
-        self.image_viewer.set_pixmap(pixmap)
+        """显示一张图片；``None`` 表示清空（并撤掉占位）。"""
+        self.media_viewer.set_pixmap(pixmap)
+
+    def set_media_placeholder(self, kind: str, detail: str = "") -> None:
+        """显示"这类资产没有预览"的占位。
+
+        口径来自 ``MediaTypeService``（大类型字符串 + MIME），本视图自己
+        不判断格式：presenter 决定"这条资产不能预览"，这里只负责画出来。
+        视频 / 音频 / 文档 / 认不出的格式，以及解不开的图片格式都走它。
+        """
+        self.media_viewer.clear()
+        self.media_viewer.set_placeholder(kind, detail)
+
+    def set_media_placeholder_style(self, style: Any | None) -> None:
+        """装无图占位的外观（图标 + 文案模板）。
+
+        由 presenter 从 ``[ui] unsupported_media_icon`` /
+        ``[ui] unsupported_media_text`` 解析后推过来（
+        :mod:`albuswall.ui.presenter.media_placeholder`）；详情页自己不读配置。
+        这是**外观**，与"这条资产能不能预览"无关。
+        """
+        self.media_viewer.set_placeholder_style(style)
+
+    def clear_media_placeholder(self) -> None:
+        """撤掉无图占位（回到"正在加载 / 什么都没有"）。"""
+        self.media_viewer.clear_placeholder()
+
+    # ---- 视频播放（代理给 MediaViewer；本页不认识播放器） ----
+    def play_video(self, path: str) -> bool:
+        """开始播这个视频；环境没有 QtMultimedia 时返回 ``False``。
+
+        返回 ``False`` 时调用方（presenter）会退回去显示抽出来的那一帧 ——
+        页这一层不决定"播不了怎么办"，只报"有没有播上"。
+        """
+        return self.media_viewer.play_video(path)
+
+    def stop_video(self) -> None:
+        """停掉播放并松开文件（换资产 / 关页）。"""
+        self.media_viewer.stop_video()
+
+    def toggle_playback(self) -> bool:
+        """播放 / 暂停切换；当前资产不是视频时返回 ``False``。"""
+        return self.media_viewer.toggle_playback()
+
+    def is_playing_video(self) -> bool:
+        """当前是否在播视频（状态栏 / 测试用）。"""
+        return self.media_viewer.is_playing()
+
+    def media_placeholder(self) -> tuple[str, str] | None:
+        """当前占位；``None`` 表示没有（供测试 / 诊断读取）。"""
+        return self.media_viewer.placeholder()
 
     # ---- 缩放（快捷键 view.zoom_in / view.zoom_out / view.reset 的落点） ----
     def zoom_in(self) -> bool:
         """放大一档；返回视图是否真的变了。"""
-        return self.image_viewer.zoom_in()
+        return self.media_viewer.zoom_in()
 
     def zoom_out(self) -> bool:
         """缩小一档；返回视图是否真的变了。"""
-        return self.image_viewer.zoom_out()
+        return self.media_viewer.zoom_out()
 
     def reset_zoom(self) -> bool:
         """恢复「适应窗口」；返回视图是否真的变了。"""
-        return self.image_viewer.zoom_fit()
+        return self.media_viewer.zoom_fit()
 
     # ------------------------------------------------------------------ #
     # 导航：装载
@@ -1010,6 +1068,11 @@ class Detail(OverlayPage):
                     handler=self.reset_zoom,
                     description="Fit the image",
                 ),
+                action(
+                    "detail.play", ("P",),
+                    handler=self.toggle_playback,
+                    description="Play / pause the video",
+                ),
             ),
             modes={
                 "browse": table(),
@@ -1105,9 +1168,9 @@ class Detail(OverlayPage):
         edit.selectAll()
         return True
 
-    def _focus_image_viewer(self) -> bool:
+    def _focus_media_viewer(self) -> bool:
         """把焦点还给大图（翻页键的老窝）；返回是否真的交出去了。"""
-        viewer = getattr(self, "image_viewer", None)
+        viewer = getattr(self, "media_viewer", None)
         if viewer is None or not viewer.isEnabled():
             return False
         viewer.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1128,7 +1191,7 @@ class Detail(OverlayPage):
                 focused is edit or edit.isAncestorOf(focused)):
             return False
         edit.clearFocus()
-        self._focus_image_viewer()
+        self._focus_media_viewer()
         return True
 
     def close_page(self) -> bool:
@@ -1555,7 +1618,7 @@ class Detail(OverlayPage):
             self.preview_hint.raise_()
             self._place_preview_hint()
             self._preview_hint_timer.start()
-            self.image_viewer.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.media_viewer.setFocus(Qt.FocusReason.OtherFocusReason)
             return
         logger.trace("detail: leaving the quick-preview mode")
         self._preview_mode = False
@@ -1573,7 +1636,7 @@ class Detail(OverlayPage):
         self._focus_before_preview = None
         if target is None or not target.isVisible() or not target.isEnabled():
             target = (self.panel.close_button if self.panel.isVisible()
-                      else self.image_viewer)
+                      else self.media_viewer)
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def set_preview_hint(self, text: str) -> None:
@@ -1615,7 +1678,7 @@ class Detail(OverlayPage):
         # 面板是整页覆盖层：可见期间被它遮住的控件必须退出键盘交互。
         # 光挪焦点不够 —— 「Tab 到被遮住的按钮 + 空格」照样能激活它，
         # 只有 setEnabled(False) 才把整棵子树同时移出焦点链与输入路径。
-        for widget in (self.overlay, self.close_button, self.image_viewer):
+        for widget in (self.overlay, self.close_button, self.media_viewer):
             widget.setEnabled(not checked)
         if checked:
             self.panel.close_button.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1624,7 +1687,7 @@ class Detail(OverlayPage):
             # 丢掉，焦点就落到「没有控件」上 —— 那之后方向键全哑。退回大图。
             target = (self.information_button
                       if self.information_button.isVisibleTo(self)
-                      else self.image_viewer)
+                      else self.media_viewer)
             target.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 命名
@@ -1650,7 +1713,7 @@ class Detail(OverlayPage):
         """
         if event.type() == QEvent.Type.KeyPress:
             if (self._preview_mode
-                    and obj is self.image_viewer
+                    and obj is self.media_viewer
                     and not event.modifiers() & (
                             Qt.KeyboardModifier.ControlModifier
                             | Qt.KeyboardModifier.AltModifier
@@ -1714,10 +1777,10 @@ class Detail(OverlayPage):
     def showEvent(self, event):  # noqa: N802 - Qt 命名
         """详情页重新显示时，若信息面板正开着，焦点给面板内的关闭按钮。
 
-        P1 的 ``setEnabled(False)`` 会禁用 overlay / image_viewer，导致
-        presenter 的 ``image_viewer.setFocus()`` 静默失败。showEvent 在
+        P1 的 ``setEnabled(False)`` 会禁用 overlay / media_viewer，导致
+        presenter 的 ``media_viewer.setFocus()`` 静默失败。showEvent 在
         ``presenter._on_overlay_changed`` 之前触发，先把焦点放到
-        ``panel.close_button``，presenter 后续的 ``setFocus(image_viewer)``
+        ``panel.close_button``，presenter 后续的 ``setFocus(media_viewer)``
         会因 disabled 静默失败，于是焦点保持在这里 —— 符合"面板开着就让
         面板接住焦点"的意图。
         """

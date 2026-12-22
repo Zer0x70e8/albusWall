@@ -182,7 +182,7 @@ def test_clearing_metadata_clears_the_status_bar(detail: Detail) -> None:
 
 
 def test_zoom_reaches_the_status_bar(detail: Detail) -> None:
-    detail.image_viewer.resize(400, 300)
+    detail.media_viewer.resize(400, 300)
     detail.set_image(QPixmap(400, 300))
 
     assert detail.status_bar.zoom_label.text() == "100%"

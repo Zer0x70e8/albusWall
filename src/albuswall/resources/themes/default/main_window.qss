@@ -1014,7 +1014,7 @@ LayerTreePopup {
 #IngestSourceScrollArea,
 #IngestSourceScrollArea > QWidget > QWidget,
 #DetailOverlay,
-#DetailImageViewer,
+#DetailMediaViewer,
 #DetailInformationPanel,
 #DetailInformationContent,
 #DetailPreviewHint,

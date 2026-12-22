@@ -97,6 +97,7 @@ from PySide6.QtGui import QCursor, QIcon, QPixmap
 from PySide6.QtWidgets import QInputDialog, QMenu
 
 from albuswall.common.enums import ThumbSpec
+from albuswall.common.media import MediaKind
 from albuswall.dto.album.command import AlbumCreate
 from albuswall.dto.visibility import VISIBLE, AssetVisibility
 from albuswall.service.view.service import SCOPE_DELETED
@@ -104,9 +105,11 @@ from albuswall.ui.delegate import AssetThumbDelegate
 from albuswall.ui.model import AssetEntry, AssetGridModel
 from albuswall.ui.window.settings import window_state
 
+from ..utils.media_placeholder import DEFAULT_PLACEHOLDER_STYLE
 from ..widgets import get_loader
 from ..widgets.view.tile_view import DEFAULT_COLUMN_COUNT
 from .base import Presenter, register_presenter
+from .media_placeholder import placeholder_style
 from .thumbnails import square_pixmap
 
 if TYPE_CHECKING:
@@ -185,6 +188,9 @@ class ContentPresenter(Presenter):
         self._tag_service = self.service("tag_service")
         self._asset_ops = self.service("asset_ops_service")
         self._album_service = self.service("album_service")
+        #: 资产类型服务：**唯一**回答"这个格式能不能缩略 / 画什么占位"的地方。
+        #: 缺它时退化为改造前的行为（什么都交给渲染链路去试）。
+        self._media = self.service("media_type_service")
 
         self._model = AssetGridModel(parent=self)
         #: 内容网格的绘制委托：软删 → 渐变压暗 + 居中倒计时；收藏 → 左下角爱心。
@@ -206,6 +212,8 @@ class ContentPresenter(Presenter):
         self._info_loaded: set[str] = set()
         self._thumb_requested: set[str] = set()
         self._visible: tuple[int, int] = (0, -1)
+        #: asset_uuid → 类型服务给的处置计划（懒查，随 ``_load_info`` 一起填）。
+        self._plans: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -372,6 +380,10 @@ class ContentPresenter(Presenter):
     def apply_theme(self, theme: Any | None) -> None:
         """把主题的 ``favorite_icon`` 装成格子的收藏爱心。
 
+        顺带把"没有预览时的占位"外观也推给委托（图标走同一条主题链，文案来自
+        ``[ui] unsupported_media_text``）—— 换主题时占位图跟着换，不需要各自
+        再实现一遍回退。
+
         ``theme`` 为 ``None``（或主题里没有这张图）时把图标交还给委托：它会
         回退到随包资源里的同一张 ``favorite_icon.svg``，再不行才退回矢量手绘
         的心形 —— 不会出现「已收藏却什么都没画」的空状态。
@@ -393,6 +405,35 @@ class ContentPresenter(Presenter):
             if icon.isNull():
                 icon = None
         self._delegate.set_favorite_icon(icon)
+        self.reload_placeholder_style(theme)
+
+    def reload_placeholder_style(self, theme: Any | None = None) -> None:
+        """重读 ``[ui]`` 的占位外观并推给委托（配置改了 / 换了主题）。
+
+        外观（图标 + 文案模板）是配置；**"能不能预览"不是** —— 那是
+        :class:`~albuswall.service.media.MediaPlan` 的结论，改配置不会让一条视频
+        变成能预览。所以这里只影响"没有预览时长什么样"，不影响"谁该没有预览"。
+        """
+        if theme is None:
+            theme = getattr(self.parent, "theme", None)
+        try:
+            style = placeholder_style(theme)
+        except Exception:  # noqa: BLE001 - 占位只是外观，读不到就用默认
+            logger.exception("content presenter: placeholder style failed")
+            style = DEFAULT_PLACEHOLDER_STYLE
+        self._delegate.set_placeholder_style(style)
+        # 已经在屏幕上的格子要重画一次（委托自己不会发信号）
+        self._repaint_grid()
+
+    def _repaint_grid(self) -> None:
+        """让整个网格重画一次（占位外观变了 / 图标换了）。"""
+        view = getattr(self._window, "content", None)
+        if view is None:
+            return
+        try:
+            view.viewport().update()
+        except (AttributeError, RuntimeError):
+            pass
         self._window.content.update()
 
     # ------------------------------------------------------------------ #
@@ -492,8 +533,17 @@ class ContentPresenter(Presenter):
         self._tag_filter = tag_uuid or None
         self.reload()
 
+    @property
     def current_asset_uuid(self) -> str | None:
-        """键盘光标所在资产的 uuid（没有数据 / 没有光标时为 ``None``）。"""
+        """键盘光标所在资产的 uuid（没有数据 / 没有光标时为 ``None``）。
+
+        是 **property** 而不是方法：与
+        :attr:`~albuswall.ui.presenter.viewer_presenter.ViewerPresenter
+        .current_asset_uuid` 保持同一个协议 —— 「当前资产」在两个 presenter 上
+        都读作 ``presenter.current_asset_uuid``。过去一边是属性一边是方法，
+        ``MainPresenter`` 里写法不一致，其中一处写成 ``content
+        .current_asset_uuid`` 就把绑定方法当成了 uuid（永远是真值）。
+        """
         index = self._window.content.cursor_index()
         if 0 <= index < len(self._uids):
             return self._uids[index]
@@ -516,7 +566,7 @@ class ContentPresenter(Presenter):
         「当前是否已收藏」优先读模型里的懒查结果；模型还是「未知」
         （``None``）时按未收藏处理，点一下就是收藏。
         """
-        asset_uuid = self.current_asset_uuid()
+        asset_uuid = self.current_asset_uuid
         if asset_uuid is None or self._asset_ops is None:
             return False
         row = self._model.row_of(asset_uuid)
@@ -538,7 +588,7 @@ class ContentPresenter(Presenter):
 
     def trash_current(self) -> bool:
         """``asset.delete``：把网格光标所在资产移入回收站。"""
-        asset_uuid = self.current_asset_uuid()
+        asset_uuid = self.current_asset_uuid
         if asset_uuid is None or self._asset_ops is None:
             return False
         try:
@@ -558,7 +608,7 @@ class ContentPresenter(Presenter):
 
     def restore_current(self) -> bool:
         """``asset.restore``：把网格光标所在资产从回收站恢复。"""
-        asset_uuid = self.current_asset_uuid()
+        asset_uuid = self.current_asset_uuid
         if asset_uuid is None or self._asset_ops is None:
             return False
         try:
@@ -576,7 +626,7 @@ class ContentPresenter(Presenter):
 
     def preview_current(self) -> bool:
         """``content.preview``：对光标所在资产发起快速预览（与空格同一条出口）。"""
-        asset_uuid = self.current_asset_uuid()
+        asset_uuid = self.current_asset_uuid
         if asset_uuid is None:
             return False
         self.asset_previewed.emit(asset_uuid)
@@ -654,6 +704,12 @@ class ContentPresenter(Presenter):
 
         if self._model.pixmap_at(row) is not None:
             return
+        # 类型服务说不该进渲染链路（视频 / 音频 / 文档 / 认不出的格式）：
+        # 连缩略图都不去请求。格子上的占位由委托按 ``MediaKind`` 画 ——
+        # 过去这里会老老实实排一次任务，让 Pillow 炸完写个永久失败标记。
+        plan = self._plans.get(asset_uuid)
+        if plan is not None and not plan.can_thumbnail:
+            return
         if self._thumb_service is None:
             return
 
@@ -701,13 +757,53 @@ class ContentPresenter(Presenter):
             or getattr(asset, "file_path", "")
             or "")
         days = remaining_days(getattr(asset, "deleted_at", None))
+        # 类型口径**问服务要**（``mime_type`` 优先、后缀兜底）：界面不自己
+        # 判格式，也不认识魔数表。
+        #
+        # ``media_kind`` 决定"没缩略图时画什么占位"，两条触发条件：
+        #
+        # 1. ``can_thumbnail`` 为假 —— 本来就不会有缩略图（音频 / 文档 /
+        #    认不出的格式 / 解不开的图片格式）；
+        # 2. ``kind is VIDEO`` —— 视频**能**出缩略图（ffmpeg 抽一帧），但那一帧
+        #    是异步生成的：这期间格子先画 ``VIDEO`` 占位，帧到了再换成真图。
+        #    不给它占位的话，视频格子会先空一下再跳出画面，比"先在"更差。
+        #
+        # 其余（能缩略、还在加载的图片）保持 ``None``：那种空白是"还没好"，
+        # 不是"没有"，两者不该画成同一个样子。
+        plan = self._plan_for(asset, asset_uuid)
         self._model.patch_entry(
             row,
             title=title,
             favorite=bool(getattr(asset, "is_favorite", False)),
             days_left=days,
             deleted=bool(getattr(asset, "is_deleted", False)),
+            media_kind=(
+                plan.placeholder
+                if plan is not None and self._wants_placeholder(plan)
+                else None
+            ),
         )
+
+    @staticmethod
+    def _wants_placeholder(plan: Any) -> bool:
+        """这条资产没有缩略图时该不该画占位（见 ``_load_info`` 的两条）。"""
+        return (not plan.can_thumbnail) or plan.kind is MediaKind.VIDEO
+
+    def _plan_for(self, asset: Any, asset_uuid: str) -> Any | None:
+        """资产 → 处置计划（带一级缓存）；服务缺席时返回 ``None``。"""
+        cached = self._plans.get(asset_uuid)
+        if cached is not None:
+            return cached
+        if self._media is None:
+            return None
+        try:
+            plan = self._media.plan_for_asset(asset)
+        except Exception:  # noqa: BLE001 - 类型判断失败不该打断网格填充
+            logger.exception(
+                "content presenter: media plan failed: %s", asset_uuid)
+            return None
+        self._plans[asset_uuid] = plan
+        return plan
 
     # ------------------------------------------------------------------ #
     # 右键菜单：移动到相册 / 从本相册移除
@@ -1033,7 +1129,7 @@ class ContentPresenter(Presenter):
         一发，标签栏就停在上一个资产（或一直是空）上，看起来「标签栏不会根
         据当前资产刷新」。
         """
-        self.selection_changed.emit(self.current_asset_uuid() or "")
+        self.selection_changed.emit(self.current_asset_uuid or "")
 
 
 

@@ -35,6 +35,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 
 from albuswall.common.enums import ThumbSpec
+from albuswall.common.media import MediaKind
 from albuswall.configue import configclass
 from albuswall.configue.bootstrap import (
     CONFIG_FILE_NAME,
@@ -56,7 +57,10 @@ from ..keymap import (
     key_binding_of,
     key_bindings_of,
 )
-from ..widgets import get_loader
+from albuswall.utils.video import has_ffmpeg
+
+from ..widgets import MediaViewer, get_loader
+from .media_placeholder import placeholder_style
 from .base import Presenter, register_presenter
 from .thumbnails import square_pixmap
 
@@ -339,6 +343,9 @@ class ViewerPresenter(Presenter):
         self._view_service = self.service("view_service")
         self._asset_ops = self.service("asset_ops_service")
         self._thumb_service = self.service("thumbnail_service")
+        #: 资产类型服务：大图能不能预览、不能预览时画什么占位，都问它。
+        #: 缺它时退化为改造前的行为（一律交给加载器去试）。
+        self._media = self.service("media_type_service")
         self._loader = get_loader()
 
         self._nav_model = NavigationModel(
@@ -359,8 +366,14 @@ class ViewerPresenter(Presenter):
     # ------------------------------------------------------------------ #
     def on_start(self) -> None:
         d = self._detail
+        # 占位外观（图标 + 文案模板）先推一次：详情页不读配置，`[ui]` 的值由
+        # 这里解析后交给它；换主题 / 改配置时在 `_load_full_image` 里再同步。
+        self._apply_placeholder_style()
         d.set_navigation_model(self._nav_model)
         d.close_requested.connect(self._on_close_requested)
+        playback_failed = getattr(d, "playback_failed", None)
+        if playback_failed is not None:
+            playback_failed.connect(self._on_playback_failed)
         d.asset_navigate_requested.connect(self.navigate)
         d.favorite_toggle_requested.connect(self._on_favorite_toggle)
         d.trash_requested.connect(self._on_trash_requested)
@@ -563,7 +576,8 @@ class ViewerPresenter(Presenter):
         self._push_navigation(ctx.album_uuid, asset_uuid)
         self._push_album_names()
 
-        loaded_sync = self._load_full_image(full_path)
+        loaded_sync = self._load_full_image(
+            full_path, plan=self._plan_for_asset(asset))
         self._prefetch_neighbours(prev_uuid, next_uuid, visibility)
         return loaded_sync
 
@@ -579,7 +593,8 @@ class ViewerPresenter(Presenter):
         self._push_states(asset)
         if reload_image:
             self._load_full_image(
-                self._load_full_path(asset_uuid, visibility))
+                self._load_full_path(asset_uuid, visibility),
+                plan=self._plan_for_asset(asset))
 
     def navigate(self, asset_uuid: str) -> bool:
         """在当前相册内切换到指定资产。
@@ -1050,19 +1065,126 @@ class ViewerPresenter(Presenter):
     # ------------------------------------------------------------------ #
     # 大图
     # ------------------------------------------------------------------ #
-    def _load_full_image(self, full_path: str | None) -> bool:
+    def _apply_placeholder_style(self) -> Any:
+        """重读 ``[ui]`` 的占位外观并推给详情页；返回它（失败时用默认值）。
+
+        **外观**可配置（图标 + 文案模板），**判定**不可配置：一条视频不会因为改
+        了配置就能按图预览 —— 那是 :class:`~albuswall.service.media.MediaPlan`
+        的结论。
+        """
+        try:
+            style = placeholder_style(getattr(self.parent, "theme", None))
+        except Exception:  # noqa: BLE001 - 占位只是外观，读不到就用默认
+            logger.exception("viewer presenter: placeholder style failed")
+            style = None
+        self._detail.set_media_placeholder_style(style)
+        return style
+
+    def _plan_for_asset(self, asset: Any | None) -> Any | None:
+        """资产 → 类型服务的处置计划；资产缺席 / 服务缺席时返回 ``None``。"""
+        if asset is None or self._media is None:
+            return None
+        try:
+            return self._media.plan_for_asset(asset)
+        except Exception:  # noqa: BLE001 - 类型判断失败按"照旧去加载"处理
+            logger.exception("viewer presenter: media plan failed")
+            return None
+
+    #: "大图"的四种来源。见 :meth:`_preview_source`。
+    PREVIEW_IMAGE = "image"
+    PREVIEW_PLAY = "play"
+    PREVIEW_FRAME = "frame"
+    PREVIEW_NONE = "none"
+
+    def _preview_source(self, plan: Any | None) -> str:
+        """这条资产的大图从哪来：原图 / 播视频 / 抽一帧 / 没有。
+
+        * ``PREVIEW_IMAGE`` —— ``plan.can_preview``：``QImageReader`` 解得开，
+          直接把源文件交给加载器（图片 / PSD / SVG …）；
+        * ``PREVIEW_PLAY`` —— 视频，且界面装了 QtMultimedia：**真的播**
+          （``MediaViewer`` 用 ``QMediaPlayer`` 解帧，音频走 ``QAudioOutput``）；
+        * ``PREVIEW_FRAME`` —— 视频但只有 ffmpeg：抽一帧当静图（抽帧工具
+          :mod:`albuswall.utils.video`）。判据里带 ``has_ffmpeg()``：没有外部
+          工具时不许假装能预览 —— 那会退化成"加载失败、一片空白"；
+        * ``PREVIEW_NONE`` —— 其余（音频 / 文档 / HEIC / 认不出的格式 /
+          既没 QtMultimedia 又没 ffmpeg 的视频）：直接占位，不去试。
+
+        ``plan`` 为 ``None``（类型服务缺席 / 还没查到）时按"照旧试图片"处理 ——
+        与改造前一致，不能因为这一层拿不到结论就把图显示不出来。
+        """
+        if plan is None or plan.can_preview:
+            return self.PREVIEW_IMAGE
+        if plan.kind is MediaKind.VIDEO:
+            if self._can_play_video():
+                return self.PREVIEW_PLAY
+            if has_ffmpeg():
+                return self.PREVIEW_FRAME
+        return self.PREVIEW_NONE
+
+    @staticmethod
+    def _can_play_video() -> bool:
+        """界面能不能真的放视频（装了 QtMultimedia 吗）。
+
+        问的是**视图**的能力（``MediaViewer.supports_playback``）—— 播放器的
+        依赖在界面层，presenter 只是转述它的结论。
+        """
+        try:
+            return bool(MediaViewer.supports_playback())
+        except Exception:  # noqa: BLE001 - 视图层异常按"播不了"处理
+            return False
+
+    def _load_full_image(
+            self,
+            full_path: str | None,
+            *,
+            plan: Any | None = None,
+    ) -> bool:
+        """装载大图。
+
+        ``plan`` 是类型服务给的处置计划：``can_preview`` 为假时**不发起加载**，
+        直接把占位交给视图（视频 / 音频 / 文档 / 认不出的格式 / 解不开的
+        图片格式）。改造前这里不看类型，先交给 ``QImageReader`` 试一次 ——
+        失败之后视图一片空白，用户与日志都分不出"还没有图"和"这类东西没有图"。
+        """
         self._cancel_current_load()
         token = uuid4().hex
         self._load_token = token
+        source = self._preview_source(plan)
+        if source == self.PREVIEW_PLAY:
+            # 真的播（QtMultimedia）：这一路不经过 ImageLoader 的图片解码
+            if not full_path:
+                self._detail.clear_image()
+                return False
+            self._detail.clear_media_placeholder()
+            logger.trace("viewer: playing %s", full_path)
+            if self._detail.play_video(full_path):
+                return False
+            # 播放器接了文件却没起来（环境缺件）：退回去抽一帧
+            source = (self.PREVIEW_FRAME if has_ffmpeg()
+                      else self.PREVIEW_NONE)
+        if source == self.PREVIEW_NONE:
+            if full_path:
+                logger.trace(
+                    "viewer: no preview for %s (kind=%s); showing placeholder",
+                    full_path, plan.placeholder)
+            self._apply_placeholder_style()
+            self._detail.set_media_placeholder(plan.placeholder, plan.mime)
+            return False
         if not full_path or self._loader is None:
             self._detail.clear_image()
             return False
+        self._detail.clear_media_placeholder()
+        if source == self.PREVIEW_FRAME and plan is not None:
+            logger.trace(
+                "viewer: showing a frame of %s instead of the container "
+                "(kind=%s)", full_path, plan.placeholder)
         cached = None
         try:
             cached = self._loader.cache.get_full(full_path)
         except Exception:  # noqa: BLE001
             cached = None
-        self._loader.load_full(full_path, token)
+        self._loader.load_full(
+            full_path, token, video_frame=(source == self.PREVIEW_FRAME))
         return cached is not None
 
     def _cancel_current_load(self) -> None:
@@ -1083,8 +1205,31 @@ class ViewerPresenter(Presenter):
             if neighbour_uuid is None:
                 continue
             path = self._load_full_path(neighbour_uuid, visibility)
-            if path:
-                self._loader.prefetch_full(path)
+            if not path:
+                continue
+            source = self._prefetchable(path)
+            if source != self.PREVIEW_NONE:
+                self._loader.prefetch_full(
+                    path, video_frame=(source == self.PREVIEW_FRAME))
+
+    def _prefetchable(self, path: str) -> str:
+        """这个路径值得预取吗、按哪种方式 —— 只看后缀，不查库（预取是纯优化）。
+
+        返回 :meth:`_preview_source` 的三种取值之一：文档 / 音频这类
+        ``PREVIEW_NONE`` 的一次失败尝试换不来任何收益，只会白占一个线程池
+        槽位；视频能抽帧就照预取（下一张往往就是它）。
+        """
+        if self._media is None:
+            return self.PREVIEW_IMAGE
+        try:
+            plan = self._media.plan_for_path(path)
+        except Exception:  # noqa: BLE001
+            return self.PREVIEW_IMAGE
+        source = self._preview_source(plan)
+        # 要播的视频不预取静帧（播放器自己会读文件），其余按来源预取
+        if source == self.PREVIEW_PLAY:
+            return self.PREVIEW_NONE
+        return source
 
     # ------------------------------------------------------------------ #
     # 槽：加载结果
@@ -1121,8 +1266,44 @@ class ViewerPresenter(Presenter):
     # ------------------------------------------------------------------ #
     # 槽：视图意图
     # ------------------------------------------------------------------ #
+    def _on_playback_failed(self, _message: str) -> None:
+        """播放器解不开这个文件：退回去显示抽出来的那一帧（有 ffmpeg 的话）。
+
+        走到这里的典型情况是"编码不被 Qt 的解码器支持"（例如某些 10bit
+        HEVC / 过老的编码器）—— 抽帧那条路用的是 ffmpeg 自己的解码器，
+        通常还能出图。两者都不行就是占位，那是诚实的结论。
+        """
+        ctx = self._ctx
+        if ctx is None:
+            return
+        asset_uuid = str(ctx.current_asset_uuid)
+        visibility = self._resolve_visibility(ctx)
+        asset = self._load_asset(asset_uuid, visibility)
+        plan = self._plan_for_asset(asset)
+        if plan is None:
+            return
+        logger.warning(
+            "viewer: cannot play %s; falling back to a still frame",
+            self._load_full_path(asset_uuid, visibility))
+        self._load_full_frame(
+            self._load_full_path(asset_uuid, visibility), plan)
+
+    def _load_full_frame(self, full_path: str | None, plan: Any) -> bool:
+        """把视频当静图显示（抽一帧）—— 播放不可用时的退路。"""
+        self._cancel_current_load()
+        token = uuid4().hex
+        self._load_token = token
+        if not full_path or self._loader is None or not has_ffmpeg():
+            self._apply_placeholder_style()
+            self._detail.set_media_placeholder(plan.placeholder, plan.mime)
+            return False
+        self._detail.clear_media_placeholder()
+        self._loader.load_full(full_path, token, video_frame=True)
+        return False
+
     def _on_close_requested(self) -> None:
         self._cancel_current_load()
+        self._detail.stop_video()
         self.closed.emit()
 
     def _on_favorite_toggle(self, target: bool) -> None:

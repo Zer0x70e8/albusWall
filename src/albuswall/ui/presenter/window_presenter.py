@@ -370,7 +370,7 @@ class WindowPresenter(Presenter):
         elif current is w.source:
             target = w.source.view
         elif current is w.detail:
-            target = w.detail.image_viewer
+            target = w.detail.media_viewer
         elif current is getattr(w, "settings_page", None):
             # 设置页里焦点落到第一个可编辑控件；没有可编辑项时落关闭按钮。
             w.settings_page.focus_initial()

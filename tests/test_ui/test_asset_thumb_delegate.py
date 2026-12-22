@@ -437,3 +437,108 @@ def test_focus_alone_draws_a_fainter_veil(qapp) -> None:
 
     assert plain == 0
     assert plain < focused < selected, "焦点比选中的蒙版更淡，二者都提亮暗图"
+
+
+# ===========================================================================
+# 无图占位：只有"这类资产没有缩略图"才画，画面由 PlaceholderStyle 决定
+# ===========================================================================
+def _placeholder_cell(delegate, model, row: int) -> QPixmap:
+    """抓一格（背景透明）—— 用来数"到底画了东西没有"。"""
+    canvas = QPixmap(CELL, CELL)
+    canvas.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(canvas)
+    option = QStyleOptionViewItem()
+    option.rect = QRect(0, 0, CELL, CELL)
+    delegate.paint(painter, option, model.index(row, 0))
+    painter.end()
+    return canvas
+
+
+def _painted_pixels(pixmap: QPixmap) -> int:
+    """不透明像素数（0 = 这一格什么都没画）。"""
+    image = pixmap.toImage()
+    return sum(
+        1
+        for x in range(image.width())
+        for y in range(image.height())
+        if image.pixelColor(x, y).alpha() > 0
+    )
+
+
+@pytest.fixture
+def placeholder_model(qapp):
+    """两格都没有缩略图：一格是视频（有类型），一格还不知道类型。"""
+    from albuswall.ui.model import AssetEntry, AssetGridModel
+
+    grid = AssetGridModel()
+    grid.set_entries([
+        AssetEntry(uuid="video", title="clip.mp4", media_kind="video"),
+        # 还没有类型 = "这条能出缩略图，只是还没好" → 不该画占位
+        AssetEntry(uuid="pending", title="photo.png"),
+    ])
+    return grid
+
+
+def test_a_known_kind_without_a_thumbnail_draws_the_placeholder(
+        qapp, placeholder_model) -> None:
+    """视频格子没有缩略图 → 画占位（默认：哭脸的媒体文件 + 文案）。"""
+    from albuswall.ui.delegate import AssetThumbDelegate
+
+    delegate = AssetThumbDelegate(padding=0, radius=0)
+    shot = _placeholder_cell(delegate, placeholder_model, 0)
+
+    assert _painted_pixels(shot) > 0, "有类型却没缩略图的格子必须画占位"
+
+
+def test_an_unknown_kind_draws_nothing(qapp, placeholder_model) -> None:
+    """``MediaKind`` 为 ``None``（还没查过类型）→ 一格都不画，保持空白。"""
+    from albuswall.ui.delegate import AssetThumbDelegate
+
+    delegate = AssetThumbDelegate(padding=0, radius=0)
+    shot = _placeholder_cell(delegate, placeholder_model, 1)
+
+    assert _painted_pixels(shot) == 0, \
+        "「还没加载」与「类型不支持」必须画成两个样子"
+
+
+def test_the_placeholder_style_can_be_turned_off(qapp, placeholder_model) -> None:
+    """两条配置都留空（图标 + 文案）→ 关掉占位，回到一片空白。"""
+    from albuswall.ui.delegate import AssetThumbDelegate
+    from albuswall.ui.utils.media_placeholder import PlaceholderStyle
+
+    delegate = AssetThumbDelegate(padding=0, radius=0)
+    delegate.set_placeholder_style(PlaceholderStyle(icon="", text=""))
+
+    assert delegate.placeholder_style().enabled is False
+    assert _painted_pixels(_placeholder_cell(delegate, placeholder_model, 0)) == 0
+
+
+def test_the_placeholder_icon_is_drawn_from_the_pushed_style(
+        qapp, placeholder_model) -> None:
+    """presenter 推来图标路径 → 委托画它（默认就是随包那张哭脸 SVG）。"""
+    from albuswall.resources import get
+    from albuswall.ui.delegate import AssetThumbDelegate
+    from albuswall.ui.utils.media_placeholder import PlaceholderStyle
+
+    icon = str(get("theme") / "icons" / "unsupported_media_icon.svg")
+    delegate = AssetThumbDelegate(padding=0, radius=0)
+    delegate.set_placeholder_style(PlaceholderStyle(icon=icon, text=""))
+
+    shot = _placeholder_cell(delegate, placeholder_model, 0)
+    # 图标居中：中心附近必须有像素
+    center = shot.toImage().pixelColor(CELL // 2, CELL // 2)
+    assert center.alpha() > 0, "图标应该画在格子中间"
+
+
+def test_an_unreadable_placeholder_icon_falls_back_to_the_caption(
+        qapp, placeholder_model) -> None:
+    """图标路径写错（解不开）→ 只剩文案，不是整格空白。"""
+    from albuswall.ui.delegate import AssetThumbDelegate
+    from albuswall.ui.utils.media_placeholder import PlaceholderStyle
+
+    delegate = AssetThumbDelegate(padding=0, radius=0)
+    delegate.set_placeholder_style(
+        PlaceholderStyle(icon="/nonexistent/nope.svg", text="video"))
+
+    shot = _placeholder_cell(delegate, placeholder_model, 0)
+    assert _painted_pixels(shot) > 0

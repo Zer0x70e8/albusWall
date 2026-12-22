@@ -36,6 +36,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
+from albuswall.common.media import MediaKind, formats_of
+
 from ..model.roles import ItemRole
 
 __all__ = ["TrashAlbumDelegate"]
@@ -49,7 +51,16 @@ DEFAULT_GAP = 12
 #: 行首图标边长 = 行高 × 这个比例（40px 的行 → 20px 的图标）。
 DEFAULT_ICON_RATIO = 0.5
 #: 认作"图标文件"的后缀；命中且文件存在时按图片画，否则当文本画。
-ICON_SUFFIXES = frozenset({".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico"})
+#:
+#: 派生自 ``common/media`` 的能力表：**界面能解码（``can_preview``）
+#: 的图片格式**就是这里认得的图标后缀 —— 本来就该跟别处同一份数据，
+#: 手写一份的下场是"这里认得 .webp、那边不认"。
+ICON_SUFFIXES = frozenset(
+    suffix
+    for fmt in formats_of(MediaKind.IMAGE)
+    if fmt.can_preview
+    for suffix in fmt.suffixes
+)
 
 
 class TrashAlbumDelegate(QStyledItemDelegate):

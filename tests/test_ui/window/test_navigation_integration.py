@@ -224,7 +224,7 @@ def test_flow_1_tag_editing_cycle(window, dispatcher, qapp):
     # 下一张：J 翻页
     navigated = _collect(detail.asset_navigate_requested)
     qapp.processEvents()
-    QTest.keyClick(detail.image_viewer, Qt.Key.Key_J)
+    QTest.keyClick(detail.media_viewer, Qt.Key.Key_J)
     qapp.processEvents()
     assert navigated == ["u-2"]
 

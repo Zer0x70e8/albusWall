@@ -15,7 +15,9 @@ from .._lazy import install
 
 _LAZY: dict[str, str] = {
     "ColumnListView": "column_list_view",
-    "ImageViewer": "image_viewer",
+    "MediaProgressBar": "media_progress_bar",
+    "MediaViewer": "media_viewer",
+    "MediaVolumeBar": "media_volume_bar",
     "SquareGridView": "square_grid",
     "TagChipView": "tag_chip_view",
     "TileView": "tile_view",
@@ -23,7 +25,9 @@ _LAZY: dict[str, str] = {
 
 __all__ = [
     "ColumnListView",
-    "ImageViewer",
+    "MediaProgressBar",
+    "MediaViewer",
+    "MediaVolumeBar",
     "SquareGridView",
     "TagChipView",
     "TileView",
@@ -31,7 +35,9 @@ __all__ = [
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供 IDE / 类型检查器
     from .column_list_view import ColumnListView
-    from .image_viewer import ImageViewer
+    from .media_progress_bar import MediaProgressBar
+    from .media_viewer import MediaViewer
+    from .media_volume_bar import MediaVolumeBar
     from .square_grid import SquareGridView
     from .tag_chip_view import TagChipView
     from .tile_view import TileView

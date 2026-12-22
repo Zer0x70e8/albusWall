@@ -4,6 +4,7 @@
 本包只放「视图 / presenter 都能用、又不认识业务」的东西：
 
 * ``activation_keys`` —— 激活键过滤；
+* ``media_placeholder`` —— 无图占位的外观口径（`PlaceholderStyle`）；
 * ``qt_objectname_utils`` —— 按控件类型自动打 ``objectName``（主题用）；
 * ``style_state`` —— 动态属性 + 重新 polish；
 * ``signal_adapter`` —— **Qt 信号 ⇄ 项目自有 Signal 的统一转接器**。
@@ -20,6 +21,12 @@ from .activation_keys import (
     install_activation_key_filter,
     is_activation_key,
 )
+from .media_placeholder import (
+    DEFAULT_PLACEHOLDER_STYLE,
+    DEFAULT_TEXT_TEMPLATE,
+    KIND_TOKEN,
+    PlaceholderStyle,
+)
 from .qt_objectname_utils import auto_set_object_names
 from .signal_adapter import Connection, ProcessSignal, Signal, SignalAdapter
 from .style_state import (
@@ -31,8 +38,12 @@ from .style_state import (
 
 __all__ = [
     "ACTIVATION_KEYS",
+    "DEFAULT_PLACEHOLDER_STYLE",
+    "DEFAULT_TEXT_TEMPLATE",
+    "KIND_TOKEN",
     "ActivationKeyFilter",
     "Connection",
+    "PlaceholderStyle",
     "ProcessSignal",
     "STATE_PROPERTY",
     "Signal",

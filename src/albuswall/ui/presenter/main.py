@@ -81,6 +81,7 @@ from albuswall.ui.window.detail_status_bar import DetailState
 from .album_presenter import AlbumPresenter
 from .base import Presenter, registered_presenters
 from .content_presenter import ContentPresenter
+from .media_placeholder import PLACEHOLDER_SETTINGS
 from .search_presenter import SearchPresenter
 from .settings_presenter import SettingsPresenter
 from .source_presenter import SourcePresenter
@@ -589,7 +590,7 @@ class MainPresenter(Presenter):
         tagbar = self._child_of(TagBarPresenter)
         content = self._child_of(ContentPresenter)
         if tagbar is not None and content is not None:
-            tagbar.set_current_asset(content.current_asset_uuid())
+            tagbar.set_current_asset(content.current_asset_uuid)
 
     def _on_selection_changed(self, asset_uuid: str) -> None:
         tagbar = self._child_of(TagBarPresenter)
@@ -606,7 +607,7 @@ class MainPresenter(Presenter):
         if album is not None:
             album.reload_covers()
         if tagbar is not None and content is not None:
-            tagbar.set_current_asset(content.current_asset_uuid())
+            tagbar.set_current_asset(content.current_asset_uuid)
             tagbar.refresh()
         logger.debug("presenter: assets changed %s", asset_uuids)
 
@@ -832,6 +833,33 @@ class MainPresenter(Presenter):
             self._apply_language()
         if "log.level" in keys:
             self._apply_log_level()
+        if keys & set(PLACEHOLDER_SETTINGS):
+            # 占位的**外观**（图标 + 文案模板）改了：立刻推给网格委托与详情页。
+            # 判定（能不能预览）不在这里 —— 那是资产类型服务的结论。
+            self._apply_placeholder_style()
+
+    def _apply_placeholder_style(self) -> None:
+        """把 ``[ui]`` 的占位外观重新推给子 presenter（缺子节点就跳过）。
+
+        只影响"没有预览时的占位长什么样"：图标（``unsupported_media_icon``，
+        走主题图标链）与文案模板（``unsupported_media_text``）。
+        """
+        content = self._child_of(ContentPresenter)
+        reload_style = getattr(content, "reload_placeholder_style", None)
+        if callable(reload_style):
+            try:
+                reload_style()
+            except Exception:  # noqa: BLE001 - 换外观失败不该掀掉这次保存
+                logger.exception(
+                    "presenter: cannot refresh the grid placeholder style")
+        viewer = self._child_of(ViewerPresenter)
+        apply_style = getattr(viewer, "_apply_placeholder_style", None)
+        if callable(apply_style):
+            try:
+                apply_style()
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "presenter: cannot refresh the detail placeholder style")
 
     def _apply_log_level(self) -> None:
         """让 ``[log] level`` 的当前值立刻生效（缺配置门面时静默跳过）。
