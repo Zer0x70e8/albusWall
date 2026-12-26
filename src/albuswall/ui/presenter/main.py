@@ -68,13 +68,13 @@ presenter 类**仅**用于接线时的类型定位（``_child_of``）与 ``isins
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from albuswall.configue.exceptions import ConfigueError as ConfigError
+from albuswall.log import getLogger
 from albuswall.ui.window import settings as ui_settings
 from albuswall.ui.window.detail_status_bar import DetailState
 
@@ -93,12 +93,13 @@ from .window_presenter import WindowPresenter
 
 if TYPE_CHECKING:
     from albuswall.core.container import Container
-
     from albuswall.ui.window.window import Window
 
 __all__ = ["MainPresenter"]
 
-logger = logging.getLogger(__package__)
+# ``albuswall.log.getLogger``：带上带类型的 ``trace()``，不依赖
+# 「别人先补过丁」这种 import 顺序。
+logger = getLogger(__package__)
 
 
 def _setting_name(key: Any) -> str:
@@ -602,6 +603,11 @@ class MainPresenter(Presenter):
         content = self._child_of(ContentPresenter)
         album = self._child_of(AlbumPresenter)
         tagbar = self._child_of(TagBarPresenter)
+        viewer = self._child_of(ViewerPresenter)
+        if viewer is not None:
+            # 详情页的导航条序列是缓存的（否则每翻一页都要拉整本相册）——
+            # 资产被写过就作废，下一次翻页自己重查。
+            viewer.invalidate_navigation()
         if content is not None:
             content.refresh()
         if album is not None:

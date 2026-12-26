@@ -105,10 +105,11 @@ class Asset:
     exif: Optional[dict[str, Any]] = None
 
     is_favorite: bool = False
-    # 用户主动隐藏（持久形态，与 ``is_deleted`` 平行；语义见
-    # ``common/enums/visibility.HiddenReason``）
-    is_hidden: bool = False
-    hidden_at: Optional[str] = None
+    # 注：「被隐藏」从 schema v2 起**不是**资产的一列，而是总根下的系统标签
+    # ``hidden`` 上的绑定（见 ``common/constants/tags.py``）—— 所以这里没有
+    # ``is_hidden`` / ``hidden_at`` 字段。要问"这张图被藏起来了吗"：
+    # 看它挂没挂那个标签（``TagRepository`` 的绑定查询），或问
+    # ``ViewService`` 的「被隐藏」库视图（同一个闭包口径）。
     # 生命周期态（软删除）
     # 默认可见性下正常查询永远是 False/None；
     # 放行 ``HiddenReason.DELETED``（Trash / 恢复流程）时才会拿到真实值。
@@ -157,8 +158,6 @@ class Asset:
             city=data.get("city"),
             exif=exif,
             is_favorite=bool(data.get("is_favorite", 0)),
-            is_hidden=bool(data.get("is_hidden", 0)),
-            hidden_at=data.get("hidden_at"),
             is_deleted=bool(data.get("is_deleted", 0)),
             deleted_at=data.get("deleted_at"),
             created_at=data.get("created_at"),

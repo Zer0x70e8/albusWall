@@ -113,7 +113,7 @@ def test_fresh_database_stamps_version_and_metadata(tmp_path: Path):
     connector = _main_connector(db_path)
     conn = connector.connect()
     try:
-        assert SCHEMA_VERSION == 1
+        assert SCHEMA_VERSION == 2
         assert _version(db_path) == SCHEMA_VERSION
         meta = _meta(conn)
         assert meta[META_KEY_SCHEMA_VERSION] == str(SCHEMA_VERSION)
@@ -163,6 +163,50 @@ def test_newer_database_is_refused(tmp_path: Path):
 
 
 # -------------------------------------------------------------------- 升级
+def test_shipped_v1_to_v2_adds_the_dedupe_column_and_index(tmp_path: Path):
+    """出货的 ``v1_to_v2``（真实脚本，不是替身）把 v1 库补成当前形态。
+
+    整轮的形状变化都收在这一个脚本里（中间的 v3/v4/v5 从未落到过库上），所以
+    它既是"给导入源加去重规则列"，也是"隐藏搬成标签 / assets 重建 / 组建表"。
+    ``test_shipped_v1_to_v2_moves_hidden_into_a_tag_and_welds_the_builtins`` 验后者，
+    本用例只盯它最容易退化的那一处：加列 + 补索引。
+
+    做法：先用**当前** schema 建库（v2 形态），再把它退回 v1 的样子
+    （``DROP COLUMN`` + ``DROP INDEX`` + ``PRAGMA user_version = 1``），然后让
+    ``Connector`` 按出货脚本升级上来。这样既验脚本、也验它幂等（列已在则不加）。
+    """
+    db_path = tmp_path / "db.db"
+    created = _main_connector(db_path)
+    conn = created.connect()
+    conn.execute(
+        "INSERT INTO ingest_source (title, source_path) VALUES ('lib', '/tmp/lib')"
+    )
+    conn.execute("ALTER TABLE ingest_source DROP COLUMN dedupe_rules")
+    conn.execute("DROP INDEX idx_assets_dedupe_hash")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    created.close()
+    Connector._initialized_dbs.clear()
+
+    upgraded = _main_connector(db_path)
+    conn = upgraded.connect()
+    try:
+        assert _version(db_path) == SCHEMA_VERSION == 2
+        assert "dedupe_rules" in _columns(conn, "ingest_source")   # 列补上了
+        # 索引也补上了（同源去重分组的扫描索引）
+        indexes = {
+            row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        assert "idx_assets_dedupe_hash" in indexes
+        # 老数据没被搬丢，新列按默认值补齐
+        assert conn.execute(
+            "SELECT dedupe_rules FROM ingest_source WHERE title = 'lib'"
+        ).fetchone()[0] == "[]"
+    finally:
+        upgraded.close()
+
+
 def test_older_database_is_upgraded_with_warnings(tmp_path: Path, caplog):
     db_path = tmp_path / "db.db"
     created = _main_connector(db_path, schema_version=1)
@@ -195,7 +239,10 @@ def test_older_database_is_upgraded_with_warnings(tmp_path: Path, caplog):
         # 结构真的变了，数据还在
         columns = _columns(conn, "albums")
         assert "color" in columns and "weight" in columns
-        assert conn.execute("SELECT title FROM albums").fetchone()[0] == "Albus"
+        # 注意：`albums` 里现在还躺着五个内置虚拟相册的种子行（schema v2），
+        # 所以按 uuid 取用户那一行，而不是"第一行"。
+        assert conn.execute(
+            "SELECT title FROM albums WHERE uuid = 'u1'").fetchone()[0] == "Albus"
 
         # 元数据跟着走，历史表记下每一步
         meta = _meta(conn)
@@ -369,16 +416,35 @@ def test_cache_rebuild_does_not_touch_the_main_database(tmp_path: Path):
     conn = sqlite3.connect(main_path)
     conn.row_factory = sqlite3.Row
     try:
-        assert conn.execute("SELECT title FROM albums").fetchone()[0] == "Albus"
+        # 注意：`albums` 里现在还躺着五个内置虚拟相册的种子行（schema v2），
+        # 所以按 uuid 取用户那一行，而不是"第一行"。
+        assert conn.execute(
+            "SELECT title FROM albums WHERE uuid = 'u1'").fetchone()[0] == "Albus"
         assert _meta(conn)[META_KEY_SCHEMA_VERSION] == str(SCHEMA_VERSION)
     finally:
         conn.close()
 
 
 # ------------------------------------------------------- 迁移脚本目录的契约
-def test_migrations_package_ships_no_scripts_yet():
-    """v1 是第一个支持迁移的版本，迁移目录里暂时没有脚本。"""
-    assert discover() == ()
+def test_shipped_migrations_cover_every_step_up_to_the_current_version():
+    """出货的迁移脚本要把 v1 一路铺到当前版本：不断档、不重号、不越界。
+
+    v1 是第一个「有迁移通道」的版本，所以链条必须从 1 起步；``SCHEMA_VERSION``
+    涨到几，目录里就得有到几的脚本（建表脚本永远只有当前形态，旧库只能靠这些
+    脚本搬上来）。
+    """
+    chain = sorted(
+        (m.from_version, m.to_version) for m in discover()
+    )
+    if SCHEMA_VERSION == 1:
+        assert chain == []
+        return
+    assert chain, "SCHEMA_VERSION > 1 却没有迁移脚本"
+    assert chain[0][0] == 1, "链条必须从 v1 起步"
+    assert chain[-1][1] == SCHEMA_VERSION, "链条的终点必须正好是当前版本"
+    # 首尾相接：上一步的 to 就是下一步的 from
+    for (_, to_version), (from_version, _) in zip(chain, chain[1:]):
+        assert from_version == to_version, f"迁移链条断档：{chain}"
 
 
 def test_discover_reads_the_version_range_from_the_filename(tmp_path: Path):
@@ -425,3 +491,152 @@ def test_plan_is_a_step_by_step_chain(tmp_path: Path):
     # 缺环 = 不猜
     with pytest.raises(MigrationPathError):
         plan(3, 4, migrations)
+
+
+# ------------------------------------------------------------- v1 → v2（出货脚本）
+def _downgrade_to_v1(db_path: Path) -> None:
+    """把当前 schema 建的库**退回 v1 的样子**，好让出货的 ``v1_to_v2`` 干活。
+
+    退回的正是 v2 加的东西：隐藏列、系统标签种子行、内置相册种子行（索引
+    ``idx_albums_type`` 一并删）。CHECK 约束加不回来（SQLite 不支持
+    ``ALTER TABLE ADD CHECK``）—— 那正是迁移必须整表重建的原因，脚本里的
+    重建分支会被走到。
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("DROP INDEX IF EXISTS idx_albums_type")
+        conn.execute("DELETE FROM albums WHERE album_type != 0")
+        conn.execute(
+            "DELETE FROM tags WHERE uuid IN "
+            "('00000000-0000-0000-0000-0000000000a1',"
+            " '00000000-0000-0000-0000-0000000000a2',"
+            " '00000000-0000-0000-0000-0000000000a3',"
+            " '00000000-0000-0000-0000-0000000000a4')")
+        conn.execute("ALTER TABLE assets ADD COLUMN is_hidden INTEGER "
+                     "NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE assets ADD COLUMN hidden_at TEXT")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_shipped_v1_to_v2_moves_hidden_into_a_tag_and_welds_the_builtins(
+        tmp_path: Path,
+):
+    """出货的 ``v1_to_v2``（真实脚本）：列 → 标签、老 uuid 认领、种子行补齐。"""
+    from albuswall.common.constants.albums import BUILTIN_ALBUM_TYPES
+    from albuswall.common.constants.tags import (
+        DUPLICATE_TAG_UUID,
+        HIDDEN_TAG_UUID,
+    )
+
+    db_path = tmp_path / "db.db"
+    created = _main_connector(db_path)
+    conn = created.connect()
+    try:
+        src = conn.execute("SELECT id FROM ingest_source").fetchone()["id"]
+        conn.execute(
+            "INSERT INTO assets (uuid, file_path, source_id, original_name, "
+            "mime_type, file_hash) VALUES "
+            "('a1', 'a1.png', ?, 'a1.png', 'image/png', 'h1'),"
+            "('a2', 'a2.png', ?, 'a2.png', 'image/png', 'h2'),"
+            "('a3', 'a3.png', ?, 'a3.png', 'image/png', 'h3')",
+            (src, src, src))
+        conn.execute("INSERT INTO albums (uuid, title) VALUES ('u1', 'Albus')")
+        conn.commit()
+    finally:
+        created.close()
+    _downgrade_to_v1(db_path)
+
+    # v1 形态下：隐藏还是列；系统标签是去重**按路径自建**的（随机 uuid）
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("UPDATE assets SET is_hidden = 1, "
+                     "hidden_at = '2024-05-05T00:00:00' WHERE uuid = 'a1'")
+        conn.execute("INSERT INTO tags (uuid, parent_id, name, norm_name) "
+                     "VALUES ('legacy-root', NULL, '__system__', '__system__')")
+        conn.execute(
+            "INSERT INTO tags (uuid, parent_id, name, norm_name) "
+            "VALUES ('legacy-dup', (SELECT id FROM tags "
+            "WHERE uuid = 'legacy-root'), 'duplicate', 'duplicate')")
+        conn.execute("INSERT INTO asset_tags (asset_id, tag_uuid) "
+                     "SELECT id, 'legacy-dup' FROM assets WHERE uuid = 'a2'")
+        conn.commit()
+    finally:
+        conn.close()
+    Connector._initialized_dbs.clear()
+
+    upgraded = _main_connector(db_path)
+    conn = upgraded.connect()
+    try:
+        assert _version(db_path) == SCHEMA_VERSION == 2
+
+        # 1) 隐藏列没了，数据搬成了隐藏标签上的绑定（时间取 hidden_at）
+        assert "is_hidden" not in _columns(conn, "assets")
+        assert "hidden_at" not in _columns(conn, "assets")
+        bindings = {
+            row["uuid"]: row["created_at"] for row in conn.execute(
+                "SELECT a.uuid, at.created_at FROM asset_tags AS at "
+                "JOIN assets AS a ON a.id = at.asset_id WHERE at.tag_uuid = ?",
+                (str(HIDDEN_TAG_UUID),)).fetchall()
+        }
+        assert set(bindings) == {"a1"}
+        assert bindings["a1"] == "2024-05-05T00:00:00"
+
+        # 2) 老库里按路径自建的 __system__/duplicate 被**沿用并改写 uuid**
+        #    （asset_tags.tag_uuid 没有 ON UPDATE CASCADE，所以绑定必须一起改）
+        row = conn.execute(
+            "SELECT uuid FROM tags WHERE uuid = ?",
+            (str(DUPLICATE_TAG_UUID),)).fetchone()
+        assert row is not None
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM tags WHERE uuid = 'legacy-dup'"
+        ).fetchone()["n"] == 0
+        bound = {
+            r["uuid"] for r in conn.execute(
+                "SELECT a.uuid FROM asset_tags AS at "
+                "JOIN assets AS a ON a.id = at.asset_id "
+                "WHERE at.tag_uuid = ?", (str(DUPLICATE_TAG_UUID),)).fetchall()
+        }
+        assert bound == {"a2"}
+
+        # 3) 内置相册种子行补齐，album_type 2..6 且排在最前
+        rows = conn.execute(
+            "SELECT uuid, album_type, sort_order FROM albums "
+            "WHERE album_type != 0 ORDER BY sort_order").fetchall()
+        assert {r["uuid"]: r["album_type"] for r in rows} == {
+            str(k): v for k, v in BUILTIN_ALBUM_TYPES.items()
+        }
+        assert all(r["sort_order"] < 0 for r in rows)
+        # 用户相册原样还在
+        assert conn.execute(
+            "SELECT album_type FROM albums WHERE uuid = 'u1'"
+        ).fetchone()["album_type"] == 0
+
+        # 4) 结构：索引回来了、没有外键违规
+        indexes = {
+            row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        assert "idx_albums_type" in indexes
+        assert "idx_assets_active_taken_id" in indexes
+        assert "idx_assets_source_file_path_active" in indexes
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        # 5) 重建没把 AUTOINCREMENT 计数器弄坏（新资产 id 必须更大）
+        conn.execute(
+            "INSERT INTO assets (uuid, file_path, source_id, original_name, "
+            "mime_type, file_hash) VALUES "
+            "('a4', 'a4.png', ?, 'a4.png', 'image/png', 'h4')",
+            (conn.execute("SELECT id FROM ingest_source").fetchone()["id"],))
+        new_id = conn.execute(
+            "SELECT id FROM assets WHERE uuid = 'a4'").fetchone()["id"]
+        assert new_id > conn.execute(
+            "SELECT MAX(id) AS m FROM assets WHERE uuid != 'a4'"
+        ).fetchone()["m"]
+        conn.commit()
+    finally:
+        upgraded.close()

@@ -1,18 +1,18 @@
 #
 
 from logging import getLogger as _getLogger
-from typing import Any, cast
+from typing import cast
 
-from .common import TRACE
 from .type import Logger
 
 
 # noinspection pep8-naming, bad-assignment
 def getLogger(name: str | None = None) -> Logger:
-    logger = cast(Logger, _getLogger(name))
+    """标准库 ``getLogger`` + 一个**带类型**的 ``trace()``。
 
-    def _trace(msg: object, *args: object, **kwargs: Any) -> None:
-        logger.log(TRACE, msg, *args, **kwargs)
-
-    logger.trace = _trace
-    return logger
+    ``trace`` 本身由 :func:`albuswall.log.common.install_trace` 装在
+    ``logging.Logger`` **类**上（所以任何 logger 都有它，不依赖谁先补过丁）；
+    这里只做类型收窄 —— pyright 看不到那个运行时挂上去的方法，所以返回类型标成
+    :class:`~albuswall.log.type.Logger`（它把 ``trace`` 声明成可调用属性）。
+    """
+    return cast(Logger, _getLogger(name))

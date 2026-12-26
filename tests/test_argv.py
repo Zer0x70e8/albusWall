@@ -1,6 +1,6 @@
-# test_startup: ``--config`` / ``--config-name`` / ``--path`` — 主实例的启动覆盖项。
+# test_argv: ``--config`` / ``--config-name`` / ``--path`` / ``--main-loop``。
 
-"""``albuswall.startup`` 只有两件事，各测一层：
+"""``albuswall.entry.argv`` 只有两件事，各测一层：
 
 * **认得出来**：三条开关的两种写法（``--x v`` / ``--x=v``）、可重复的 ``--path``、
   相对路径按 cwd 展开成绝对路径；
@@ -20,9 +20,10 @@ from pathlib import Path
 
 import pytest
 
-from albuswall.startup import (
+from albuswall.entry.argv import (
     CONFIG_FLAG,
     CONFIG_NAME_FLAG,
+    MAIN_LOOP_FLAG,
     PATH_FLAG,
     PATH_NAMES,
     Startup,
@@ -228,7 +229,7 @@ def test_startup_is_false_only_when_nothing_changed():
 # ===========================================================================
 
 def test_dispatch_argv_drops_the_startup_flags(config_file: Path):
-    from albuswall.entrypoint import dispatch_argv
+    from albuswall.entry.entrypoint import dispatch_argv
 
     assert dispatch_argv(
         ["--main", CONFIG_FLAG, str(config_file), "--headless"]) == []
@@ -236,7 +237,7 @@ def test_dispatch_argv_drops_the_startup_flags(config_file: Path):
 
 def test_dispatch_argv_keeps_a_client_command_intact():
     """客户端拿到的永远是命令本身：``--path`` 在那边是普通 kwargs。"""
-    from albuswall.entrypoint import dispatch_argv
+    from albuswall.entry.entrypoint import dispatch_argv
 
     assert dispatch_argv(["source", "add", "--path", "/albums"]) == [
         "source", "add", "--path", "/albums"]
@@ -244,7 +245,7 @@ def test_dispatch_argv_keeps_a_client_command_intact():
 
 def test_entrypoint_turns_a_bad_value_into_a_usage_error():
     from albuswall.core import ExitCode
-    from albuswall.entrypoint import startup
+    from albuswall.entry.entrypoint import startup
 
     with pytest.raises(SystemExit) as raised:
         startup(["--main", PATH_FLAG, "bogus=/x"])
@@ -256,11 +257,112 @@ def test_cli_with_a_startup_flag_is_a_usage_error(monkeypatch):
     """``--cli`` 没有配置目录可换：那不是「让客户端多一个 kwargs」，是用法错误。"""
     import albuswall.infrastructure.ipc as ipc
     from albuswall.core import ExitCode
-    from albuswall.entrypoint import should_launch_main
+    from albuswall.entry.entrypoint import should_launch_main
 
     monkeypatch.setattr(ipc, "probe_instance", lambda: None)
 
     with pytest.raises(SystemExit) as raised:
         should_launch_main(["--cli", PATH_FLAG, "data=/x"])
+
+    assert raised.value.code == int(ExitCode.USAGE_ERROR)
+
+
+# ===========================================================================
+# --main-loop：主循环选项名（``[plugin] main_loop`` 的命令行版）
+# ===========================================================================
+
+def test_main_loop_names_the_option_and_implies_a_main_instance():
+    """写它就是在说「我要起主实例，而且主循环要这个」——不必再写 ``--main``。"""
+    startup = parse([MAIN_LOOP_FLAG, "web"])
+
+    assert startup.main_loop == "web"
+    assert startup                      # 它自己就让 ``Startup`` 为真
+    assert startup.rest == []
+
+
+def test_main_loop_inline_form():
+    assert parse([f"{MAIN_LOOP_FLAG}=web"]).main_loop == "web"
+
+
+def test_main_loop_does_not_leak_into_the_client_argv():
+    """客户端永远看不到它：开关和它的值一起被摘掉。"""
+    from albuswall.entry.entrypoint import dispatch_argv
+
+    assert dispatch_argv([MAIN_LOOP_FLAG, "web", "config", "list"]) == [
+        "config", "list"]
+
+
+def test_main_loop_is_inert_without_it():
+    """没有本族的开关时它根本不看 argv（客户端里的同名 token 不是启动开关）。"""
+    assert parse(["config", "list"]).main_loop is None
+
+
+def test_main_loop_without_a_value_is_an_error():
+    with pytest.raises(StartupError, match="needs a value"):
+        parse([MAIN_LOOP_FLAG])
+
+
+def test_main_loop_takes_no_other_flag_as_its_value():
+    """``--main-loop --headless`` 不是在说「主循环叫 --headless」。"""
+    with pytest.raises(StartupError, match="needs a value, got --headless"):
+        parse([MAIN_LOOP_FLAG, "--headless"])
+
+
+def test_main_loop_rejects_a_blank_name():
+    # 单独一个词：值是空白 → 空词，不是选项名
+    with pytest.raises(StartupError, match="non-empty"):
+        parse([MAIN_LOOP_FLAG, "   "])
+    # 内联写法：空白值连「有值」都不算（与 ``--config=`` 同一套判定）
+    with pytest.raises(StartupError, match="needs a value"):
+        parse([f"{MAIN_LOOP_FLAG}=   "])
+
+
+def test_an_unknown_option_name_is_not_rejected_here():
+    """名字认不认识由选项注册表判定（插件可以登记任何名字），入口只看形状。"""
+    assert parse([MAIN_LOOP_FLAG, "my-plugin-loop"]).main_loop == "my-plugin-loop"
+
+
+# ===========================================================================
+# entrypoint：--main-loop 蕴含主实例，与 --cli 自相矛盾
+# ===========================================================================
+
+def test_main_loop_choice_reads_the_flag():
+    from albuswall.entry.entrypoint import main_loop_choice
+
+    assert main_loop_choice([MAIN_LOOP_FLAG, "web"]) == "web"
+    assert main_loop_choice([MAIN_LOOP_FLAG, "web", "config", "list"]) == "web"
+    assert main_loop_choice([]) is None
+    assert main_loop_choice(["config", "list"]) is None
+
+
+def test_main_loop_alone_launches_the_main_instance(monkeypatch):
+    import albuswall.infrastructure.ipc as ipc
+    from albuswall.entry.entrypoint import should_launch_main
+
+    monkeypatch.setattr(ipc, "probe_instance", lambda: None)
+
+    assert should_launch_main([MAIN_LOOP_FLAG, "web"]) is True
+
+
+def test_main_loop_refuses_to_start_over_a_running_instance(monkeypatch):
+    import albuswall.infrastructure.ipc as ipc
+    from albuswall.core import ExitCode
+    from albuswall.entry.entrypoint import should_launch_main
+
+    monkeypatch.setattr(
+        ipc, "probe_instance", lambda: {"pid": 4242, "endpoint": "/run/x"})
+
+    with pytest.raises(SystemExit) as raised:
+        should_launch_main([MAIN_LOOP_FLAG, "web"])
+
+    assert raised.value.code == int(ExitCode.ERROR)
+
+
+def test_cli_with_main_loop_is_a_usage_error(caplog):
+    from albuswall.core import ExitCode
+    from albuswall.entry.entrypoint import should_launch_main
+
+    with pytest.raises(SystemExit) as raised:
+        should_launch_main(["--cli", MAIN_LOOP_FLAG, "web"])
 
     assert raised.value.code == int(ExitCode.USAGE_ERROR)

@@ -55,6 +55,7 @@ __all__ = [
     "dedupe_uuids",
     "emit_quietly",
     "ensure_mutable_album",
+    "notify_progress",
     "restore_conflict_uuid",
     "to_restore_conflict_reason",
     "uuid_set",
@@ -89,6 +90,30 @@ def uuid_set(values: Optional[Iterable[Any]]) -> set[UUID]:
     if not values:
         return set()
     return {to_uuid(v) for v in values}
+
+
+# ======================================================================
+# 进度（多段回传的**出站**端，见 ``albuswall.cli.progress``）
+# ======================================================================
+def notify_progress(progress: Any = None, /, **payload: Any) -> None:
+    """报一次进度：``progress`` 是调用方给的出口（``None`` = 没人要进度）。
+
+    出口的形状只有一个约定 —— 可调用、吃关键字参数
+    （``label`` / ``current`` / ``total`` / ``message``），由 CLI 侧的
+    ``albuswall.cli.progress.report`` 实现；服务层因此不需要认识 ``cli`` 包
+    （服务层 import cli 会成环，也不该知道有终端这回事）。
+
+    与 :func:`emit_quietly` 同一套态度：**进度坏了不能掀掉业务**。抛异常的出口
+    在这里被吞掉并记 debug —— 清理了两千条资产，最后因为"进度条画不出来"而
+    报错，比没有进度更糟。
+    """
+    if progress is None:
+        return
+    try:
+        progress(**payload)
+    except Exception as e:              # noqa: BLE001 - 见 docstring
+        _logger.debug(
+            "progress callback failed (%s): %s", type(e).__name__, e)
 
 
 # ======================================================================

@@ -9,7 +9,7 @@
 
 | 包 | 来源 | 说明 |
 | --- | --- | --- |
-| `albuswall/repositories/` | `main` | 原样搬入（`db` 容器键 + 9 个仓库），`registry_repository(container)` 由 `main._boot` 调用 |
+| `albuswall/repositories/` | `main` | 原样搬入（`db` 容器键 + 9 个仓库），`registry_repository(container)` 由 `entry.main._boot` 调用 |
 | `albuswall/service/` | `main` + 现有 `config_settings.py` | 原 `service/__init__.py` 的装配层（15 个服务 + 信号拓扑）并入；命令面不在这里（见 2.2） |
 | `albuswall/ui/` | `main` | 原样搬入（127 个模块）；`ui.bootstrap.setup_ui` 补了一次晚声明重读（见 2.4） |
 | `albuswall/common/`、`albuswall/dto/` | `main` | 数据/枚举/常量层，业务代码的公共上游 |
@@ -18,22 +18,29 @@
 | `albuswall/utils/` 缺的部分 | `main` | `registry` / `signals` / `image` / `path` / `serialize` / `sql_log` / `time` / `validate` / `xdg_thumbnail` / `session_marker` / `lazy` / `decode_json` |
 | `albuswall/infrastructure/` 缺的部分 | `main` | `database/`（SQLite 连接器）、`task/`（统一任务服务）、`trigger/`（APScheduler 外观）、`reconcile/`（对账器）、`lru_cache`、`bootstrap` |
 
-`main._boot` 的启动顺序（全部在 `src/albuswall/main.py`）：
+`entry.main._boot` 的启动顺序（顺序在 `src/albuswall/entry/main.py`，每一块的
+实现在它自己的 bootstrap 里）：
 
 ```
+0 argv（入口事实进容器）        entry.bootstrap.setup_argv（--config/--path/--main-loop/--headless）
 1 config（两阶段装配）           registry_config → setup_config → registry_log
-2 plugins                        load_builtin("albuswall.plugins") → setup_all(disabled=…)
+2 plugins                        plugin.bootstrap.setup_plugins（load_builtin → setup_all(disabled=…)）
 3 log                            setup_log
-4 main_loop                      槽位（builtin_ui 会投候选）
-5 gc
+4 main_loop                      plugin.bootstrap.setup_main_loop（按 [plugin] main_loop 选一个候选）
+5 gc                             entry.bootstrap.setup_gc（collect + freeze）
 6 infrastructure + repositories  db/task/trigger/reconcile → repos
 7 services                       register_service（信号拓扑 + on_boot/on_exit）
+                                 收尾：entry.bootstrap.setup_debug_note / setup_lifecycle
 ```
+
+进程壳（`Runtime` + 启动期日志缓冲 + `"Program start."`）在
+`entry.bootstrap.run_entry`，`entry.main.main()` 只剩一行；根级 `debug` 的
+`@configclass` 声明在 `entry/bootstrap.py` 里（声明就放在用它的人旁边）。
 
 命令面不在上面的 7 相里：它由插件 ``plugins.cli`` 装载——``setup`` 期
 ``registry_cli``（端点 + ``CliService``，``on_init`` 绑端点），``start`` 期登记
 ``on_loop``（装配命令注册表 + 挂 handler，排在 ``main_loop_service.start()``
-之后）。所以 ``[plugin_disables] cli`` 能整块关掉；``main._boot`` 只 import
+之后）。所以 ``[plugin_disables] cli`` 能整块关掉；``entry.main._boot`` 只 import
 ``cli.conf`` 里的 ``[cli]`` 段声明（配置器只填充已声明的行）。
 
 ## 2. 为了适配新框架做的修改
@@ -66,7 +73,7 @@
 ### 2.2 命令面只有一层：`albuswall.cli`
 
 旧 `service/command`（`CommandService` / `IpcRequestService` / `handlers/`）与
-`albuswall/command`（注册表 + 模型）已整体并入 `albuswall.cli`，`main.py` 不再
+`albuswall/command`（注册表 + 模型）已整体并入 `albuswall.cli`，`entry/main.py` 不再
 有 `bridge_command_surface` 这条 fallback：
 
 | 原来 | 现在 |
@@ -144,7 +151,7 @@
 ## 4. 验证
 
 * 全量框架测试：`pytest -m full` → **730 passed**（含 `test_bootstrap` 的真实启动）。
-  `main._boot` 每次启动都会创建 `db` / `task_service` / 仓库 / 服务，说明这条链路是活的。
+  `entry.main._boot` 每次启动都会创建 `db` / `task_service` / 仓库 / 服务，说明这条链路是活的。
 * 真实启动（`XDG_*` 指向临时目录、`QT_QPA_PLATFORM=offscreen`）：
   `python -m albuswall --main` 起窗、退出时写回 `[window]` 状态，日志无 ERROR。
 * 端到端（对运行中的实例发命令）：

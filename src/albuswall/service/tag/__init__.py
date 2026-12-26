@@ -28,8 +28,10 @@ from .errors import (
     TagNameConflict,
     TagNotFound,
     TagParentNotFound,
+    TagProtected,
     TagRestoreConflict,
 )
+from .resolve import TagResolver
 from .service import RestoreResult, TagService
 
 __all__ = [
@@ -44,6 +46,8 @@ __all__ = [
     "TagNameConflict",
     "TagNotFound",
     "TagParentNotFound",
+    "TagProtected",
+    "TagResolver",
     "TagRestoreConflict",
     "TagService",
     "resolve_alias_in_path",

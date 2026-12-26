@@ -3,7 +3,7 @@
 
 **装载点是插件，不是 boot**：``albuswall.plugins.cli`` 在 ``setup`` 阶段调
 :func:`registry_cli`（端点 + 服务进容器、``on_init`` 钩子就位），在 ``start``
-阶段登记 loop 钩子（见 :func:`mount_cli`）。``main._boot`` 不碰命令面——
+阶段登记 loop 钩子（见 :func:`mount_cli`）。``entry.main._boot`` 不碰命令面——
 ``[plugin_disables]`` 里关掉 ``cli` 就整块不装。
 
 ``registry_cli(container)`` 只做「装配」这一件事，启动/停止交给
@@ -36,9 +36,22 @@
                  钩子），主实例照常跑完其余阶段。
 ===============  ==========================================================
 
-读值的命名空间从容器里取（:func:`_config_namespace`）：「装配好的 ``configue``
-门面优先，没有门面就用默认库」。没有门面时配置项无值，两个开关都按**启用**
-处理——测试 / 最小装配的行为不变。
+读值的命名空间从容器里取（:func:`albuswall.configue.bootstrap.namespace_of`，
+「容器 → 默认命名空间」那份唯一实现）：「装配好的 ``configue`` 门面优先，没有
+门面就用默认库」。没有门面时配置项无值，两个开关都按**启用**处理——测试 /
+最小装配的行为不变。
+
+「读配置」与「装东西」分成两个函数，和 ``plugin.bootstrap`` 同一个口径：
+
+=========================================  ====================================
+:func:`registry_cli`（**包装**，只吃容器）  用容器读出命名空间，把两个开关解析成
+                                          布尔，再连同其余参数一起交给实现
+:func:`_registry_cli`（**实现**）           开关已经是定论（布尔），不再读配置；
+                                          ``ipc`` 管理器与服务进容器
+=========================================  ====================================
+
+于是「``[cli] enabled = false`` 与 ``[ipc] enabled = false`` 各会发生什么」这件
+事只写在实现里一处，单测也能直接喂两个布尔，不用造门面。
 
 容器 key：:data:`CLI_MANAGER_KEY`（= ``"ipc"``，与 ``register_ipc`` 写的是
 同一个对象）与 :data:`CLI_SERVICE_KEY`。取用一律 ``container.require(...)``，
@@ -53,8 +66,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from albuswall.configue import DEFAULT_NAMESPACE_NAME, DefaultNamespace, Namespace
-from albuswall.configue.bootstrap import CONFIGUE_KEY
+from albuswall.configue import DefaultNamespace, Namespace
+from albuswall.configue.bootstrap import namespace_of
 from albuswall.core import Application
 from albuswall.infrastructure.ipc import (
     IpcManager,
@@ -87,22 +100,9 @@ CLI_SERVICE_KEY: str = "cli_service"
 
 _logger = getLogger(__name__)
 
-#: ``[cli]`` 的**声明**在 ``cli.conf``（独立成文件是为了让 ``main._boot`` 能在
+#: ``[cli]`` 的**声明**在 ``cli.conf``（独立成文件是为了让 ``entry.main._boot`` 能在
 #: ``setup_config`` 之前 import 到它——晚于 load 的声明会被配置器跳过）。上面
 #: 的 ``CliConf`` / ``cli_enabled`` 是再导出，测试与文档照旧从这里取。
-
-
-def _config_namespace(container: Container) -> Namespace:
-    """读两个开关用的命名空间：装配好的门面优先，否则默认库。
-
-    ``main._boot`` 里 ``registry_cli`` 跑在 ``setup_config`` 之后，容器里有
-    ``configue`` 门面；测试 / 最小装配里没有门面时用 ``DefaultNamespace``，
-    此时配置项无值 → 两个开关都按启用处理。
-    """
-    facade = container.get(CONFIGUE_KEY)
-    if facade is None:
-        return DefaultNamespace
-    return facade.get_namespace(DEFAULT_NAMESPACE_NAME)
 
 
 def registry_cli(
@@ -115,21 +115,18 @@ def registry_cli(
         enabled: bool | None = None,
         ipc: bool | None = None,
 ) -> CliService | None:
-    """把 IPC 端点管理器与请求处理服务装进容器（**不 bind、不挂 handler**）。
+    """**包装**：只吃容器 —— 读出命名空间、把两个开关解析成布尔，交给实现。
 
-    时机全交给钩子：``on_init`` bind、``on_loop`` 挂 handler（:func:`mount_cli`，
-    由 ``plugins.cli`` 在 ``start()`` 里登记）、``on_exit`` 收尾。
+    读值走 :func:`albuswall.configue.bootstrap.namespace_of`：装配好的门面优先，
+    没有门面（测试 / 最小装配）退回 :data:`~albuswall.configue.DefaultNamespace`
+    —— 配置项于是无值，两个开关都按**启用**处理。``enabled`` / ``ipc`` 给了就是
+    显式覆盖（测试用），不再问配置。
 
-    两个开关的顺序就是它们的依赖关系：
-
-    1. ``[ipc] enabled`` 为假 → 写 warning 并**拒绝启动**，返回 ``None``；
-       什么都不登记（端点自然不存在）。命令面离不开 IPC，这是硬依赖。
-    2. ``[cli] enabled`` 为假 → 端点照旧登记（``on_init`` 会 bind、``ping``
-       能答），但**跳过** ``CliService``：命令面不启动，返回 ``None``。
-       禁用命令面绝不会把 IPC 一起关掉。
+    容器在这里只被**读**（取 ``configue`` 门面）；写容器是 :func:`_registry_cli`
+    的事 —— 于是「配置说了什么」与「照着它装什么」两件事分得开。
 
     Args:
-        container: duck-typed mapping（``set`` / ``register`` / ``require``）。
+        container: duck-typed mapping（``get`` / ``set`` / ``register``）。
         endpoint: 端点覆盖；``None`` → 平台运行时目录下的端点。
         authkey: 认证密钥覆盖；``None`` → 运行时目录里的 authkey（缺失即生成）。
         meta: 附加到 ``ping`` 元信息里的字段。
@@ -139,14 +136,61 @@ def registry_cli(
         ipc: ``[ipc] enabled`` 的显式覆盖（测试 / 最小装配用）；``None`` → 读配置。
 
     Returns:
-        请求处理服务本体，同时也是容器 :data:`CLI_SERVICE_KEY` 下的单例；
-        管理器在容器的 :data:`CLI_MANAGER_KEY` 下。命令面被禁用（或 IPC 被禁用
-        导致 CLI 拒绝启动）时返回 ``None``。
+        同 :func:`_registry_cli`：服务本体，或命令面 / IPC 被禁用时的 ``None``。
     """
-    namespace = _config_namespace(container)
+    namespace: Namespace = namespace_of(container) or DefaultNamespace
+    return _registry_cli(
+        container,
+        namespace=namespace,
+        endpoint=endpoint,
+        authkey=authkey,
+        meta=meta,
+        slow_call_seconds=slow_call_seconds,
+        enabled=cli_enabled(namespace) if enabled is None else enabled,
+        ipc=ipc_enabled(namespace) if ipc is None else ipc,
+    )
 
-    ipc_on = ipc_enabled(namespace) if ipc is None else ipc
-    if not ipc_on:
+
+def _registry_cli(
+        container: Container,
+        *,
+        namespace: Namespace,
+        endpoint: str | None = None,
+        authkey: bytes | None = None,
+        meta: dict | None = None,
+        slow_call_seconds: float = 0.2,
+        enabled: bool = True,
+        ipc: bool = True,
+) -> CliService | None:
+    """**实现**：把 IPC 端点管理器与请求处理服务装进容器（**不 bind、不挂 handler**）。
+
+    ``enabled`` / ``ipc`` 到这一步已经是**布尔定论**（谁读的配置不关它的事），
+    所以两个开关的顺序就写在下面这一处，读一遍就知道后果：
+
+    1. ``ipc`` 为假 → 写 warning 并**拒绝启动**，返回 ``None``；什么都不登记
+       （端点自然不存在）。命令面离不开 IPC，这是硬依赖。
+    2. ``enabled`` 为假 → 端点照旧登记（``on_init`` 会 bind、``ping`` 能答），但
+       **跳过** ``CliService``：命令面不启动，返回 ``None``。禁用命令面绝不会把
+       IPC 一起关掉。
+
+    时机全交给钩子：``on_init`` bind（由 ``register_ipc`` 注册）、``on_loop`` 挂
+    handler（:func:`mount_cli`，由 ``plugins.cli`` 在 ``start()`` 里登记）、
+    ``on_exit`` 收尾（这里挂 ``service.shutdown``）。
+
+    Args:
+        container: duck-typed mapping（``set`` / ``register`` / ``require``）。
+        namespace: 传给 :func:`~albuswall.infrastructure.ipc.register_ipc` 的命名
+            空间（端点 / 开关那一份配置从它读）。
+        endpoint / authkey / meta / slow_call_seconds: 见 :func:`registry_cli`。
+        enabled: ``[cli] enabled`` 的定论。
+        ipc: ``[ipc] enabled`` 的定论。
+
+    Returns:
+        请求处理服务本体，同时也是容器 :data:`CLI_SERVICE_KEY` 下的单例；管理器在
+        容器的 :data:`CLI_MANAGER_KEY` 下。命令面被禁用（或 IPC 被禁用导致 CLI
+        拒绝启动）时返回 ``None``。
+    """
+    if not ipc:
         _logger.warning(
             "CLI refused to start: IPC is disabled ([ipc] enabled = false); "
             "the command surface needs the IPC endpoint."
@@ -160,11 +204,10 @@ def registry_cli(
         meta=meta,
         slow_call_seconds=slow_call_seconds,
         namespace=namespace,
-        enabled=ipc_on,
+        enabled=ipc,
     )
 
-    cli_on = cli_enabled(namespace) if enabled is None else enabled
-    if not cli_on:
+    if not enabled:
         _logger.info(
             "CLI is disabled ([cli] enabled = false): the command surface is "
             "not mounted, the IPC endpoint stays available (ping only)."

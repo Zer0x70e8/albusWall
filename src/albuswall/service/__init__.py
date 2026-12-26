@@ -40,6 +40,7 @@ service；两者之间只有容器 key 这一条边。
 ``service/source/``          ``ingest_source``：五层（command / runtime /
                              state / trigger / trash）
 ``service/importer/``        ``asset_candidate_cache`` → ``assets``
+``service/dedupe/``          同源去重：找重复 → 打系统标签 → 同步「可能重复」相册
 ``service/thumbnail/``       ``assets.thumb_*``：**按需**生成 + 孤儿清理
 ``service/availability/``   源**运行时**可用性（在线 / 拔盘 / 目录消失）
 ``service/view/``            只读门面（跨 assets / albums / album_assets）
@@ -105,6 +106,7 @@ from .asset import (
     TrashService,
 )
 from .config_settings import ConfigSettingsService
+from .dedupe import DedupeService
 from .importer import (
     ImportService,
     RepositoryAlbumDirectory,
@@ -126,11 +128,16 @@ from .thumbnail import (
     install_dirty_recovery,
     load_cleaner_config,
 )
+from .query import QueryService
 from .view import ViewService
 
 __all__ = ["Services", "register_service"]
 
 logger = getLogger(__name__)
+
+#: 启动那轮去重任务的优先级（TaskService 按 priority **升序**执行，0 最高）。
+#: 去重是后台补算：让位给导入 / 缩略图 / 扫描这些用户在等结果的活。
+BOOT_DEDUPE_PRIORITY: int = 10
 
 
 class Services(TypedDict):
@@ -156,10 +163,13 @@ class Services(TypedDict):
     media_type_service: MediaTypeService          # 唯一的"这个格式怎么办"入口
     # ---- 资产域（读写分离见 service/asset/__init__.py）----
     view_service: ViewService                     # 只读门面（相簿 / 资产查询）
+    query_service: QueryService                   # 查询表达式求值（搜索）
     asset_ops_service: AssetOpsService            # 写：收藏 / 软删 / 相册成员
     asset_tag_service: AssetTagService            # 写：资产↔标签绑定
     trash_service: TrashService                   # 资产回收站（保留期清理）
     trash_cleanup_scheduler: TrashCleanupScheduler  # 定时投递 cleanup_expired
+    # ---- 去重（同源内按 hash/尺寸分组 → 打系统标签）----
+    dedupe_service: DedupeService                 # 被动：导入完 / 手动命令驱动
     # ---- 相簿 / 标签 ----
     album_service: AlbumService                   # 相簿生命周期（albums 写）
     tag_service: TagService                       # 标签树生命周期（tags 写）
@@ -169,7 +179,7 @@ class Services(TypedDict):
 
 
 _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
-    # 主线程调度器：``main_loop`` 由 ``main.py`` 的 phase 4 放进容器（与
+    # 主线程调度器：``main_loop`` 由 ``entry/main.py`` 的 phase 4 放进容器（与
     # ``loop.run()`` 同一个对象）。这里用 ``get`` 而不是 ``require``：容器里
     # 没有主循环（单测直接调 ``register_service``、装配早期）是**合法状态**，
     # 此时 ``MainLoopService`` 退化为同步执行，不该在启动期抛
@@ -286,6 +296,10 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
         c.get("view_repo"),
         availability=c.get("availability_service"),
     ),
+    "query_service": lambda t, c: t(
+        c.get("view_service"),
+        c.get("tag_service"),
+    ),
     "asset_tag_service": lambda t, c: t(
         c.get("asset_repo"),
         c.get("tag_repo"),
@@ -307,6 +321,21 @@ _ARG_MAP: dict[str, Callable[[Any, Container], Any]] = {
         c.get("view_repo"),
         c.get("trash_service"),
         c.get("asset_tag_service"),
+    ),
+    # ---- 去重 ----
+    # 三个仓储 + 源仓储（规则快照的来源，缺它就没有规则 = 全部用默认口径）。
+    # 服务自己不开线程、不发周期任务：只在 ``ImportService.assets_imported``
+    # 或命令 ``dedupe.run`` 到时干活（见 ``service/dedupe/service.py``）。
+    # ``group_repo``：重复组落成 ``groups`` / ``group_assets``（展开流的块）。
+    # ``asset_ops_service``：只给清理用（``dedupe.clean`` 把非保留项送进回收站，
+    # 走服务层写入口才发得出 ``assets_changed``）。它不依赖 dedupe，无环。
+    "dedupe_service": lambda t, c: t(
+        c.get("dedupe_repo"),
+        c.get("asset_repo"),
+        c.get("tag_repo"),
+        c.get("ingest_source_repo"),
+        c.get("group_repo"),
+        c.get("asset_ops_service"),
     ),
     # ---- 相簿 / 标签 ----
     "album_service": lambda t, c: t(
@@ -391,13 +420,93 @@ def _wire_source_rules_reload(container: Container) -> None:
     发它）接到 ``reload_import_rules()`` 上：改完即生效，而快照仍然是
     "启动时读一次 + 配置变更时刷新"，不是"每条资产读一次"。
 
-    只认 ``source_changed``：``source_created``（新源还没有候选）与
-    ``source_deleted``（源都没了，规则也不会再被匹配）不必刷新；
-    恢复 / 软删走的是 trash 服务，那里改动的是可见性而不是规则。
+    ``source_created`` 也必须接：新建源**当场**就会建扫描任务
+    （``SourceStateService._on_created`` 在同一轮 ``emit`` 里排任务），拿着
+    不含新源的快照去导入，规则就等于不存在。实测踩过：新建带规则的源之后，
+    最先入库的 90 条资产 ``taken_at`` 全是 Exif 时间（规则对它们完全没生效），
+    后面 9,992 条才正常。本函数在启动序列里早于 ``SourceStateService.start()``
+    注册，所以「重载」总是排在「扫描任务排队」之前。
+
+    ``source_deleted`` 不必接：源都没了，规则也不会再被匹配。恢复 / 软删走的是
+    trash 服务，那里改动的是可见性而不是规则。
+    """
+    source_service = container.get("source_service")
+    reload_rules = lambda _sender, **_kw: (  # noqa: E731 —— 同一段回调接两个信号
+        container.get("import_service").reload_import_rules()
+    )
+    source_service.source_changed.connect(reload_rules)
+    source_service.source_created.connect(reload_rules)
+
+
+def _wire_import_to_dedupe(container: Container) -> None:
+    """导入成功 → 跑一轮去重。
+
+    契约：``cb(sender: ImportService, *, ok, failed, skipped, retry, timeout)``
+    —— 载荷里只有计数，没有 source id，所以一轮去重扫**全部源**（一次分组扫描
+    + 一次绑定扫描，都与资产总数成线性，见 ``service/dedupe/service.py`` 的
+    "慢不慢"）。
+
+    跑在**导入 worker 线程**上（信号就是在那里发的）：去重服务只写库、不发
+    主线程状态，与 ``RepositoryAssetActions`` 在导入链路上打标签是同一套做法。
+    ``ok == 0``（这一轮什么都没入库）时直接返回 —— 没新资产就没有新的重复。
+
+    **这条信号不是唯一的触发点**：它只在"这一轮真的进了新资产"时才发，所以
+    一个早就导完的库（或装了去重服务之后还没再导入过的库）永远等不到它 ——
+    启动时还有一轮补算，见 :func:`_boot_dedupe_round`。
+    """
+    def _on_imported(_sender: object, **payload: object) -> None:
+        if int(payload.get("ok", 0) or 0) <= 0:
+            return
+        container.get("dedupe_service").run()
+
+    container.get("import_service").assets_imported.connect(_on_imported)
+
+
+def _boot_dedupe_round(container: Container) -> None:
+    """启动时补跑一轮去重（投给 TaskService，低优先级）。
+
+    为什么必须有这一轮
+    ------------------
+    去重原本只由 ``ImportService.assets_imported`` 驱动，而那个信号要求
+    ``ok > 0``。于是两种情况会**永远**没有系统标签，且全程安静（服务没被调
+    就不会打日志）：
+
+    * 库是去重服务上线**之前**导进来的（实测的 20,731 条资产就是这样：
+      资产 ``created_at`` 全是 2026-12-22，去重服务 12-23 才落地 → 库里
+      3,480 个重复组、12,398 条绑定该写没写）；
+    * 用户删了重复项 / 改了规则之后没有新的导入 —— 旧标签也就一直挂在那儿。
+
+    代价可以忽略：一轮 20,731 条资产实测 0.22 s（零写的幂等轮），首次写
+    12,398 条绑定 0.34 s（见 ``service/dedupe/service.py`` 的"慢不慢"），所以
+    每台机器每次启动都跑，换来"标签永远跟着库里的事实走"。
+    """
+    def _run() -> None:
+        result = container.get("dedupe_service").run()
+        if result["added"] or result["removed"]:
+            logger.info(
+                "Boot dedupe round: groups=%d added=%d removed=%d",
+                result["groups"], result["added"], result["removed"],
+            )
+
+    try:
+        container.get("task_service").submit(
+            _run, priority=BOOT_DEDUPE_PRIORITY)
+    except Exception:  # noqa: BLE001 —— 排不进队列不该拦住启动
+        logger.warning(
+            "Cannot schedule the boot dedupe round; duplicate tags will only "
+            "be refreshed after the next import", exc_info=True,
+        )
+
+
+def _wire_dedupe_rules_reload(container: Container) -> None:
+    """源配置变了 → 重新加载去重规则。
+
+    与 ``_wire_source_rules_reload`` 同一条理由：规则只在启动时读一次（每条
+    资产不查一次源配置），所以改规则要靠这次刷新让快照重读。
     """
     container.get("source_service").source_changed.connect(
         lambda _sender, **_kw: (
-            container.get("import_service").reload_import_rules()
+            container.get("dedupe_service").reload_rules()
         )
     )
 
@@ -426,14 +535,16 @@ def _wire_view_to_thumbnail(container: Container) -> None:
     （``batch_size``）、有去重（``_inflight``）、有冷却（永久失败），所以这里
     只做"转发"，不在这里做任何过滤 —— 过滤规则归服务，装配层不做业务判断。
 
-    缩略图侧收 ``visibility=AssetVisibility.TRASH``：回收站里的资产也要预览
-    缩略图（"删除"这一原因放行），而"源离线"照旧不放行 —— 拔盘时不该为了
-    回收站里的一张旧图去碰一个读不出来的挂载点。
+    缩略图侧收 ``visibility=AssetVisibility.THUMBNAIL_ON_DEMAND``：回收站里的
+    资产、**用户隐藏的**资产都要能出图（隐藏的在「被隐藏」库视图里看得见），
+    而"源离线"照旧不放行 —— 拔盘时不该为了回收站里的一张旧图去碰一个读不出来
+    的挂载点。
     """
     container.get("view_service").assets_viewed.connect(
         lambda _sender, *, asset_uuids: container.get(
             "thumbnail_service"
-        ).request_bulk(asset_uuids, visibility=AssetVisibility.TRASH)
+        ).request_bulk(
+            asset_uuids, visibility=AssetVisibility.THUMBNAIL_ON_DEMAND)
     )
 
 
@@ -454,7 +565,7 @@ def register_service(container: Container):
 
     容器里必须已有：``ipc_service`` /
     ``ingest_source_repo`` / ``import_repo`` / ``candidate_repo`` /
-    ``task_service`` / ``trigger_facade``（由 ``main.py`` 的 phase 6 注册）。
+    ``task_service`` / ``trigger_facade``（由 ``entry/main.py`` 的 phase 6 注册）。
     """
     # 触发器到点信号：出站链路的公共落点。既是基础设施（facade 发射它）
     # 与业务层（状态层订阅它）之间唯一的耦合点，就必须有人先把它注册好。
@@ -477,6 +588,8 @@ def register_service(container: Container):
 
     # ── 接线：信号拓扑 ────────────────────────────────
     Application.on_boot(lambda: _wire_scan_to_import(container))
+    Application.on_boot(lambda: _wire_import_to_dedupe(container))
+    Application.on_boot(lambda: _wire_dedupe_rules_reload(container))
     Application.on_boot(lambda: _wire_trigger_refresh(container))
     Application.on_boot(lambda: _wire_source_trash(container))
     Application.on_boot(lambda: _wire_source_rules_reload(container))
@@ -512,6 +625,13 @@ def register_service(container: Container):
     #    ``service/thumbnail/service.py``）；这里只是把根目录 / specs 打出来，
     #    并让 ``stop()`` 有东西可等。
     Application.on_boot(lambda: container.get("thumbnail_service").start())
+    # 6.5 去重：先把各源的 ``dedupe_rules`` 读进内存（与导入规则同样"加载一次"）
+    #     —— 必须**早于**下面那轮补算，否则补算按"无规则"的默认口径跑一遍。
+    Application.on_boot(lambda: container.get("dedupe_service").start())
+    # 6.6 补一轮去重：``assets_imported`` 只在"这一轮进了新资产"时发，所以
+    #     老库 / 删过重复项的库永远等不到它（见 :func:`_boot_dedupe_round`）。
+    #     投给 TaskService 异步跑，不占启动时间。
+    Application.on_boot(lambda: _boot_dedupe_round(container))
     # 7. 资产回收站的定时清理：首次 tick 有 30s 延迟（让启动期 IO 先完成），
     #    周期 1h，实际"清不清"由 TrashService 的水位判定。
     Application.on_boot(

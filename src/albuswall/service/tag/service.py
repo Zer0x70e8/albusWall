@@ -48,10 +48,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Optional
 from uuid import UUID
 
+from albuswall.common.constants.tags import PROTECTED_TAG_UUIDS
 from albuswall.dto.sentinel import UNSET, PatchField
 from albuswall.dto.tag.command import TagCreate, TagUpdate
 from albuswall.dto.tag.query import Tag, TagMatch, TagTreeNode, TagWithStats
-from albuswall.dto.utils import UUIDLike, to_uuid
+from albuswall.dto.utils import UUIDLike, normalize_tag_name, to_uuid
+from albuswall.log import getLogger
 from albuswall.repositories.utils.types import UuidKeyed
 from albuswall.service.shared import Described, emit_quietly
 from albuswall.utils.signals import SignalDescriptor
@@ -64,8 +66,12 @@ from .errors import (
     TagNameConflict,
     TagNotFound,
     TagParentNotFound,
+    TagProtected,
     TagRestoreConflict,
 )
+from .resolve import TagResolver
+
+_logger = getLogger(__name__)
 
 if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配顺序依赖
     from albuswall.repositories.tag import TagRepository
@@ -117,7 +123,13 @@ class TagService(Described):
     # 信号
     # ---------------------------------------------------------------- #
     def _emit(self, tag_uuid: object, kind: str) -> None:
-        """广播 :attr:`tags_changed`；订阅方异常不影响已完成的写。"""
+        """广播 :attr:`tags_changed`；订阅方异常不影响已完成的写。
+
+        顺带留一条 INFO：这个服务以前**一条日志都没有**，于是「谁把哪个标签
+        改名 / 删掉 / 挪走了」在任何级别都查不到 —— 只有成功路径走到这里，
+        所以它就是写动词的共同日志点（uuid + 事件名，与信号同一套词）。
+        """
+        _logger.info("tag %s: uuid=%s", kind, tag_uuid)
         emit_quietly(
             self.tags_changed, self,
             tag_uuid=str(tag_uuid or ""), kind=kind,
@@ -140,6 +152,15 @@ class TagService(Described):
 
     def list_all(self) -> list[Tag]:
         return self._repo.list_tags()
+
+    def resolver(self) -> "TagResolver":
+        """一次查询用的标签索引（标签树 + 别名，查一次库建好）。
+
+        查询表达式（``tag:`` / ``tag.uuid:``）的消歧全部走它：名称 / 路径 /
+        后缀路径 / uuid 前缀 → uuid 集合。一条查询多次解析共用一份索引，
+        不再每次 ``resolve_path`` 都拉一遍全量标签。
+        """
+        return TagResolver(self._repo.list_tags(), self._repo.list_aliases())
 
     def list_with_stats(
             self, *, include_subtree: bool = False
@@ -281,23 +302,13 @@ class TagService(Described):
             for tag, count in rows
         ]
 
-    def asset_uuids(
-            self,
-            tag_uuid: UUIDLike,
-            *,
-            scope: str = "active",
-            include_descendants: bool = True,
-    ) -> list[UUID]:
-        """标签内资产 uuid（按相册同源排序规则）。
+    def subtree_uuids(self, tag_uuid: UUIDLike) -> list[UUID]:
+        """标签自己 + 它的**全部子孙**的 uuid（深度不限，环有 seen 兜住）。
 
-        ``include_descendants=True``（默认）时把整棵子树并进来：
-        父标签可能没有直接绑定资产，但点父标签过滤时用户期望看到
-        整条分支的图，而不是空相册。
+        这是「筛标签 = 筛子树」那段语义的实现（``docs/TAG_STRUCTURE.md`` §2.2），
+        标签内资产列表与查询表达式（``tag:`` / ``-tag:``）共用它。
         """
         root = to_uuid(tag_uuid)
-        if not include_descendants:
-            return self._repo.list_asset_uuids_by_tag(root, scope=scope)
-
         children_map: dict[UUID, list[UUID]] = defaultdict(list)
         for tag in self._repo.list_tags():
             if tag.parent_uuid is not None:
@@ -314,8 +325,64 @@ class TagService(Described):
                 seen.add(child)
                 subtree.append(child)
                 stack.append(child)
+        return subtree
 
-        return self._repo.list_asset_uuids_by_tags(subtree, scope=scope)
+    def resolve_path(self, path: str) -> Optional[UUID]:
+        """把 ``父/子`` 路径**只读地**解析成标签 uuid；不存在返回 ``None``。
+
+        与 :meth:`ensure_path` 的区别：**不建标签**。查询表达式里的 ``tag:`` 用它 ——
+        用户敲错一个路径应该是"这个条件一个都不命中"，而不是偷偷建出一棵新子树。
+
+        每一段按 ``name`` **或** ``display_name`` 匹配（都过 ``normalize_tag_name``）：
+        界面上的标签路径是**展示名**拼的（``docs/TAG_STRUCTURE.md`` §2.1），
+        而系统标签的 name 是 ASCII（``__system__/duplicate`` 展示成「系统/重复」）——
+        两种写法都该能解析。
+        """
+        parts = [
+            part.strip()
+            for part in str(path or "").replace("\\", "/").split("/")
+            if part.strip()
+        ]
+        if not parts:
+            return None
+
+        children: dict[Optional[UUID], list[Tag]] = defaultdict(list)
+        for tag in self._repo.list_tags():
+            children[tag.parent_uuid].append(tag)
+
+        parent: Optional[UUID] = None
+        for part in parts:
+            wanted = normalize_tag_name(part)
+            match = next(
+                (t for t in children.get(parent, ()) if wanted in (
+                    normalize_tag_name(t.name),
+                    normalize_tag_name(t.display_name or ""),
+                )),
+                None,
+            )
+            if match is None:
+                return None
+            parent = match.uuid
+        return parent
+
+    def asset_uuids(
+            self,
+            tag_uuid: UUIDLike,
+            *,
+            scope: str = "active",
+            include_descendants: bool = True,
+    ) -> list[UUID]:
+        """标签内资产 uuid（按相册同源排序规则）。
+
+        ``include_descendants=True``（默认）时把整棵子树并进来：
+        父标签可能没有直接绑定资产，但点父标签过滤时用户期望看到
+        整条分支的图，而不是空相册。
+        """
+        root = to_uuid(tag_uuid)
+        if not include_descendants:
+            return self._repo.list_asset_uuids_by_tag(root, scope=scope)
+        return self._repo.list_asset_uuids_by_tags(
+            self.subtree_uuids(root), scope=scope)
 
     @staticmethod
     def _path_string(
@@ -397,6 +464,13 @@ class TagService(Described):
         return new_uuid
 
     def rename(self, tag_uuid: UUIDLike, new_name: str) -> None:
+        """改标签名。
+
+        ``display_name`` 是界面上显示的标签（树 / chip / 搜索建议都取它，取不到才
+        退回 ``name``），而 :meth:`create` 把它设成了建标签时的名字。只改 ``name``
+        的话，**界面上的名字一动不动** —— 于是 ``rename`` 看上去什么都没发生
+        （自己起的自定义显示名除外：那种情况保留，不许被改名冲掉）。
+        """
         new_name = new_name.strip()
         if not new_name:
             raise TagError("tag name is empty")
@@ -409,7 +483,15 @@ class TagService(Described):
         if existing is not None and existing != tag.uuid:
             raise TagNameConflict(new_name, existing)
 
-        if not self._repo.update(tag_uuid, TagUpdate(name=new_name)):
+        # 显示名还是「跟着原名」的时候（建标签时的默认值 / 压根没设），跟着一起改；
+        # 用户自己设过显示名的（与原名不同）就留着不动。
+        display = (tag.display_name or "").strip()
+        follows_name = display in ("", (tag.name or "").strip())
+        patch = TagUpdate(
+            name=new_name,
+            display_name=new_name if follows_name else UNSET,
+        )
+        if not self._repo.update(tag_uuid, patch):
             raise TagNotFound(str(tag_uuid))
         self._emit(tag.uuid, "renamed")
 
@@ -436,12 +518,24 @@ class TagService(Described):
             raise TagNotFound(str(tag_uuid))
         self._emit(tag_uuid, "updated")
 
+    @staticmethod
+    def _ensure_not_protected(tag_uuid: UUID, operation: str) -> None:
+        """系统标签（``PROTECTED_TAG_UUIDS``）不许删、不许移动 —— 改名允许。
+
+        四个焊死的标签：总根下的 ``hidden``、系统根 ``__system__`` 与它的
+        ``duplicate`` / ``keep``（``common/constants/tags.py``）。身份按 uuid，
+        所以拦截只看 uuid，不看名字 —— 用户改了展示名也拦得住。
+        """
+        if tag_uuid in PROTECTED_TAG_UUIDS:
+            raise TagProtected(str(tag_uuid), operation)
+
     def move(
             self,
             tag_uuid: UUIDLike,
             new_parent_uuid: Optional[UUIDLike],
     ) -> None:
         tag = to_uuid(tag_uuid)
+        self._ensure_not_protected(tag, "move")
         new_parent = (
             None if new_parent_uuid is None else to_uuid(new_parent_uuid)
         )
@@ -482,6 +576,7 @@ class TagService(Described):
         tag = self._repo.get_tag(tag_uuid)
         if tag is None:
             raise TagNotFound(str(tag_uuid))
+        self._ensure_not_protected(tag.uuid, "delete")
 
         tags = self._repo.list_tags()
         children_map: dict[UUID, list[Tag]] = defaultdict(list)

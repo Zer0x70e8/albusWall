@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 from uuid import UUID
 
+from albuswall.common.constants.tags import HIDDEN_TAG_UUID
 from albuswall.dto.utils import UUIDLike, to_uuid
 from albuswall.utils.time import now_str
 
@@ -166,7 +167,7 @@ class AssetRepository(BaseRepository):
         · ``purge`` / ``empty_trash`` 只删数据库行，**不碰磁盘**；
         · 缩略图清理路径示例（调用方编排）::
 
-              uuids = view_repo.list_asset_uuids_by_scope("deleted")
+              uuids = view_repo.list_asset_uuids(TRASH_SET)
               snapshots = thumbnail_repo.clear_and_snapshot_bulk(uuids)
               # 调用方遍历 snapshots 删磁盘文件
               asset_repo.purge_many(uuids)                  # 删行
@@ -185,63 +186,68 @@ class AssetRepository(BaseRepository):
         return cursor.rowcount
 
     # ==================================================================
-    # 用户隐藏 / 取消隐藏
+    # 用户隐藏 / 取消隐藏（写 = 打/摘「隐藏」系统标签）
     # ==================================================================
     # 与软删的区别：隐藏**不参与**回收站（没有保留期、不会被清），只是让资产
     # 从默认读路径里消失；用户随时 unhide 回来，数据一行都没动过。
-
-    def set_hidden(self, asset_uuid: UUIDLike, hidden: bool) -> int:
-        """设置 / 取消"用户隐藏"。返回受影响行数（0 = 资产不存在或值没变）。
-
-        ``hidden_at`` 与 ``deleted_at`` 同口径（Python 侧生成时间字符串），
-        取消隐藏时清成 NULL。
-        """
-        cursor = self._execute(
-            """
-            UPDATE assets
-               SET is_hidden = ?,
-                   hidden_at = ?
-             WHERE uuid = ?
-               AND is_hidden != ?
-            """,
-            (
-                1 if hidden else 0,
-                now_str() if hidden else None,
-                as_uuid_str(asset_uuid),
-                1 if hidden else 0,
-            ),
-        )
-        return cursor.rowcount
+    #
+    # 从 schema v2 起，隐藏是**总根下的系统标签**（``common/constants/tags.py``
+    # 的 ``HIDDEN_TAG_UUID``）上的绑定，不再是 ``assets.is_hidden`` 那一列：
+    # 于是「藏起来」「加标签」「被隐藏库视图」用的是同一套成员关系，标签的子树
+    # 与别名也自动算进来。隐藏时间就是那条绑定的 ``asset_tags.created_at``。
 
     def set_hidden_by_uuids(
             self, asset_uuids: Sequence[UUIDLike], hidden: bool,
     ) -> set[UUID]:
         """批量设置 / 取消隐藏，返回**真的变了**的 uuid 集合。
 
-        同一事务内先读"当前值不等于目标值"的行再写，返回值因此可以直接当作
-        ``changed`` 交给撤销栈；不存在的、值本来就一致的都不在集合里。
+        隐藏 = 给资产打上「隐藏」标签，取消 = 摘掉那条绑定。同一事务内先读
+        "当前状态不等于目标状态"的行再写，返回值因此可以直接当作 ``changed``
+        交给撤销栈；不存在的、状态本来就一致的都不在集合里。
         """
         wanted = [as_uuid_str(u) for u in asset_uuids]
         if not wanted:
             return set()
-        target = 1 if hidden else 0
+        tag = str(HIDDEN_TAG_UUID)
         changed: set[UUID] = set()
         with self._transaction() as conn:
             for chunk in chunked(wanted):
                 placeholders_ = placeholders(len(chunk))
-                rows = conn.execute(
-                    f"SELECT uuid FROM assets "
-                    f"WHERE uuid IN ({placeholders_}) AND is_hidden != ?",
-                    (*chunk, target),
-                ).fetchall()
+                if hidden:
+                    rows = conn.execute(
+                        f"SELECT a.uuid AS uuid FROM assets AS a "
+                        f"WHERE a.uuid IN ({placeholders_}) "
+                        f"AND NOT EXISTS (SELECT 1 FROM asset_tags AS at "
+                        f"WHERE at.asset_id = a.id AND at.tag_uuid = ?)",
+                        (*chunk, tag),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT a.uuid AS uuid FROM assets AS a "
+                        f"JOIN asset_tags AS at ON at.asset_id = a.id "
+                        f"WHERE a.uuid IN ({placeholders_}) "
+                        f"AND at.tag_uuid = ?",
+                        (*chunk, tag),
+                    ).fetchall()
                 uuids = [row["uuid"] for row in rows]
                 if not uuids:
                     continue
-                conn.execute(
-                    f"UPDATE assets SET is_hidden = ?, hidden_at = ? "
-                    f"WHERE uuid IN ({placeholders(len(uuids))})",
-                    (target, now_str() if hidden else None, *uuids),
-                )
+                in_clause = placeholders(len(uuids))
+                if hidden:
+                    conn.execute(
+                        f"INSERT OR IGNORE INTO asset_tags "
+                        f"(asset_id, tag_uuid, created_at) "
+                        f"SELECT a.id, ?, ? FROM assets AS a "
+                        f"WHERE a.uuid IN ({in_clause})",
+                        (tag, now_str(), *uuids),
+                    )
+                else:
+                    conn.execute(
+                        f"DELETE FROM asset_tags WHERE tag_uuid = ? "
+                        f"AND asset_id IN (SELECT id FROM assets "
+                        f"WHERE uuid IN ({in_clause}))",
+                        (tag, *uuids),
+                    )
                 changed.update(to_uuid(u) for u in uuids)
         return changed
 
@@ -743,6 +749,48 @@ class AssetRepository(BaseRepository):
                            )
                     """,
                     (asset_value, *chunk),
+                )
+                affected += cursor.rowcount
+        return affected
+
+    def remove_tags_from_assets(
+            self,
+            asset_uuids: Sequence[UUIDLike],
+            tag_uuids: Sequence[UUIDLike],
+    ) -> int:
+        """批量移除**多个**资产上的若干标签绑定，返回实际删除的绑定行数。
+
+        与 :meth:`remove_tags_from_asset` 同一套口径（只删 ``tags.is_deleted = 0``
+        的绑定；不存在的资产自然 0 行），差别只在于这次资产侧也走 ``IN (…)``：
+
+        * **一个事务**里删完（资产侧按 ``chunked`` 分片），而不是"每个资产一个
+          事务" —— 去重清理要撤掉几千条资产的系统标签，逐条调
+          :meth:`remove_tags_from_asset` 是几千次提交（实测那一步比整轮分组扫描
+          还慢一个数量级，而且会把一次命令拖过客户端 5 s 的 IPC 超时）；
+        * 返回值仍是**绑定行数**（不是资产数），与单条版一致，便于调用方累加。
+        """
+        assets = _dedupe_uuids(asset_uuids)
+        uuids = _dedupe_uuids(tag_uuids)
+        if not assets or not uuids:
+            return 0
+
+        tag_values = [as_uuid_str(t) for t in uuids]
+        affected = 0
+        with self._transaction() as conn:
+            for chunk in chunked(assets):
+                in_clause = placeholders(len(chunk))
+                cursor = conn.execute(
+                    f"""
+                    DELETE FROM asset_tags
+                     WHERE asset_id IN (
+                               SELECT id FROM assets WHERE uuid IN ({in_clause})
+                           )
+                       AND tag_uuid IN (
+                               SELECT uuid FROM tags WHERE is_deleted = 0
+                           )
+                       AND tag_uuid IN ({placeholders(len(tag_values))})
+                    """,
+                    (*[as_uuid_str(u) for u in chunk], *tag_values),
                 )
                 affected += cursor.rowcount
         return affected

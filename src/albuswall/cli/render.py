@@ -10,7 +10,11 @@
 
     table   默认，给人看：``key: value`` 对齐块、同构 dict 列表 → 表格、
             嵌套容器缩进展开（CJK 按显示宽度补空格，不依赖颜色）
-    json    ``json.dumps(..., ensure_ascii=False, indent=2)``
+    json    ``json.dumps(..., ensure_ascii=False, indent=2)`` —— **自动美化**：
+            结果里若是 JSON 文本（命令把 JSON 当字符串返回，或某列存的是 JSON），
+            解析出来再按缩进美化；解不成 JSON 就原样输出（"字符串就是最终输出"
+            的惯例不变）
+    compact 与 ``json`` 同源，只是不缩进（``--compact``）：给脚本 / 管道用
 
 递归规则（``table``）：
 
@@ -20,8 +24,9 @@
 * ``list`` 里同构的 ``Mapping`` → 表；全标量的列表 → 逗号连接一行；其余 → 编号块；
 * 空容器 → ``-``。
 
-输出选项的摘除也在这里（:func:`output_options`）：``--json`` / ``--format``
-是**客户端**的显示选项，不该转发给实例，也不该出现在 handler 的参数里::
+输出选项的摘除也在这里（:func:`output_options`）：``--json`` / ``--format`` /
+``--compact`` 是**客户端**的显示选项，不该转发给实例，也不该出现在 handler 的
+参数里::
 
     fmt, request = output_options(parse_argv(argv))
 
@@ -41,14 +46,17 @@ from .argv import ArgvError
 __all__ = [
     "DEFAULT_FORMAT",
     "FORMATS",
+    "display_width",
     "mark",
     "output_options",
+    "progress_line",
     "render",
     "render_table",
 ]
 
-#: ``--format`` 的合法取值（顺序即错误提示里的顺序）。
-FORMATS: tuple[str, ...] = ("table", "json")
+#: ``--format`` 的合法取值（顺序即错误提示里的顺序）。``compact`` 就是
+#: "不缩进的 json"（``--compact`` 也落到它上面），与 ``json`` 同一份渲染。
+FORMATS: tuple[str, ...] = ("table", "json", "compact")
 
 #: 缺省格式：给人看。要机器可读就在命令行加 ``--json``。
 DEFAULT_FORMAT = "table"
@@ -99,6 +107,10 @@ def output_options(
     fmt = kwargs.pop("format", None)
     if _as_bool(kwargs.pop("json", False)):
         fmt = "json"
+    # ``--compact`` 就是"不缩进的 json"：与 ``--json`` 同时给时它赢（更具体的
+    # 那一个，与书写顺序无关），所以放在最后判。
+    if _as_bool(kwargs.pop("compact", False)):
+        fmt = "compact"
 
     positional: list[Any] = []
     for token in request.get("args") or []:
@@ -132,10 +144,14 @@ def mark(flag: Any) -> str:
 def render(value: Any, fmt: str = DEFAULT_FORMAT) -> str:
     """结果 → 文本。
 
-    * ``json``：容器按 JSON 缩进（``ensure_ascii=False``，中文原样），``str``
-      原样返回——命令行工具的惯例是「字符串就是最终输出」；
+    * ``json``：容器按 JSON 缩进（``ensure_ascii=False``，中文原样）；``str``
+      若本身就是 JSON 文本就先解析再美化（:func:`_maybe_json`），否则原样返回
+      —— 命令行工具的惯例是「字符串就是最终输出」；
+    * ``compact``：与 ``json`` 同源但不缩进（``--compact``，给脚本 / 管道）；
     * ``table``（默认）：见模块 docstring 的递归规则。
     """
+    if fmt == "compact":
+        return _json(value, compact=True)
     if fmt == "json":
         return _json(value)
     return _human(value)
@@ -167,11 +183,35 @@ def render_table(
     return "\n".join(lines)
 
 
-def _json(value: Any) -> str:
-    """JSON 文本：``str`` 原样（命令行工具的惯例），其余 ``json.dumps``。"""
+def _json(value: Any, *, compact: bool = False) -> str:
+    """JSON 文本：``str`` 自动美化（见 :func:`_maybe_json`），其余 ``json.dumps``。"""
+    indent = None if compact else 2
     if isinstance(value, str):
-        return value
-    return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        if compact:
+            return value
+        decoded = _maybe_json(value)
+        if decoded is None:
+            return value
+        return json.dumps(decoded, ensure_ascii=False, indent=indent,
+                          default=str)
+    return json.dumps(value, ensure_ascii=False, indent=indent, default=str)
+
+
+def _maybe_json(text: str) -> Any:
+    """``str`` → 解析出来的 JSON **容器**；不是 JSON / 只是标量 → ``None``。
+
+    只认 ``dict`` / ``list``：``"123"`` / ``"true"`` / ``""abc""`` 这种合法但
+    没有形状的标量 JSON 不该被"美化"（一行 JSON 美化完还是一行，只会白改一遍
+    输出）；普通文本（命令的最终输出）自然解析失败 → ``None`` → 原样返回。
+    """
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "[{":
+        return None                     # 快筛：容器 JSON 一定以 [ 或 { 开头
+    try:
+        decoded = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    return decoded if isinstance(decoded, (dict, list)) else None
 
 
 def _compact(value: Any) -> str:
@@ -278,9 +318,95 @@ def _pad(text: str, width: int) -> str:
     return text + " " * max(0, width - _display_width(text))
 
 
-def _display_width(text: str) -> int:
-    """终端显示宽度：东亚宽字符（W/F）算 2 列，其余算 1 列。"""
+def display_width(text: str) -> int:
+    """终端显示宽度：东亚宽字符（W/F）算 2 列，其余算 1 列。
+
+    表格对齐与进度条裁剪都按它算：拿 ``len()`` 会在一行中文上把表格 / 进度条
+    撑歪（"一个汉字占两格"）。
+    """
     return sum(
         2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
         for char in text
     )
+
+
+#: 内部别名（历史写法：本模块一直叫它 ``_display_width``）。
+_display_width = display_width
+
+
+# ==================== 进度条（多段回传的可视化） ====================
+
+#: 进度条的填充字符。
+_BAR_FULL = "#"
+_BAR_EMPTY = "-"
+#: 进度条宽度范围（窄了看不出来，宽了挤掉文字）。
+_BAR_MIN = 10
+_BAR_MAX = 28
+
+
+def progress_line(
+        payload: Mapping[str, Any],
+        *,
+        width: int = 80,
+        fallback_label: str = "",
+) -> str:
+    """一条进度帧 → **一行**文本（不换行、不超过 ``width`` 显示宽度）。
+
+    ``payload`` 的形状由发送方定（见 ``albuswall.cli.progress``），这里只认三个
+    常见字段，其余忽略::
+
+        {"label": "送进回收站", "current": 500, "total": 5435, "message": "3.2 GB"}
+
+    * ``total`` 有值 → ``label [####------] 500/5435  9%  message``；
+    * ``total`` 缺省 / 0 → 没有条（不知道总量就别假装知道）：
+      ``label 500  message``；
+    * ``label`` 缺省 → 用 ``fallback_label``（通常是命令名）。
+
+    纯字符串函数：**不**探测终端、**不**判断 tty —— 那两件事在 ``cli.cli``。
+    """
+    label = str(payload.get("label") or fallback_label or "")
+    message = str(payload.get("message") or "")
+    try:
+        current = int(payload.get("current") or 0)
+    except (TypeError, ValueError):
+        current = 0
+    raw_total = payload.get("total")
+    try:
+        total = int(raw_total) if raw_total is not None else 0
+    except (TypeError, ValueError):
+        total = 0
+
+    head = f"{label} " if label else ""
+    tail = f" {message}" if message else ""
+
+    if total > 0:
+        percent = max(0, min(100, int(current * 100 / total)))
+        fixed = (
+            display_width(head) + len(tail)
+            + 2                              # ``[]``
+            + len(str(current)) + len(str(total)) + 1   # ``500/5435``
+            + 6                              # ``  9% `` 这类百分比位
+        )
+        bar_width = max(_BAR_MIN, min(_BAR_MAX, width - fixed))
+        filled = int(bar_width * percent / 100)
+        body = "[" + _BAR_FULL * filled + _BAR_EMPTY * (bar_width - filled) + "]" \
+            + f" {current}/{total} {percent:>3}%"
+    else:
+        body = str(current)
+
+    return _truncate(head + body + tail, width)
+
+
+def _truncate(text: str, width: int) -> str:
+    """按**显示宽度**截断（超出时末尾补 ``…``）。"""
+    if width <= 0 or display_width(text) <= width:
+        return text
+    out: list[str] = []
+    used = 0
+    for char in text:
+        char_width = display_width(char)
+        if used + char_width > width - 1:
+            break
+        out.append(char)
+        used += char_width
+    return "".join(out) + "…"

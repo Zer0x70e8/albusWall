@@ -4,7 +4,7 @@
 对位关系
 ========
 
-``main.py::_boot`` 编排**宿主**启动的 phase 序列（config → plugins → logger →
+``entry/main.py::_boot`` 编排**宿主**启动的 phase 序列（config → plugins → logger →
 main loop → gc → 基础设施 → 服务）；本模块编排**界面**那一半。两边都是
 「先决条件就绪 → 装配 → 登记进容器」的同一形状，调用方是
 ``albuswall.plugins.builtin_ui``：
@@ -18,7 +18,7 @@ main loop → gc → 基础设施 → 服务）；本模块编排**界面**那�
 :func:`show_ui`            **loop** 阶段：把容器里的主窗口显示出来
 =========================  ===================================================
 
-调用时机不是自由选择：``init`` 时 ``main._boot`` 的 phase 6/7 已经把基础设施
+调用时机不是自由选择：``init`` 时 ``entry.main._boot`` 的 phase 6/7 已经把基础设施
 与服务装好（presenter 树要它们才起得来）；``loop`` 时插件已经把界面内容加完
 （早显示只会闪）。
 
@@ -54,7 +54,7 @@ main loop → gc → 基础设施 → 服务）；本模块编排**界面**那�
     container.register("main_window", lambda c: MyWindow(c))
 
     # ② 实例：必须等 QApplication 存在之后——即 ``boot`` hook 里
-    #    （main._boot 的 phase 4 已 resolve 主循环；``setup`` 阶段还没有 Qt 应用）
+    #    （entry.main._boot 的 phase 4 已 resolve 主循环；``setup`` 阶段还没有 Qt 应用）
     @ctx.on("boot")
     def on_boot() -> None:
         container.set("main_window", MyWindow())
@@ -77,8 +77,8 @@ import logging
 from typing import TYPE_CHECKING
 
 from albuswall import __title__
-from albuswall.configue import DEFAULT_NAMESPACE_NAME, configclass, field
-from albuswall.configue.bootstrap import CONFIGUE_KEY, UI_FILE
+from albuswall.configue import configclass, field
+from albuswall.configue.bootstrap import UI_FILE, namespace_of
 
 from .i18n import TranslationManager
 from .keymap import (
@@ -141,10 +141,14 @@ def ui_implementation_choices() -> tuple[str, ...]:
     """``[ui] ui`` 的候选：可用的界面实现名。
 
     这就是「候选**后生成**」的那条缝，目前只回答一个随包的
-    :data:`UI_BUILTIN`：插件直接替换主循环（``select_loop`` 斜槽），还没有
-    "登记一个界面实现"的公共动词。等有了，改这一个函数就够 —— 候选是**读时
-    求值**的（``field(choices=ui_implementation_choices)`` 存的是提供者，
-    不是一份快照），设置页下一次刷新就能看见新登记的实现。
+    :data:`UI_BUILTIN`。注意 ``[ui] ui`` 与主循环**不是**同一件事：
+    :mod:`albuswall.plugins.builtin_ui` 读它来决定「Qt 要不要进这个进程」
+    （插件自己那一侧的开关）；主循环那个容器键选哪个实现由
+    ``[plugin] main_loop`` 决定，走的是选项注册表
+    （:mod:`albuswall.utils.options`）。所以这里仍然是「有哪些界面实现值得
+    列出来」这一问：候选是**读时求值**的（``field(choices=
+    ui_implementation_choices)`` 存的是提供者，不是一份快照），设置页下一次
+    刷新就能看见新登记的实现。
     """
     return (UI_BUILTIN,)
 
@@ -238,7 +242,7 @@ def setup_ui(container: Container, app: Application) -> Window:
     由 ``albuswall.plugins.builtin_ui`` 在 ``init`` hook 里调用（hook 插在
     ``init`` 列表头部）。这个时机是**必须**的：
 
-    * 晚于 ``main._boot`` 的 phase 6/7 —— 基础设施与服务都已进容器，
+    * 晚于 ``entry.main._boot`` 的 phase 6/7 —— 基础设施与服务都已进容器，
       presenter 树才拿得到自己依赖的服务；
     * 早于其它插件的 ``on_init`` —— 它们可以直接
       ``container.get("main_window")`` / ``container.get("presenter")``。
@@ -282,7 +286,7 @@ def setup_ui(container: Container, app: Application) -> Window:
     window = ensure_main_window(container)
 
     # phase 3: 界面侧注册表（快捷键）。**延后**到界面 boot 才登记：它只对界面
-    # 有意义，不该占宿主 ``main._boot`` 的 phase 6/7（那是基础设施与服务）。
+    # 有意义，不该占宿主 ``entry.main._boot`` 的 phase 6/7（那是基础设施与服务）。
     #
     # 顺手把三种键位值类型（单按键 / 快捷键 / 组合键）登记进主 namespace：注解
     # 写 ``Shortcut`` 才有东西可转换。晚于 phase 0 的 ``reload`` 不影响正确性
@@ -325,11 +329,12 @@ def default_config_namespace(container: Container) -> Namespace | None:
     界面层的类型注册必须落在**同一个** namespace 上，否则转换器登记到了没人
     读的表里。``setup_config`` 用默认名建门面；拿不到门面就返回 ``None``，
     由 :func:`register_key_value_types` 退回进程级的 ``DefaultNamespace``。
+
+    查门面那一步走共用实现
+    （:func:`albuswall.configue.bootstrap.namespace_of`）—— 与 ``cli`` /
+    ``plugin`` / ``log`` 读配置同一个口径；本函数就是它在本层的名字。
     """
-    facade = container.get(CONFIGUE_KEY)
-    if facade is None:
-        return None
-    return facade.namespaces.get(DEFAULT_NAMESPACE_NAME)
+    return namespace_of(container)
 
 
 def _reload_declared_rows(container: Container) -> None:

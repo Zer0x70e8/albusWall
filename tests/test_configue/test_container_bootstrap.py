@@ -1,4 +1,4 @@
-# test_container_bootstrap: the two boot phases main.py calls.
+# test_container_bootstrap: the two boot phases entry/main.py calls.
 
 """``registry_config(container)`` decides the environment and registers the
 declarations; ``setup_config(container)`` builds the facade, seeds the cache
@@ -47,7 +47,7 @@ from albuswall.configue import (
     setup_config,
     state_namespace,
 )
-from albuswall.configue.bootstrap import CONFIG_FILE_NAME, PATH_BUILDERS
+from albuswall.configue.bootstrap import CONFIG_FILE_NAME, PATH_BUILDERS, namespace_of
 from albuswall.core import Container
 from albuswall.core.errors import MissingDependencyError
 from albuswall.infrastructure.seed import RESOURCE_MARKER
@@ -404,3 +404,37 @@ def test_the_pinned_file_is_what_flush_writes_back(container, tmp_path):
     assert "a = changed" in config.read_text(encoding="utf-8")
     # base 目录里那份是播种出来的模板（阶段 1 只补缺失文件），一个字节都没被写。
     assert "a = changed" not in (base / CONFIG_FILE_NAME).read_text(encoding="utf-8")
+
+
+# ===========================================================================
+# namespace_of：容器 → 默认命名空间（全仓唯一一份）
+# ===========================================================================
+
+def test_namespace_of_finds_the_facade_namespace(container, tmp_path):
+    """装配好的容器 → 门面里的 ``default`` 命名空间。"""
+    registry_config(container, config_dir=tmp_path, cache_dir=tmp_path)
+    setup_config(container)
+
+    namespace = namespace_of(container)
+
+    assert namespace is not None
+    assert namespace is container.require(CONFIGUE_KEY).get_namespace(
+        DEFAULT_NAMESPACE_NAME)
+
+
+def test_namespace_of_without_a_facade_is_none(container):
+    """没有门面（测试 / 最小装配）→ ``None``，由调用方决定兜底。"""
+    assert namespace_of(container) is None
+    assert namespace_of({}) is None
+    assert namespace_of(object()) is None
+
+
+def test_namespace_of_tolerates_a_missing_namespace():
+    """门面在、但里面没有那个命名空间 → ``None``，不抛。"""
+
+    class _Facade:
+        def get_namespace(self, name: str):
+            raise KeyError(name)
+
+    assert namespace_of({"configue": _Facade()}) is None
+    assert namespace_of({"configue": _Facade()}, name="nope") is None

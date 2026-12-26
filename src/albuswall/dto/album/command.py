@@ -25,13 +25,18 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 from uuid import UUID
 
+from albuswall.common.constants.albums import (
+    ALBUM_TYPE_NORMAL,
+    USER_ALBUM_TYPES,
+)
 from albuswall.dto.sentinel import UNSET
 from albuswall.dto.utils import to_uuid
 
 __all__ = ["AlbumCreate", "AlbumReorder", "AlbumUpdate"]
 
 #: ``albums.album_type`` 的默认值（0 = 普通相簿）。
-ALBUM_TYPE_NORMAL: int = 0
+#: 语义表在 ``common/constants/albums.py``（0 普通 / 1 查询型 / 2..6 内置焊死），
+#: 这里只是再导出，方便调用方少 import 一行。
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +54,11 @@ class AlbumCreate:
         if not title:
             raise ValueError("album title must be non-empty")
         object.__setattr__(self, "title", title)
+        if self.album_type not in USER_ALBUM_TYPES:
+            raise ValueError(
+                f"album_type {self.album_type} is reserved for built-in "
+                f"albums; a user album must be one of {sorted(USER_ALBUM_TYPES)}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +86,30 @@ class AlbumUpdate:
             and self.sort_order is UNSET
             and self.cover_uuid is UNSET
         )
+
+    @property
+    def derived_album_type(self) -> Optional[int]:
+        """归一化后的新 ``album_type``（``UNSET`` → ``None``；越权值直接拒）。
+
+        用户**只能**把相册设成 :data:`~albuswall.common.constants.albums.
+        USER_ALBUM_TYPES` 里的值（0 普通 / 1 查询型）。2..6 是内置焊死的虚拟
+        相册专用的语义位 —— 让用户写进去只会造出"没有规则的内置相册"。
+        内置相册**自身**能不能改类型，由 ``AlbumService.update`` 按当前行判。
+        """
+        if self.album_type is UNSET:
+            return None
+        try:
+            value = int(self.album_type)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"album_type must be an integer, got {self.album_type!r}"
+            ) from None
+        if value not in USER_ALBUM_TYPES:
+            raise ValueError(
+                f"album_type {value} is reserved for built-in albums; "
+                f"allowed: {sorted(USER_ALBUM_TYPES)}"
+            )
+        return value
 
     @property
     def derived_title(self) -> Optional[str]:

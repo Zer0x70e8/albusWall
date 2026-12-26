@@ -147,6 +147,10 @@ class _ImageTask(QRunnable):
     KIND_THUMB = "thumb"
     KIND_PREFETCH = "prefetch"
 
+    #: 预取任务的 token 前缀（见 :meth:`ImageLoader.prefetch_full`）——
+    #: :meth:`ImageLoader.cancel_prefetch` 靠它把"过期预取"一次性作废。
+    PREFETCH_TOKEN_PREFIX = "__prefetch__:"
+
     __slots__ = (
         "_loader", "_path", "_token", "_kind", "_size", "_video_frame",
         "_cancelled",
@@ -327,7 +331,7 @@ class ImageLoader(QObject):
         if self._cache.get_full(path) is not None:
             return
 
-        token = f"__prefetch__:{path}"
+        token = f"{_ImageTask.PREFETCH_TOKEN_PREFIX}{path}"
         with self._lock:
             if path in self._prefetching:
                 return
@@ -346,6 +350,28 @@ class ImageLoader(QObject):
             task = self._tasks.pop(token, None)
         if task is not None:
             task.cancel()
+
+    def cancel_prefetch(self) -> int:
+        """作废全部**在途预取**，返回取消条数（当前正在看的那张不受影响）。
+
+        为什么需要它：翻页时每张资产都会预取"上/下一张"原图（各一次全分辨率
+        解码，实测中位 ~180ms、大图 230–300ms）。快速连翻时会攒下一串已经
+        没人要的预取，把 4 个解码线程钉在满负荷上 —— 用户看到的就是风扇狂转。
+        当前展示的那张由 :meth:`cancel` 按 token 管，这里只清预取。
+        """
+        prefix = _ImageTask.PREFETCH_TOKEN_PREFIX
+        with self._lock:
+            doomed = [
+                token for token in self._tasks if token.startswith(prefix)
+            ]
+            tasks = [self._tasks.pop(token) for token in doomed]
+            self._prefetching.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            # 还没被 worker 领走的排队 runnable 也一并丢掉
+            self._pool.clear()
+        return len(tasks)
 
     def cancel_all(self) -> None:
         with self._lock:
@@ -424,9 +450,14 @@ class ImageLoader(QObject):
 
     @Slot(str, str, str)
     def _on_task_failed(self, token: str, path: str, kind: str) -> None:
+        # 「详情页空白 / 缩略图空着」的唯一线索就在这里：以前整条链路（worker 失败
+        # → load_failed → 槽里 clear_image）一个字都不打，界面只能看出"没图"。
+        # 一次失败一行 WARNING（带路径、种类、token），prefetch 降 DEBUG 免得刷屏。
         if kind == _ImageTask.KIND_PREFETCH:
+            logger.debug(
+                "image loader: prefetch failed path=%s token=%s", path, token,
+            )
             self._finish_prefetch(path)
-            # prefetch 失败静默
             with self._lock:
                 self._tasks.pop(token, None)
             return
@@ -435,6 +466,10 @@ class ImageLoader(QObject):
             task = self._tasks.pop(token, None)
         if task is None or task.cancelled:
             return
+        logger.warning(
+            "image loader: cannot load path=%s kind=%s token=%s",
+            path, kind, token,
+        )
         self.load_failed.emit(token, path)
 
     def _finish_prefetch(self, path: str) -> None:

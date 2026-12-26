@@ -25,6 +25,7 @@ __all__ = [
     "TagNameConflict",
     "TagNotFound",
     "TagParentNotFound",
+    "TagProtected",
     "TagRestoreConflict",
 ]
 
@@ -83,3 +84,27 @@ class TagRestoreConflict(TagError):
     def __init__(self, uuid: str):
         super().__init__(f"cannot restore tag (name conflict): {uuid}")
         self.uuid = uuid
+
+
+class TagProtected(TagError):
+    """系统标签是**焊死在库里**的：不许删（软删 / 硬删）、不许移动。
+
+    保护的只有四个（``common/constants/tags.py::PROTECTED_TAG_UUIDS``）：
+    总根下的 ``hidden``、系统根 ``__system__`` 与它的 ``duplicate`` / ``keep``。
+
+    为什么禁：
+
+    * **硬删**会 ``ON DELETE CASCADE`` 清掉 ``asset_tags`` 绑定 —— 被隐藏的资产
+      会全部重现、重复标记会全部消失；
+    * **软删**会让"隐藏是总根下的标签"这个约定失效（绑定却还在），语义变模糊；
+    * **移动**会让"总根下的 hidden / 系统根"不再成立。
+
+    **改名是允许的**：身份按 uuid（``asset_tags.tag_uuid`` 指向它），展示名随用户。
+    """
+
+    def __init__(self, tag_uuid: str, operation: str):
+        super().__init__(
+            f"system tag {tag_uuid} is protected: cannot {operation}"
+        )
+        self.tag_uuid = tag_uuid
+        self.operation = operation

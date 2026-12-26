@@ -188,3 +188,74 @@ def test_render_scalars_and_empty_containers():
     assert render(None) == "-"
     assert render([]) == "-"
     assert render({}) == "-"
+
+
+# ---------------------------------------------------------------------------
+# 自动美化 JSON（结果里的 JSON 文本也解出来）+ --compact
+# ---------------------------------------------------------------------------
+
+def test_json_output_is_pretty_by_default():
+    text = render({"a": 1, "b": [1, 2]}, "json")
+    assert text == json.dumps({"a": 1, "b": [1, 2]}, ensure_ascii=False, indent=2)
+
+
+def test_a_json_string_result_is_decoded_and_prettified():
+    """命令把 JSON 当字符串返回（或某列存的是 JSON 文本）→ 解出来再美化。"""
+    payload = json.dumps({"tags": ["a", "b"], "n": 2}, ensure_ascii=False)
+
+    text = render(payload, "json")
+
+    assert text == json.dumps(
+        {"tags": ["a", "b"], "n": 2}, ensure_ascii=False, indent=2,
+    )
+    assert "\n" in text                      # 真的换行缩进了，不是一行
+
+
+def test_a_plain_string_is_left_alone():
+    """不是 JSON 文本 → 「字符串就是最终输出」的惯例不变。"""
+    assert render("hello", "json") == "hello"
+    assert render("  两行\n文本 ", "json") == "  两行\n文本 "
+
+
+def test_scalar_json_like_strings_are_not_touched():
+    """``"123"`` / ``"true"`` 这种没有形状的标量 JSON 不该被"美化"。"""
+    for text in ("123", "true", '"abc"', "null"):
+        assert render(text, "json") == text
+
+
+def test_a_broken_json_string_is_left_alone():
+    assert render("[1, 2", "json") == "[1, 2"
+
+
+def test_compact_format_is_the_same_json_without_indentation():
+    value = {"a": 1, "b": [1, 2]}
+
+    assert render(value, "compact") == json.dumps(value, ensure_ascii=False)
+    assert "\n" not in render(value, "compact")
+
+
+def test_compact_leaves_json_strings_alone():
+    payload = json.dumps({"a": 1})
+    assert render(payload, "compact") == payload
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ("config list --compact", "compact"),
+    ("config list --compact=true", "compact"),
+    ("config list --compact=false", "table"),
+    ("config list --format=compact", "compact"),
+    ("config list --format compact", "compact"),
+    # 两个都给时 compact 赢（更具体的那一个；与书写顺序无关）
+    ("config list --json --compact", "compact"),
+    ("config list --compact --json", "compact"),
+])
+def test_compact_is_a_format_and_an_option(line, expected):
+    fmt, _ = output_options(parse_command_line(line))
+    assert fmt == expected
+
+
+def test_compact_is_stripped_from_the_request():
+    """``--compact`` 与 ``--json`` 一样只属于客户端，不转发给实例。"""
+    fmt, cleaned = output_options(parse_command_line("config list --compact"))
+    assert fmt == "compact"
+    assert cleaned == {"cmd": "config", "args": ["list"], "kwargs": {}}

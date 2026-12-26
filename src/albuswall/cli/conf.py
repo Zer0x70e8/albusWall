@@ -1,10 +1,21 @@
-#
-"""``[cli]`` 段的声明：命令面开关。
+"""``[cli]`` 段的声明：命令面开关（``enabled``）。
 
-**声明必须早于 ``setup_config`` 的那次 load**：配置器只填充"已声明"的行，
-晚于 load 才声明的键会被跳过（运行时值等于没写）。所以本模块独立成文件，
-由 ``main._boot`` 的**模块级 import** 登记——命令面的装配（端点 / 注册表 /
-handler）依旧全在 ``albuswall.plugins.cli``，本模块只声明一个布尔开关。
+**声明必须早于 ``setup_config`` 的那次 load**：配置器只填充「已声明」的行，
+晚于 load 才声明的键会被跳过（运行时值等于没写）—— ``[cli] enabled = false``
+那时会静默失效。所以这一行要由某个**在 phase 1 之前就被 import 到的模块**声明：
+``entry.main`` 的模块级 import（``from albuswall.cli.conf import CliConf``）。
+
+**为什么不并进 ``cli/bootstrap.py``**（声明放在使用处那条一般规则的例外）：
+声明可以放在使用它的地方，前提是那个模块在 load 之前能被 import 到。而
+``cli.bootstrap`` 顶上就 import ``._service``，``_service`` 又 import
+``.commands``（整棵命令面）—— 主实例 boot 时把命令面拉进进程，正是
+``plugins/cli.py`` 那条「宿主 boot 不 import ``albuswall.cli`` 的任何装配函数」
+要避免的事。代价最小的是让声明自己住在这里：它只认 ``configue``，不带任何装配。
+
+命令面的装配（端点 / 注册表 / handler）全在 ``cli.bootstrap``（``registry_cli`` /
+``mount_cli``，由插件 ``plugins.cli`` 装载）；它 import 本模块并再导出
+``CliConf`` / ``cli_enabled`` / ``CLI_SECTION`` / ``CLI_ENABLED_KEY``，取用方
+（``plugins.cli`` 以外的地方）因此不必认识 ``conf`` 这个文件名。
 
 ``false`` 只关命令面（``help`` / ``version`` 与业务命令都不挂），**不**关 IPC
 端点——端点是否 bind 由 ``[ipc] enabled`` 单独决定（``infrastructure.ipc``）。

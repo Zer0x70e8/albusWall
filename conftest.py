@@ -38,7 +38,7 @@ Third dimension: *window tests* (``pytest.mark.headless``)
 - 或者直接把要跑的**文件 / 节点**写在命令行上（点了名就是要跑）。
 
 ``ALBUSWALL_HEADLESS=0``（``false`` / ``no`` / ``off`` 同义）也是"我要真窗口"的开关，
-与 :func:`albuswall.entrypoint.headless_from_env` 同一套语义。
+与 :func:`albuswall.entry.entrypoint.headless_from_env` 同一套语义。
 
 跑窗口用例 ≠ 往你的桌面上摆窗口
 ==============================

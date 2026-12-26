@@ -81,10 +81,11 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Optional
 
-from PySide6.QtCore import QObject, Qt, Signal as QtSignal
+from PySide6.QtCore import QObject, Qt
+from PySide6.QtCore import Signal as QtSignal
 
 # 用户一处 import 就能拿到全部信号类型
-from albuswall.utils.signals import Signal, ProcessSignal  # noqa: F401
+from albuswall.utils.signals import ProcessSignal, Signal  # noqa: F401
 
 _logger = logging.getLogger(__name__)
 
@@ -135,7 +136,8 @@ class _Relay(QObject):
         try:
             self._sink(payload)
         except Exception:  # noqa: BLE001
-            _logger.exception("SignalAdapter queued sink raised")
+            sink = getattr(self._sink, "__name__", None) or type(self._sink).__name__
+            _logger.exception("SignalAdapter queued sink raised: sink=%s", sink)
 
     def post(self, payload: _Payload) -> None:
         self.dispatched.emit(payload)
@@ -341,6 +343,19 @@ class SignalAdapter:
             predicate: Optional[Callable[..., bool]],
     ) -> Callable[[tuple, dict], None]:
 
+        # 这一层是**所有 Qt 槽异常的兜底出口**：一个连接一条，全界面几百条。
+        # 只打「slot raised」等于说「有人炸了」—— 是谁、哪个信号、哪一段回调，
+        # 一个都没有。所以先把三个回调的名字算好（不打 repr 里的地址）。
+        def _name(fn: Optional[Callable[..., Any]]) -> str:
+            if fn is None:
+                return "-"
+            inner = getattr(fn, "__func__", None) or getattr(fn, "func", None) or fn
+            return str(getattr(inner, "__name__", None) or type(inner).__name__)
+
+        slot_name, predicate_name, transform_name = (
+            _name(slot), _name(predicate), _name(transform),
+        )
+
         def invoke(args: tuple, kwargs: dict) -> None:
             if predicate is not None:
                 # 用户提供的 predicate 可能抛任何异常；吞掉并丢弃本次触发
@@ -348,20 +363,29 @@ class SignalAdapter:
                     if not predicate(*args, **kwargs):
                         return
                 except Exception:  # noqa: BLE001
-                    _logger.exception("SignalAdapter predicate raised")
+                    _logger.exception(
+                        "SignalAdapter predicate raised: predicate=%s slot=%s",
+                        predicate_name, slot_name,
+                    )
                     return
 
             if transform is not None:
                 try:
                     args, kwargs = transform(args, kwargs)
                 except Exception:  # noqa: BLE001
-                    _logger.exception("SignalAdapter transform raised")
+                    _logger.exception(
+                        "SignalAdapter transform raised: transform=%s slot=%s",
+                        transform_name, slot_name,
+                    )
                     return
 
             try:
                 slot(*args, **kwargs)
             except Exception:  # noqa: BLE001
-                _logger.exception("SignalAdapter slot raised")
+                _logger.exception(
+                    "SignalAdapter slot raised: slot=%s args=%d kwargs=%s",
+                    slot_name, len(args), sorted(kwargs),
+                )
 
         return invoke
 

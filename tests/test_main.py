@@ -2,6 +2,9 @@
 
 """``[plugin_disables]`` 的读取规则，单独钉住。
 
+实现住在 ``albuswall.plugin.bootstrap``（``_read_disables`` 是纯函数实现，
+``plugin_disables(container)`` 只吃容器的那层包装），用例钉的是实现那一半。
+
 这份文件曾经用一个 stdlib ``configparser`` 整份读主配置文件。主配置文件允许把
 「无段声明」的 key 写在文件最前面（``debug`` 就是这么一个：``@configclass`` 声
 明在空段上，写回层也就写到文件顶部、不带段头），``configparser`` 遇到这种合法
@@ -13,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from albuswall.main import _read_disables
+from albuswall.plugin.bootstrap import _read_disables
 
 pytestmark = [pytest.mark.bootstrap, pytest.mark.full]
 

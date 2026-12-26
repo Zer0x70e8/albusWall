@@ -269,9 +269,12 @@ def run_privileged(
 
         error = (result.stderr or result.stdout or "").strip()
         attempts.append(Attempt(tuple(candidate), result.returncode, error))
-        _logger.debug(
-            "Command failed (%d): %s -> %s",
-            result.returncode, shlex.join(candidate), error,
+        # 「为什么提权失败」的全部答案都在 stderr 里。以前这条是 DEBUG —— 于是
+        # 默认级别下用户只看到 MountError("every way of running the command
+        # failed")，永远看不到原因。失败就是 WARNING，且截断 stderr。
+        _logger.warning(
+            "privileged command failed: rc=%d cmd=%s stderr=%s",
+            result.returncode, shlex.join(candidate), error[:500] or "-",
         )
 
     if attempts_sink is not None:

@@ -76,11 +76,15 @@ def setup(registry: CommandRegistry, container: Container) -> None:
 
     @registry.command(
         "album.library",
-        help_="列出相册页底部的库视图（回收站 / 未挂载 / 被隐藏）及其资产数",
+        help_="列出相册页底部的库视图（回收站 / 未挂载 / 被隐藏 / 可能重复）及其资产数",
         params=(),
     )
     def album_library() -> list[dict[str, Any]]:
         """库视图一览：这栏在界面上不占相册网格，只有 scope + 一份切片口径。
+
+        ``duplicate``（可能重复）是唯一成员来自**标签**而不是隐藏原因的库视图
+        （见 ``service/view/service.py``），它的 ``visibility`` 里会带一段成员
+        切片（``members=N``）。
 
         为什么要单独一条命令：它们是**虚拟相簿**，uuid 是固定的哨兵值，没有
         名字可搜。``album.list`` 里能看到它们，但要拿到"这一栏有哪几个、
@@ -96,7 +100,9 @@ def setup(registry: CommandRegistry, container: Container) -> None:
                 "uuid": str(album_uuid),
                 "scope": scope,
                 "title": "" if album is None else str(album.title),
-                "assets": len(view.get_asset_uuids(album_uuid)),
+                # 计数走 flat（``groups="flat"``）：命令行不做块渲染，报"这个相册
+                # 里有多少资产"比报"展开流有多少行"更符合这台机器上的直觉。
+                "assets": view.count_assets(album_uuid, groups="flat"),
                 "visibility": view.scope_visibility(album_uuid).describe(),
             })
         return rows
@@ -116,7 +122,7 @@ def setup(registry: CommandRegistry, container: Container) -> None:
 
     @registry.command(
         "album.assets",
-        help_="列出相簿内资产（虚拟相簿忽略分页）",
+        help_="列出相簿内资产（物理 / 虚拟相簿都按 offset/limit 分页）",
         params=(
             pos("album_uuid", help="相簿 uuid"),
             *paging_params(default=50),
@@ -131,6 +137,7 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             UUID(album_uuid),
             offset=as_int(offset, field="offset", minimum=0),
             limit=as_int(limit, field="limit", minimum=1, maximum=500),
+            groups="flat",
         )
         return [_jsonable(a) for a in assets]
 
@@ -180,7 +187,8 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             opt("title", default=None, help="新名字"),
             opt("description", default=None, help="新描述"),
             opt("sort_order", type=int, default=None, help="新排序权重"),
-            opt("album_type", type=int, default=None, help="相簿类型"),
+            opt("album_type", type=int, default=None,
+                help="相簿类型（用户可选：0 普通；内置的 2..6 不可设）"),
             opt("cover", default=None, help="封面资产 uuid"),
             flag("clear_cover", help="清空封面（与不传 --cover 区别开）"),
         ),
@@ -207,6 +215,8 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             patch["sort_order"] = as_int(sort_order, field="sort_order")
             fields.append("sort_order")
         if album_type is not None:
+            # 白名单校验落在 AlbumUpdate.derived_album_type（唯一判定点），
+            # 命令层这里只做类型转换 —— 不在这里再抄一份取值表。
             patch["album_type"] = as_int(
                 album_type, field="album_type", minimum=0)
             fields.append("album_type")

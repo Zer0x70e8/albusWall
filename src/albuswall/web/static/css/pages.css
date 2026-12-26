@@ -1,0 +1,1087 @@
+/* ============================================================================
+ *  AlbusWall Web UI · 四个浮层页  (pages.css)
+ * ============================================================================
+ *  对应 Qt 的 QSS §2.8（相册）/ §2.9-2.10（导入源）/ §3（设置）/ §4（详情）。
+ *  页框、关闭横条、滚动条、按钮、输入框、芯片、弹出层都在 theme.css / app.css 里，
+ *  这里只写每一页**自己的版式**。
+ * ============================================================================ */
+
+/* ============================================================================
+ *  相册页
+ * ============================================================================
+ *  版式（与主页同一套浮动语言）：
+ *
+ *     .album-top        浮动顶栏，**竖布局**：返回按钮（子页关闭）→ 操作栏
+ *     .album-actions        操作栏，**横布局**：左侧弹簧 + 右侧新建相册
+ *     .album-scroll     内容（相册选择视图）：从顶栏下面穿过去，靠留白让开它
+ *
+ *  顶栏那块渐变只画在内容上面、不吃指针（`pointer-events: none`），否则透明的那
+ *  半截会把相册卡片挡成点不动。
+ * ============================================================================ */
+.album-top {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 12px 14px 18px;
+    background: linear-gradient(
+        180deg,
+        rgba(18, 18, 18, 0.90) 0%,
+        rgba(18, 18, 18, 0.62) 58%,
+        rgba(18, 18, 18, 0.0) 100%
+    );
+    backdrop-filter: blur(16px) saturate(140%);
+    pointer-events: none;
+}
+.album-top > * { pointer-events: auto; }
+
+.album-actions {
+    display: flex;
+    align-items: center;
+    align-self: stretch;               /* 弹簧才推得动：操作栏要占满一整行 */
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+/* 相册页没有整宽的内容边距：滚动区自己带（顶栏是浮动的，留白也在它身上）。 */
+.album-page .page-body { padding: 0; }
+.album-scroll {
+    /* 顶栏浮在内容之上 → 滚动区留出等高的通道（滚动 / 拖拽后内容不被遮） */
+    padding: calc(var(--album-top-h, 106px) + 10px) 14px 32px;
+}
+
+.album-grid {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    padding: 0 4px;
+}
+
+.album-card {
+    position: relative;
+    aspect-ratio: 1;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid var(--line-dim);
+    background: rgba(32, 32, 32, 0.65);
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+.album-card:hover { border-color: var(--line-strong); background: rgba(255, 255, 255, 0.08); }
+/* 当前相册：贴封面的圆角蓝色描边（QSS 里由 AlbumCoverDelegate 自绘） */
+.album-card.current { outline: 2px solid var(--accent-85); outline-offset: -2px; }
+.album-card img { width: 100%; height: 100%; object-fit: cover; }
+.album-card .album-caption {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 20px 10px 8px;
+    background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.72));
+    color: rgba(245, 245, 245, 0.96);
+    font-size: 0.86em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ---- 库视图：底部单行列表（回收站 / 离线 / 隐藏，QSS §2.8 trash_view）---- */
+.library-views {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 18px;
+    padding: 0 4px 6px;
+}
+.library-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 44px;
+    padding: 0 14px;
+    border: 1px solid var(--line-dim);
+    border-radius: 12px;
+    background: rgba(32, 32, 32, 0.45);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.library-row:hover { background: rgba(96, 96, 96, 0.45); border-color: var(--line); }
+.library-row.current {
+    background: rgba(0, 122, 255, 0.30);
+    border-color: var(--accent-85);
+    color: var(--text-strong);
+}
+.library-row img { width: 22px; height: 22px; opacity: 0.85; }
+.library-row .name { font-weight: 600; }
+.library-row .count { color: var(--text-note); font-size: 0.86em; }
+.library-row.current .count { color: rgba(255, 255, 255, 0.8); }
+
+/* ============================================================================
+ *  标签页
+ * ============================================================================
+ *  与 Qt 的标签树弹窗（window/tagbar.py 的 LayerTreePopup）同一门设计语言：
+ *  一层 island 卡片里放嵌套列表，行与行之间不画分隔线，靠缩进与悬浮高亮分层次。
+ *  （QSS 里那棵树是 QTreeView + 主题，Web 这边是 <ul>/<li> + 下面这些规则。）
+ */
+.tags-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 0 4px 10px;
+}
+
+.tags-island {
+    padding: 8px 10px;
+    min-height: 0;
+}
+
+.tag-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.tag-level {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+/* 子层：一条竖线 + 缩进（树的结构感靠它，不靠画格子） */
+.tag-node > .tag-level {
+    margin-left: 16px;
+    padding-left: 10px;
+    border-left: 1px solid var(--line-dim);
+}
+
+.tag-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 2px 8px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.tag-line:hover { background: rgba(255, 255, 255, 0.06); border-color: var(--line-dim); }
+
+.tag-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+.tag-name:hover { color: var(--text-strong); }
+.tag-name span:first-child {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 46vw;
+}
+.tag-count {
+    padding: 1px 8px;
+    border: 1px solid var(--line-dim);
+    border-radius: 999px;
+    color: var(--text-note);
+    font-size: 0.78em;
+    flex: 0 0 auto;
+}
+
+/* ---- 树的行首：展开 / 收起（有子标签才有；没子标签的用等宽占位对齐）-------- */
+.tag-caret,
+.tag-caret-pad {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    flex: 0 0 auto;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: rgba(200, 200, 200, 0.85);
+    font-size: 0.86em;
+    line-height: 1;
+}
+.tag-caret { cursor: pointer; transition: background-color 0.12s ease, color 0.12s ease; }
+.tag-caret:hover { background: rgba(255, 255, 255, 0.14); color: var(--text-strong); }
+
+/* 行尾的三个整理动作：+ / ✎ / ✕。**一直显示**（原先只在 hover 时浮出来 —— 手机上
+ * 没有 hover，那三个按钮等于不存在）；按下时泛蓝 / 泛红给反馈。 */
+.tag-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    flex: 0 0 auto;
+    border: 1px solid var(--line-dim);
+    border-radius: 16px;
+    background: rgba(96, 96, 96, 0.35);
+    color: rgba(225, 225, 225, 0.92);
+    font-size: 0.9em;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.tag-action:hover { background: rgba(120, 120, 120, 0.60); border-color: var(--line-strong); color: #fff; }
+.tag-action:active { background: var(--accent-55); border-color: rgba(64, 156, 255, 0.90); color: #fff; }
+.tag-action.danger:hover { border-color: var(--danger-line); color: var(--danger); }
+.tag-action.danger:active { background: var(--danger-72); border-color: var(--danger-line); color: #fff; }
+
+.tag-tree-empty,
+.tag-orphans-title,
+.tag-orphans-list {
+    margin: 0;
+    color: var(--text-note);
+    font-size: 0.86em;
+}
+
+.tag-orphans {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--line-dim);
+    border-radius: 12px;
+    background: rgba(32, 32, 32, 0.45);
+}
+.tag-orphans-list { color: var(--text-2); }
+
+/* ============================================================================
+ *  导入源页
+ * ============================================================================ */
+.source-page {
+    display: flex;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+/* ---- 左侧卡片列表 --------------------------------------------------------- */
+.source-list {
+    flex: 0 0 260px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 10px 8px;
+    gap: 8px;
+}
+.source-list-head {
+    display: flex;
+    justify-content: flex-end;
+    flex: 0 0 auto;
+}
+.source-items {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-right: 2px;
+}
+.source-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid var(--line-dim);
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.18);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.source-item:hover { background: rgba(255, 255, 255, 0.10); border-color: var(--line); }
+.source-item.current {
+    background: rgba(0, 122, 255, 0.28);
+    border-color: var(--accent-85);
+}
+.source-item .title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+}
+.source-item .title-row .name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.source-item .path {
+    font-size: 0.8em;
+    color: var(--text-note);
+    font-family: var(--mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.source-item .state {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 10px;
+    font-size: 0.74em;
+    font-weight: 400;
+    border: 1px solid var(--line);
+    background: rgba(96, 96, 96, 0.35);
+    color: var(--text-2);
+    white-space: nowrap;
+}
+.source-item .state.online { border-color: rgba(120, 220, 140, 0.65); color: rgba(170, 235, 185, 0.95); }
+.source-item .state.offline { border-color: rgba(255, 120, 120, 0.60); color: rgba(255, 180, 180, 0.95); }
+.source-item .state.disabled { border-color: var(--line-dark); color: var(--text-note); }
+
+/* ---- 右侧表单 ------------------------------------------------------------- */
+.source-form {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 10px 12px;
+    gap: 10px;
+}
+.form-groups {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-right: 2px;
+}
+.form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid rgba(80, 80, 80, 0.55);
+    border-radius: 12px;
+    background: rgba(20, 20, 20, 0.32);
+}
+.form-group > .group-title {
+    margin: 0 0 2px;
+    font-weight: 700;
+    color: rgba(240, 240, 240, 0.95);
+    font-size: 0.92em;
+}
+.form-row {
+    display: grid;
+    grid-template-columns: 150px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+}
+.form-row > label {
+    color: rgba(220, 220, 220, 0.92);
+    font-size: 0.88em;
+}
+.form-row .control { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.form-row .control > input[type="text"],
+.form-row .control > select,
+.form-row .control > textarea { flex: 1 1 auto; min-width: 0; }
+.form-row .hint { color: var(--text-note); font-size: 0.78em; }
+.form-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    flex: 0 0 auto;
+}
+
+/* ============================================================================
+ *  设置页
+ * ============================================================================ */
+.settings-island {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 10px 12px;
+    gap: 10px;
+}
+.settings-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+}
+input.settings-search {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--setting-search);
+    min-height: var(--setting-search);
+    padding: 0 14px;
+    border-radius: 15px;                 /* 30 / 2 */
+}
+.settings-grid {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-right: 2px;
+}
+.setting-group-title {
+    margin: 10px 4px 4px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    color: var(--text-2);
+    font-size: 0.82em;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+.setting-row {
+    display: grid;
+    grid-template-columns: minmax(160px, 3fr) minmax(0, 8fr) minmax(120px, 2fr);
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    cursor: default;
+}
+.setting-row:hover { background: rgba(255, 255, 255, 0.05); }
+.setting-row.dirty { box-shadow: inset 3px 0 0 var(--accent); }
+.setting-row .name {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.setting-row .value { min-width: 0; display: flex; align-items: center; gap: 8px; }
+.setting-row .value > input[type="text"],
+.setting-row .value > select { flex: 1 1 auto; min-width: 0; }
+.setting-row .meta {
+    color: var(--text-note);
+    font-size: 0.78em;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.settings-footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+    color: var(--text-2);
+    font-size: 0.82em;
+}
+.settings-footer .footer-hint { color: rgba(165, 165, 165, 0.80); }
+
+/* ============================================================================
+ *  详情页
+ * ============================================================================
+ *  与主页 / 相册页同一套浮动语言，只是这次顶栏和底栏都浮在大图之上：
+ *
+ *     .detail-top      浮动顶栏：返回按钮（子页关闭）+ 状态行（序号 / 文件名 /
+ *                      缩放读数 / 键位提示）
+ *     .media-stage     内容：平铺资产（图 / 视频 / 音频 / 占位），铺满整个子页
+ *     .detail-hud      浮动底栏，**竖布局**：标签栏 → 相邻资产导航栏 → 操作栏
+ *                      （收藏 / 信息 / 相册 / 回收）
+ *
+ *  「内容不被遮挡」靠三条：`.media-fit` 的上下 inset（= 顶栏 / 底栏的高度，JS
+ *  量出来写进 `--detail-top-h` / `--detail-hud-h`）、缩放时画面可以拖出遮挡区、
+ *  以及底栏那条渐变不吃指针（只有按钮吃）。
+ * ============================================================================ */
+.detail-page .page-body { padding: 0; }
+.detail-body {
+    position: relative;
+    padding: 0;                            /* 大图铺满：顶栏 / 底栏自己带边距 */
+    overflow: hidden;
+}
+
+/* ---- 浮动顶栏：返回按钮 + 状态行 ---------------------------------------- */
+.detail-top {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px 16px;
+    background: linear-gradient(
+        180deg,
+        rgba(0, 0, 0, 0.62) 0%,
+        rgba(0, 0, 0, 0.36) 62%,
+        rgba(0, 0, 0, 0.0) 100%
+    );
+    pointer-events: none;                  /* 透明的那半截别把大图挡住 */
+}
+.detail-top > * { pointer-events: auto; }
+
+/* ---- 状态行（vim statusline 形态，挤进顶栏里）--------------------------- */
+.detail-status {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 0.86em;
+}
+.detail-status .status-index { color: rgba(165, 165, 165, 0.90); font-family: var(--mono); flex: 0 0 auto; }
+.detail-status .status-file {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: var(--text);
+    font-family: var(--mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+/* 缩放比例读数（Qt 的 detail_status_bar.zoom_label：`set_zoom` 写 100% / 150%…） */
+.detail-status .status-zoom {
+    flex: 0 0 auto;
+    min-width: 42px;
+    color: rgba(200, 200, 200, 0.90);
+    font-family: var(--mono);
+    font-size: 0.92em;
+    text-align: right;
+}
+.detail-status .status-zoom:empty { display: none; }
+.detail-status .status-hint {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: auto;                     /* 键位提示靠右：序号 / 文件名 / 读数留左 */
+    color: rgba(165, 165, 165, 0.80);
+    font-size: 0.92em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+/* 窄屏（手机）上键位提示没意义也没地方放 */
+@media (max-width: 900px) {
+    .detail-status .status-hint { display: none; }
+}
+
+/* ---- 媒体舞台：图 / 视频 / 音频 / 占位 ---------------------------------- */
+.media-stage {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.28);
+}
+/* 画面区 = 舞台**内边距里面**那块（上面让开顶栏、下面让开底栏）。
+ * 它是缩放要的「视口」：JS 量它的 clientWidth/Height 算适应尺寸与平移底线，
+ * 代码里不写数字（与 Qt 拿 MediaViewer 自己的宽高当视口同一条思路）。
+ * 上下两条 inset 来自底栏 / 顶栏的实测高度：底栏里标签折行变高，画面自己让位。 */
+.media-fit {
+    position: absolute;
+    inset:
+        calc(var(--detail-top-h, 72px) + 6px)
+        24px
+        calc(var(--detail-hud-h, 200px) + 6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.media-fit > img,
+.media-fit > video {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 8px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+    /* 缩放 / 平移（views/detail.js 的 ZOOM 那一段，照 Qt 的 MediaViewer）：
+     * 宽高由 JS 摆成「适应窗口」（小图也放大，与 Qt 的 _fit_scale 一致），所以
+     * scale 1 = 适应窗口；transform-origin 居中 = 以视口中心为锚点；translate 写在
+     * 外层，因此平移量是屏幕像素、不被 scale 放大 —— 与 Qt 的 offset 语义一致。 */
+    transform-origin: center center;
+    will-change: transform;
+    cursor: grab;
+}
+/* 画面自己接管触摸手势：捏合缩放、单指平移、横向掠页都不该让浏览器滚页面。
+ * **视频也要 `none`** —— 给它 `auto` 时浏览器会先把双指捏合吃成「缩放整张页面」，
+ * 于是「视频不能缩放」（原生控件照样点得动，tap 不走 touch-action 那条规则）。 */
+.media-fit > img,
+.media-fit > video { touch-action: none; }
+/* 按住拖动中：光标变抓握（Qt 的 OpenHandCursor → ClosedHandCursor） */
+.media-stage.zooming .media-fit > img,
+.media-stage.zooming .media-fit > video { cursor: grabbing; }
+.media-fit > audio {
+    width: min(560px, 80%);
+}
+.media-stage [hidden] { display: none; }
+
+/* ---- 浮动底栏：竖布局（标签栏 / 相邻资产导航栏 / 操作栏）----------------- */
+.detail-hud {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px 10px;
+    background: linear-gradient(
+        0deg,
+        rgba(0, 0, 0, 0.68) 0%,
+        rgba(0, 0, 0, 0.42) 62%,
+        rgba(0, 0, 0, 0.0) 100%
+    );
+    pointer-events: none;
+}
+.detail-hud > * { pointer-events: auto; }
+.detail-hud[hidden] { display: none; }
+
+/* ---- 标签栏（QSS TagBar：胶囊 chip 列表 + 输入框 + 应用按钮）------------- */
+.tag-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 12px;
+    background: rgba(24, 24, 24, 0.60);
+    border: 1px solid var(--line-dim);
+    backdrop-filter: var(--blur);
+}
+.tag-bar .tag-bar-input {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    height: var(--pill-m);
+    min-height: var(--pill-m);
+}
+.tag-bar .tag-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.tag-bar .tag-bar-edit {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 180px;
+    min-width: 140px;
+}
+.tag-bar .tag-bar-empty {
+    color: var(--text-note);
+    font-size: 0.82em;
+    padding: 0 4px;
+}
+
+/* ---- 标签树开关：标签栏上那颗 Tags 按钮 --------------------------------- */
+.tag-tree-btn {
+    flex: 0 0 auto;
+    height: var(--pill-m);
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    background: var(--glass-55);
+    color: var(--text);
+    font-size: 0.82em;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.tag-tree-btn:hover {
+    background: var(--glass-hover);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.tag-tree-btn:active { background: var(--glass-pressed); }
+.tag-tree-btn.active {
+    background: var(--accent-75);
+    border-color: rgba(64, 156, 255, 0.90);
+    color: #FFFFFF;
+}
+
+/* ---- 撤销按钮：手机上点错了不用重新找一遍标签 --------------------------- */
+.tag-undo-btn {
+    flex: 0 0 auto;
+    height: var(--pill-m);
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    background: var(--glass-55);
+    color: var(--text);
+    font-size: 0.82em;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.tag-undo-btn:hover {
+    background: var(--glass-hover);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.tag-undo-btn:active { background: var(--glass-pressed); }
+.tag-undo-btn:disabled {
+    background: rgba(60, 60, 60, 0.30);
+    border-color: rgba(255, 255, 255, 0.08);
+    color: var(--text-disabled);
+    cursor: default;
+}
+
+/* ---- 标签树：**浮层**（点标签栏上的 Tags 按钮弹出 / 收起）---------------- */
+/*  它是绝对定位的一层，锚在标签栏上面 —— 不占底栏的地方，所以不开的时候画面就是
+ *  整个画布（`--detail-hud-h` 里也不含它）。开着的时候浮在画面下半截，面板体自己
+ *  滚；头上一行是模式页签 + 计数 + ✕。 */
+#tag-bar { position: relative; }
+
+.tag-panel {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 8px);     /* 贴标签栏的上沿，往上长 */
+    z-index: 9;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: min(56vh, 440px);
+    padding: 6px;
+    border-radius: 12px;
+    background: rgba(22, 22, 24, 0.94);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-pop);
+    backdrop-filter: var(--blur);
+}
+.tag-panel[hidden] { display: none; }
+.tag-panel-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+}
+/* 收起 = 整棵标签树藏起来：页签与行都不画，只剩一条细栏（面板小了就把画面让出来） */
+
+.tag-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px;
+    border-radius: 14px;
+    background: rgba(0, 0, 0, 0.35);
+}
+.tag-tab {
+    height: 26px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 0.82em;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+.tag-tab:hover { color: var(--text-strong); }
+.tag-tab.active {
+    background: var(--accent-75);
+    color: #FFFFFF;
+}
+.tag-panel-count {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--text-note);
+    font-size: 0.78em;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.tag-panel-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    flex: 0 0 auto;
+    padding: 0;
+    border: 1px solid var(--line-dim);
+    border-radius: 15px;
+    background: rgba(96, 96, 96, 0.35);
+    color: var(--text);
+    font-size: 0.9em;
+    line-height: 1;
+    cursor: pointer;
+}
+.tag-panel-toggle:hover { background: var(--glass-hover); color: var(--text-strong); }
+
+/* 面板体自己滚；高度压到 20vh 以内 —— 底栏还要放导航条与操作栏，画面得留出地方
+ * （整条底栏的高度进 `--detail-hud-h`，`.media-fit` 会跟着缩）。 */
+.tag-panel-body {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 1px;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+.tag-panel-body[hidden] { display: none; }
+.tag-panel-empty {
+    margin: 6px 10px;
+    color: var(--text-note);
+    font-size: 0.82em;
+}
+
+/* 一行 = 小箭头（有子标签才有）+ 添加按钮（select）/ 名字 + 三个编辑钮（edit） */
+.tag-picker-line {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+.tag-caret {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    flex: 0 0 auto;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: rgba(200, 200, 200, 0.85);
+    font-size: 0.9em;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+.tag-caret:hover { background: rgba(255, 255, 255, 0.14); color: var(--text-strong); }
+
+.tag-picker-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 34px;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+.tag-picker-row:hover,
+.tag-picker-row.cursor { background: rgba(255, 255, 255, 0.14); color: var(--text-strong); }
+.tag-picker-row:active { background: rgba(255, 255, 255, 0.22); }
+/* 已经在这张上的那一行：打勾 + 置灰（它是「添加」按钮，不是开关 —— 取消走 chip） */
+.tag-picker-row.on {
+    background: rgba(255, 255, 255, 0.03);
+    color: rgba(200, 200, 200, 0.50);
+    cursor: default;
+}
+.tag-picker-row.on:disabled { opacity: 1; }
+.tag-picker-row.create { color: var(--warn); }
+
+/* 编辑模式的三个动作钮（+ 新建子标签 / ✎ 改名 / ✕ 删除），按手指定尺寸 */
+.tag-mini {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    flex: 0 0 auto;
+    padding: 0;
+    border: 1px solid var(--line-dim);
+    border-radius: 15px;
+    background: rgba(96, 96, 96, 0.35);
+    color: rgba(225, 225, 225, 0.92);
+    font-size: 0.86em;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.tag-mini:hover { background: rgba(120, 120, 120, 0.60); border-color: var(--line-strong); color: #fff; }
+.tag-mini:active { background: var(--accent-55); border-color: rgba(64, 156, 255, 0.90); }
+.tag-mini.danger:hover { border-color: var(--danger-line); color: var(--danger); }
+.tag-mini.danger:active { background: var(--danger-72); color: #fff; }
+
+/* 编辑模式里的标签名：只是一个名字（点它不添加），行内不折行 */
+.tag-picker-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0 8px;
+    font-size: 0.92em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tag-picker-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 0.92em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.tag-picker-label mark {
+    padding: 0 1px;
+    border-radius: 3px;
+    background: rgba(255, 205, 120, 0.32);
+    color: var(--text-strong);
+}
+.tag-picker-count {
+    flex: 0 0 auto;
+    color: var(--text-note);
+    font-size: 0.78em;
+    font-variant-numeric: tabular-nums;
+}
+/* ---- 导航栏：当前这张左右一定范围内的缩略图（QSS §4.3）------------------ */
+/*  横向可滚（手机上就是左右滑着看），当前这张居中且不可点。内容比栏窄时 JS 加
+ *  `.fits` 才居中 —— `justify-content: center` 一溢出就会把左侧裁掉且滚不回去。 */
+.detail-nav {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 6px;
+    border-radius: 14px;
+    background: var(--card);
+    border: 1px solid var(--line-dim);
+    backdrop-filter: var(--blur);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+}
+.detail-nav.fits { justify-content: center; }
+.detail-nav[hidden] { display: none; }   /* 同上：display: flex 会压过 UA 的 [hidden] */
+
+.detail-nav .nav-item {
+    position: relative;
+    flex: 0 0 auto;
+    width: 52px;
+    height: 52px;
+    padding: 2px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    background: rgba(96, 96, 96, 0.35);
+    cursor: pointer;
+    overflow: hidden;
+    transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+.detail-nav .nav-item:hover {
+    background: rgba(128, 128, 128, 0.55);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+/* 当前这张：大一圈、描边是强调蓝，且不可点（点了也是原地重开） */
+.detail-nav .nav-item.current {
+    width: 60px;
+    height: 60px;
+    background: var(--accent-55);
+    border-color: var(--accent-85);
+    cursor: default;
+}
+/* 邻居压暗一点，眼睛先落在当前这张上 */
+.detail-nav .nav-item:not(.current) { opacity: 0.70; }
+.detail-nav .nav-item:not(.current):hover { opacity: 1; }
+.detail-nav .nav-item img { width: 100%; height: 100%; object-fit: cover; border-radius: 8px; }
+.detail-nav .nav-item.none {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-note);
+    font-size: 0.7em;
+}
+
+/* ---- 操作栏：收藏 / 信息 / 相册 / 回收（居中）--------------------------- */
+.detail-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding-bottom: 2px;
+}
+
+/* ---- 信息面板（全屏覆盖层，QSS §4.1）------------------------------------ */
+.info-panel {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    background: rgba(32, 32, 32, 0.72);
+    backdrop-filter: blur(8px);
+    padding: 0 9px 9px;
+}
+.info-panel[hidden] { display: none; }
+.info-rows {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border-radius: 12px;
+}
+.info-row {
+    display: grid;
+    grid-template-columns: 160px minmax(0, 1fr);
+    gap: 12px;
+    padding: 5px 6px;
+    border-radius: 8px;
+}
+.info-row:hover { background: rgba(255, 255, 255, 0.05); }
+.info-row .k { color: var(--text-2); font-size: 0.88em; }
+.info-row .v { color: var(--text); word-break: break-all; font-size: 0.9em; }
+
+/* ---- 相册选择浮层（详情页「这张图放进哪些相册」）------------------------- */
+.album-picker {
+    position: absolute;
+    left: 50%;
+    bottom: calc(var(--detail-hud-h, 200px) + 12px);
+    z-index: 7;
+    width: min(320px, 78vw);
+    max-height: 320px;
+    overflow-y: auto;
+    transform: translateX(-50%);
+    border-radius: 12px;
+    padding: 6px;
+}
+.album-picker[hidden] { display: none; }
+.album-picker .picker-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+}
+.album-picker .picker-row:hover { background: rgba(255, 255, 255, 0.10); }
+.album-picker .picker-row .title { font-size: 0.92em; color: var(--text); }
+.album-picker .picker-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 10px 8px;
+    color: var(--text-note);
+    font-size: 0.8em;
+}
+.album-picker .picker-head .btn { height: 26px; padding: 0 12px; border-radius: 13px; font-size: 0.86em; }

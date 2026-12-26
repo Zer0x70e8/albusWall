@@ -58,8 +58,9 @@ from albuswall.configue.bootstrap import (
 pytestmark = pytest.mark.full
 
 #: Sections the app's own modules declare (``albuswall.log.bootstrap`` /
-#: ``albuswall.cli.bootstrap``), so ``SHIPPED_ITEMS`` deliberately leaves them out.
-APP_DECLARED_SECTIONS = frozenset({"log", "ipc", "cli"})
+#: ``albuswall.cli.conf`` / ``albuswall.plugin.conf`` / ``albuswall.web.conf``),
+#: so ``SHIPPED_ITEMS`` deliberately leaves them out.
+APP_DECLARED_SECTIONS = frozenset({"log", "ipc", "cli", "plugin", "web"})
 
 
 # ===========================================================================
@@ -385,7 +386,7 @@ def test_the_mirror_is_what_makes_the_main_file_expression_expand(
 
 
 def test_shipped_items_leave_the_app_owned_sections_alone():
-    """One owner per row: ``[log]`` / ``[ipc]`` / ``[cli]`` declare themselves."""
+    """One owner per row: these sections declare themselves, ``SHIPPED_ITEMS`` keeps out."""
     assert {path[0] for path, _ in SHIPPED_ITEMS} & APP_DECLARED_SECTIONS == set()
 
 

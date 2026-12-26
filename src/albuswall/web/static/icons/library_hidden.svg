@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- 淡灰色圆形背景（与 album_button / more_button 同一套观感） -->
+  <circle cx="12" cy="12" r="12" fill="#888" fill-opacity="0.2" />
+
+  <!-- 被隐藏：眼睛 + 瞳孔，再压一条斜杠表示「看不见」 -->
+  <g fill="none" stroke="#e0e0e0" stroke-width="1.6"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4.2 12s3-5.2 7.8-5.2S19.8 12 19.8 12s-3 5.2-7.8 5.2S4.2 12 4.2 12z" />
+    <circle cx="12" cy="12" r="2.3" />
+  </g>
+  <path d="M5.4 19.2L18.6 4.8" fill="none" stroke="#e0e0e0"
+        stroke-width="1.9" stroke-linecap="round" />
+</svg>

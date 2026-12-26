@@ -28,6 +28,7 @@ from albuswall.dto.tag.query import Tag, TagAlias
 from albuswall.dto.utils import UUIDLike, normalize_tag_name, to_uuid
 from albuswall.utils.time import now_str
 
+from albuswall.dto.asset_set import ORDER_KEY_DELETED_AT, ORDER_KEY_TAKEN_AT
 from .base import BaseRepository
 from .utils.asset_order import order_by
 from .utils.sql_helpers import as_uuid_str, chunked, placeholders
@@ -37,17 +38,30 @@ from .utils.visibility import lifecycle_asset_where
 # 「可见资产」条件（含 source 可见性）；标签统计 / 标签内列表共用。
 _ACTIVE_ASSET_WHERE_A = lifecycle_asset_where("a")
 
-# scope → assets（别名 a）条件；标签内列表 / 标签搜索共用。
-_TAG_SCOPE_WHERE_A = {
-    "active": _ACTIVE_ASSET_WHERE_A,
-    "deleted": "a.is_deleted = 1",
+# scope → (assets 别名 a 的条件, 排序键)；标签内列表 / 标签搜索共用。
+#
+# 这里说的 ``scope`` 是**标签搜索的作用域**（``docs/TAG_STRUCTURE.md §2.4``：
+# 作用域二选一 —— ``album_uuid`` 或 ``scope``），不是相册集合的排序键。集合的
+# 排序键由 ``AssetSet`` 携带；这个作用域只是「我按哪一批资产来数标签」，所以
+# 它自己带一份 scope → 排序键的翻译（``deleted`` 排「什么时候删的」）。
+_TAG_SCOPE_A = {
+    "active": (_ACTIVE_ASSET_WHERE_A, ORDER_KEY_TAKEN_AT),
+    "deleted": ("a.is_deleted = 1", ORDER_KEY_DELETED_AT),
 }
 
 
 def _scope_where(scope: str) -> str:
     """把 scope 翻译成 ``assets AS a`` 的条件片段。"""
     try:
-        return _TAG_SCOPE_WHERE_A[scope]
+        return _TAG_SCOPE_A[scope][0]
+    except KeyError:
+        raise ValueError(f"unsupported scope: {scope!r}") from None
+
+
+def _scope_order_key(scope: str) -> str:
+    """把 scope 翻译成排序键（与 :func:`_scope_where` 同一张表）。"""
+    try:
+        return _TAG_SCOPE_A[scope][1]
     except KeyError:
         raise ValueError(f"unsupported scope: {scope!r}") from None
 
@@ -99,6 +113,7 @@ _ALIAS_COLUMNS = """
            p.uuid AS parent_uuid,
            al.name,
            al.norm_name,
+           al.display_name,
            tgt.uuid AS target_uuid,
            al.created_at,
            al.modified_at"""
@@ -353,7 +368,7 @@ class TagRepository(BaseRepository):
 
         TODO(P2): 大 OFFSET 后续可改为 cursor 分页。
         """
-        order = order_by("active", prefix="a.")
+        order = order_by(ORDER_KEY_TAKEN_AT, prefix="a.")
         return self._fetch_all_dtos(
             Asset,
             f"""
@@ -381,7 +396,7 @@ class TagRepository(BaseRepository):
         ``scope="deleted"`` 时返回回收站中仍保留该标签绑定的资产，
         供「当前相册（回收站）按标签过滤」使用。
         """
-        order = order_by(scope, prefix="a.")
+        order = order_by(_scope_order_key(scope), prefix="a.")
         rows = self._fetchall(
             f"""
             SELECT a.uuid
@@ -413,7 +428,7 @@ class TagRepository(BaseRepository):
         if not uuids:
             return []
 
-        order = order_by(scope, prefix="a.")
+        order = order_by(_scope_order_key(scope), prefix="a.")
         seen: set[str] = set()
         result: list[UUID] = []
         for chunk in chunked(uuids):
@@ -700,7 +715,7 @@ class TagRepository(BaseRepository):
     # 标签别名（tag_aliases）—— 路径解析用，不参与资产绑定
     # ==================================================================
     #
-    # 语义边界（与 schema 第 7 节一致）：
+    # 语义边界（与 schema 第 9 节一致）：
     #   · 别名只用于把"路径段名"解析到规范标签 uuid；
     #   · asset_tags.tag_uuid 永远指向 tags.uuid，绝不可写别名 uuid；
     #   · 同层唯一靠 idx_tag_aliases_parent_norm_uq，重名同样降级为

@@ -168,7 +168,11 @@ class _FakeViewService:
 
 def test_paging_does_not_rebuild_the_navigation_strip(
         viewer: ViewerPresenter) -> None:
-    """同一相册翻页只挪当前项：整表重推会把已解码的缩略图全丢掉。"""
+    """同一相册翻页只挪当前项：整表重推会把已解码的缩略图全丢掉。
+
+    而且整本相册的序列**只查一次** —— 那份查询是整库扫描（20k 资产 + 组展开
+    约 180ms），翻页只需要"当前是哪张"，不能每按一次方向键就付一次。
+    """
     service = _FakeViewService()
     viewer._view_service = service
     detail = viewer._window.detail
@@ -181,11 +185,17 @@ def test_paging_does_not_rebuild_the_navigation_strip(
     assert detail.navigation_model() is model
     assert detail.navigation_count() == 3
     assert detail.current_navigation_id() == "u-3"
-    assert service.calls == ["get_asset_uuids", "get_asset_uuids"]
+    # 两次翻页只拉了一次整本相册的序列
+    assert service.calls == ["get_asset_uuids"]
 
 
-def test_a_changed_album_rebuilds_the_navigation_strip(
+def test_a_changed_album_rebuilds_the_navigation_strip_after_invalidation(
         viewer: ViewerPresenter) -> None:
+    """相册的成员 / 顺序变了：作废缓存之后下一次翻页就重建（缩略图重铺）。
+
+    「变了」这件事由**信号**告知（``invalidate_navigation``：资产写 /
+    去重重算 / 换相册），不是靠每次翻页都重查一遍换来的。
+    """
     service = _FakeViewService()
     viewer._view_service = service
     detail = viewer._window.detail
@@ -195,6 +205,7 @@ def test_a_changed_album_rebuilds_the_navigation_strip(
     assert detail.navigation_model() is model    # 顺序没变：没重建
 
     service.uuids = ["u-2", "u-1"]               # 相册变了（顺序 / 成员变了）
+    viewer.invalidate_navigation()               # 数据面变了的信号
     viewer.navigate_to_index(1)                  # u-1 → u-2
 
     assert detail.navigation_count() == 2

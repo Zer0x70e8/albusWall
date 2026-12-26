@@ -54,6 +54,9 @@ SQLite 的 `CHECK` 约束**无法 ALTER**，所以"加一个枚举值"必然同�
      （缓存库是 `CACHE_SCHEMA_VERSION`，两者各管各的）；
   3. 在 `infrastructure/database/migrations/` 下放一个 `v{旧}_to_v{新}.py`（**文件名就是
      版本区间**，模块暴露 `upgrade(conn)`），把旧库搬上来 —— 这一条**只有主库需要**。
+  **还没发布出去的变更不单独占版本号**：把改动并进那个待发的脚本里（`v1_to_v2.py`
+  就是这么来的 —— 一轮里的隐藏搬家 / 生成列 / 组表全在同一步），版本号只在真的
+  发布过之后才需要再 +1。
   库里的 `PRAGMA user_version` 与代码比较后只有三种结果：一致则正常启动；库旧则按上面的
   脚本一步步升级（**一旦跑了更新脚本就打印 WARNING**，每步一个事务、失败整步回滚，成功
   记进 `schema_migrations`）；库比代码新则抛 `SchemaVersionError` 拒绝启动（不提供降级）。

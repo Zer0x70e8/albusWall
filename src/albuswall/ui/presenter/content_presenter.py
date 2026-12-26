@@ -209,6 +209,10 @@ class ContentPresenter(Presenter):
 
         # 懒加载状态（只在主线程读写）
         self._uids: list[str] = []
+        #: 每一**行**的唯一标识（与 ``_uids`` 平行同序）。组展开后同一张资产可以
+        #: 出现两次（它在两个组块里各一次），所以行的身份不是 uuid 而是
+        #: ``ItemRow.row_key``（带组与块内行号）；flat 集合下它就等于 uuid。
+        self._row_keys: list[str] = []
         self._info_loaded: set[str] = set()
         self._thumb_requested: set[str] = set()
         self._visible: tuple[int, int] = (0, -1)
@@ -464,9 +468,10 @@ class ContentPresenter(Presenter):
         self.reload()
 
     def reload(self) -> None:
-        """按当前相册 + 过滤条件重新拉 uuid 列表并重建模型。"""
+        """按当前相册 + 过滤条件重新拉**行**列表并重建模型。"""
         if self._view_service is None or self._album_uuid is None:
             self._uids = []
+            self._row_keys = []
             self._model.clear()
             self.assets_changed.emit()
             return
@@ -476,17 +481,53 @@ class ContentPresenter(Presenter):
                 for u in self._view_service.get_asset_uuids(
                     self._album_uuid, visibility=self._visibility)
             ]
+            row_keys = self._fetch_row_keys()
         except Exception:  # noqa: BLE001 - 读列表失败按空相册处理
             logger.exception(
                 "content presenter: get_asset_uuids failed: %s",
                 self._album_uuid)
             uuids = []
+            row_keys = []
 
-        self.set_assets(self._filter_by_tag(uuids))
+        filtered, keys = self._filter_by_tag(uuids, row_keys)
+        self.set_assets(filtered, row_keys=keys)
 
-    def set_assets(self, uuids: list[str]) -> None:
-        """整体替换资产集合（模型 reset → 两个网格自动同步行数）。"""
+    def _fetch_row_keys(self) -> list[str]:
+        """行的唯一标识（与 :meth:`reload` 的 uuid 序列同源同序）。
+
+        组展开后**同一张资产可能出现两次**（它在两个组块里各出现一次），所以
+        行的定位键不能只有 uuid —— 键里带组与块内行号，见
+        :attr:`albuswall.dto.item.ItemRow.row_key`。
+
+        服务缺 ``list_items``（旧装配 / 测试替身）时退化成"键 = uuid"：flat 集合
+        下两者本来就等价。
+        """
+        items_of = getattr(self._view_service, "list_items", None)
+        if not callable(items_of):
+            return [
+                str(u)
+                for u in self._view_service.get_asset_uuids(
+                    self._album_uuid, visibility=self._visibility)
+            ]
+        return [
+            row.row_key
+            for row in items_of(self._album_uuid, visibility=self._visibility)
+        ]
+
+    def set_assets(
+            self, uuids: list[str], *, row_keys: list[str] | None = None,
+    ) -> None:
+        """整体替换资产集合（模型 reset → 两个网格自动同步行数）。
+
+        Args:
+            uuids: 每一格展示的资产 uuid（可能有重复 —— 见 :meth:`_fetch_row_keys`）。
+            row_keys: 每一行的唯一标识；不给就退化成 uuid（flat 下等价）。
+        """
         self._uids = [str(u) for u in uuids]
+        self._row_keys = (
+            [str(k) for k in row_keys] if row_keys is not None
+            else [str(u) for u in self._uids]
+        )
         self._info_loaded.clear()
         self._thumb_requested.clear()
         self._model.set_entries(AssetEntry(uuid=u) for u in self._uids)
@@ -514,12 +555,15 @@ class ContentPresenter(Presenter):
                 for u in self._view_service.get_asset_uuids(
                     self._album_uuid, visibility=self._visibility)
             ]
+            fresh_keys = self._fetch_row_keys()
         except Exception:  # noqa: BLE001 - 读失败就保留现状
             logger.exception("content presenter: refresh failed")
             return
-        filtered = self._filter_by_tag(fresh)
-        if filtered != self._uids:
-            self.set_assets(filtered)
+        filtered, filtered_keys = self._filter_by_tag(fresh, fresh_keys)
+        # 比对**行标识**而不只是 uuid：跨组重复时"同一张图多了一行 / 少了一行"
+        # 也要触发重建，否则网格会停在旧行数上。
+        if filtered != self._uids or (filtered_keys or []) != self._row_keys:
+            self.set_assets(filtered, row_keys=filtered_keys)
             return
         self._info_loaded.clear()
         self._thumb_requested.clear()
@@ -550,12 +594,38 @@ class ContentPresenter(Presenter):
         return None
 
     def select_asset(self, asset_uuid: str) -> None:
-        """把光标移到指定资产（翻页 / 外部跳转用）。"""
-        try:
-            row = self._uids.index(str(asset_uuid))
-        except ValueError:
+        """把光标移到指定资产（翻页 / 外部跳转用）。
+
+        跨组重复时同一 uuid 有多行 —— 优先挪到**光标附近**那一行（否则每次
+        跳转都被拽回第一处），见 :meth:`_row_of`。
+        """
+        row = self._row_of(str(asset_uuid))
+        if row is None:
             return
         self._window.content.set_cursor_index(row)
+
+    def _rows_of(self, asset_uuid: str) -> list[int]:
+        """这个资产占据的**所有**行号（跨组重复时不止一行）。"""
+        target = str(asset_uuid)
+        return [
+            index for index, uuid in enumerate(self._uids) if uuid == target
+        ]
+
+    def _row_of(self, asset_uuid: str) -> int | None:
+        """按 uuid 定位**一行**；有重复时挑最合直觉的那一行。
+
+        顺序：光标当前那一行 > 离光标最近的一行 > 第一行。flat 集合（uuid 唯一）
+        下结果与过去的 ``list.index`` 完全一致。
+        """
+        rows = self._rows_of(asset_uuid)
+        if not rows:
+            return None
+        if len(rows) == 1:
+            return rows[0]
+        cursor = self._window.content.cursor_index()
+        if cursor in rows:
+            return cursor
+        return min(rows, key=lambda row: abs(row - cursor))
 
     # ------------------------------------------------------------------ #
     # 快捷键入口（asset.*）：详情页没开时由网格光标所在资产承担
@@ -659,10 +729,16 @@ class ContentPresenter(Presenter):
             logger.exception("content presenter: get_scope failed")
             return None
 
-    def _filter_by_tag(self, uuids: list[str]) -> list[str]:
-        """把相册 uuid 序列与标签 uuid 序列求交（保持相册顺序）。"""
+    def _filter_by_tag(
+            self, uuids: list[str], row_keys: list[str] | None = None,
+    ) -> tuple[list[str], list[str] | None]:
+        """把相册 uuid 序列与标签 uuid 序列求交（保持相册顺序）。
+
+        ``row_keys`` 给了就**同序同删**地一起过滤 —— 两条序列必须一条不多一条
+        不少地对齐，否则行标识会错位到别的资产上（比"重复 uuid"更难查）。
+        """
         if not self._tag_filter or self._tag_service is None:
-            return uuids
+            return uuids, row_keys
         try:
             tagged = {
                 str(u)
@@ -677,8 +753,16 @@ class ContentPresenter(Presenter):
         except Exception:  # noqa: BLE001 - 过滤失败不如"不过滤"好用
             logger.exception(
                 "content presenter: tag filter failed: %s", self._tag_filter)
-            return uuids
-        return [u for u in uuids if u in tagged]
+            return uuids, row_keys
+        if row_keys is None or len(row_keys) != len(uuids):
+            return [u for u in uuids if u in tagged], None
+        kept_uuids: list[str] = []
+        kept_keys: list[str] = []
+        for index, uuid in enumerate(uuids):
+            if uuid in tagged:
+                kept_uuids.append(uuid)
+                kept_keys.append(row_keys[index])
+        return kept_uuids, kept_keys
 
     # ------------------------------------------------------------------ #
     # 懒加载
@@ -1084,13 +1168,14 @@ class ContentPresenter(Presenter):
         if not token.startswith(TOKEN_PREFIX):
             return
         asset_uuid = token[len(TOKEN_PREFIX):]
-        try:
-            row = self._uids.index(asset_uuid)
-        except ValueError:
+        rows = self._rows_of(asset_uuid)
+        if not rows:
             return
         # 网格格子是正方形：先把非方缩略图居中裁方，再交给委托铺满，
         # 否则默认委托会把图拉伸变形（缩略图文件本身保持原始宽高比）。
-        self._model.set_pixmap(row, square_pixmap(pixmap, edge=GRID_EDGE))
+        # 同一张资产可以占多行（跨组重复）—— 每一行都要铺上。
+        for row in rows:
+            self._model.set_pixmap(row, square_pixmap(pixmap, edge=GRID_EDGE))
 
     def _on_thumbnail_ready(self, *, asset_uuid: str) -> None:
         """缩略图生成完成（可能在别的 presenter 触发的）：补一次加载。
@@ -1098,13 +1183,13 @@ class ContentPresenter(Presenter):
         由 :class:`~albuswall.ui.utils.signal_adapter.SignalAdapter` 排队调用，
         槽签名不带 ``sender``（转接器默认丢弃它）。
         """
-        try:
-            row = self._uids.index(str(asset_uuid))
-        except ValueError:
+        rows = self._rows_of(str(asset_uuid))
+        if not rows:
             return
         self._thumb_requested.discard(str(asset_uuid))
-        if self._model.pixmap_at(row) is None:
-            self._ensure_row(row)
+        for row in rows:
+            if self._model.pixmap_at(row) is None:
+                self._ensure_row(row)
 
     def _on_unit_activated(self, index: int) -> None:
         if 0 <= index < len(self._uids):

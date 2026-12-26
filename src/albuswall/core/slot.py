@@ -1,5 +1,16 @@
 #
-"""Application-level replaceable slots."""
+"""Application-level slots: host-only 的基础设施点，插件碰不到。
+
+本模块只剩 :func:`~albuswall.core.slot.build_default_slots` 里那两个
+**host-only** 槽位（``config`` / ``plugins``）：只有宿主能给它们候选
+（``host_only=True`` 拒绝 ``plugin:*`` 来源），所以「多个插件抢同一个槽位、谁
+赢」这个局面在这里根本不会出现。
+
+**插件的可替换点不在这里**：插件提供的实现走选项注册表
+（:mod:`albuswall.utils.options` + :mod:`albuswall.core.options`），主循环就是
+那样接的——多个候选 + 按配置选一个 + 宿主负责写进容器，取代了「插件直接往容器
+里注册、后注册的赢」。
+"""
 
 from __future__ import annotations
 
@@ -186,8 +197,12 @@ class SlotRegistry:
 
 
 def build_default_slots() -> SlotRegistry:
-    """构造应用默认槽位。宿主/插件在此之上 register 候选。"""
-    from .main_loop import HeadlessMainLoop
+    """构造应用默认槽位：只有宿主自己的那两个（host-only）。
+
+    ``main_loop`` **不在这里**：它是选项注册表的 key
+    （:mod:`albuswall.core.options`），因为插件可以提供候选、而谁被选中由配置
+    决定，不是「谁最后注册」。
+    """
     from .plugins import PluginManager
 
     registry = SlotRegistry()
@@ -216,17 +231,6 @@ def build_default_slots() -> SlotRegistry:
         ),
         select_hook="select_plugins",
         host_only=True,
-    ))
-
-    # ---- main_loop: 允许插件提供，resolve 在 select_loop phase ----
-    registry.define(Slot(
-        "main_loop",
-        default=SlotCandidate(
-            "headless", factory=lambda _c: HeadlessMainLoop(),
-            priority=-1000, source="core",
-        ),
-        select_hook="select_loop",  # 槽位名与 hook 名解耦
-        host_only=False,
     ))
 
     return registry

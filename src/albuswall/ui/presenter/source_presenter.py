@@ -57,7 +57,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, Final
 
 from PySide6.QtCore import QModelIndex, QPoint, Signal
@@ -65,6 +64,7 @@ from PySide6.QtWidgets import QMenu
 
 from albuswall.dto.source.command import form_from_source
 from albuswall.dto.source.query import MANUAL_SOURCE_ID
+from albuswall.log import getLogger
 from albuswall.ui.model import SourceCardModel
 
 from .base import Presenter, register_presenter
@@ -88,7 +88,9 @@ if TYPE_CHECKING:
 
 __all__ = ["SourcePresenter"]
 
-logger = logging.getLogger(__package__)
+# ``albuswall.log.getLogger``：带上带类型的 ``trace()``，不依赖
+# 「别人先补过丁」这种 import 顺序。
+logger = getLogger(__package__)
 
 #: 新建草稿行的哨兵 id（不落库；提交后才变成真实 id）。
 DRAFT_SOURCE_ID: Final[int] = -1

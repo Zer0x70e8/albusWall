@@ -1,10 +1,12 @@
-# test_source_rules: 源命令的 ``--import-rules`` / ``import.reload-rules``。
+# test_source_rules: 源命令的 ``--import_rules`` / ``import.reload-rules``。
 
 """两条口径，分开钉：
 
-* **入参**：``--import-rules``（内联 JSON）与 ``--import-rules-file``（文件）
-  都收；"两个都给"与"坏 JSON"必须报 ``BadRequest``（CLI 的错用出口），
-  绝不静默丢规则；PATCH 语义是"给了才写，``[]`` = 清空"。
+* **入参**：``--import_rules``（内联 JSON）与 ``--import_rules_file``（文件）
+  都收；内联 JSON **两种形态**都收（文本 = 直接调 handler / IPC 给的，
+  已解析的对象 = 命令行给的，见 ``cli/argv.py`` 的 ``ast.literal_eval``）；
+  "两个都给"与"坏 JSON"必须报 ``BadRequest``（CLI 的错用出口），绝不静默丢
+  规则；PATCH 语义是"给了才写，``[]`` = 清空"。
 * **生效**：规则只在导入 worker 启动时读一次，所以命令行改完要能显式
   ``import.reload-rules`` 让快照重读（装配层另把 ``source_changed`` 接到
   同一个方法上）。
@@ -116,6 +118,47 @@ def test_create_accepts_inline_rules_json():
 
     assert result == {"id": 42}
     assert service.created[0].import_rules == RULES
+
+
+def test_inline_rules_are_also_accepted_already_parsed():
+    """命令行给的是**对象**：``'[{"tags": ["x"]}]'`` 过完 ``ast.literal_eval``
+    到 handler 手里已经是 list（``cli/argv.py``）。按文本校验的老实现在这里
+    只会得到 "expected JSON text, got list" —— 内联 JSON 与 ``[]`` 都用不了。
+    """
+    service = _SourceService()
+    registry = _registry(
+        source_service=service,
+        source_state_service=object(),
+        source_runtime=object(),
+        source_trash_service=object(),
+        availability_service=None,
+    )
+
+    _call(
+        registry, "source.create",
+        title="Walls", source_path="/media/walls",
+        import_rules=json.loads(json.dumps(RULES)),
+    )
+
+    assert service.created[0].import_rules == RULES
+
+
+@pytest.mark.parametrize("cleared", ["[]", []])
+def test_clearing_the_rules_works_in_both_forms(cleared):
+    """``--import_rules '[]'`` 从命令行来的时候是 ``[]``（不是文本）。"""
+    service = _SourceService()
+
+    _update(service, import_rules=cleared)
+
+    assert service.updated[0][1].import_rules == []
+
+
+def test_a_parsed_dict_is_still_rejected_as_not_an_array():
+    """对象形态的"不是数组"同样要报 BadRequest，而不是悄悄写进去。"""
+    with pytest.raises(BadRequest) as excinfo:
+        _update(_SourceService(), import_rules={"a": 1})
+
+    assert "must be a list" in str(excinfo.value)
 
 
 def test_create_accepts_a_rules_file(tmp_path):

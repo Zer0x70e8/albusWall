@@ -11,6 +11,14 @@
 
 ``lazy_provider`` 的契约很窄：``provider(identifier) -> QPixmap | None``。
 返回 ``None`` 表示「还没好」，之后由调用方回填；不要在 provider 里阻塞。
+
+标识 → 行号走**索引**，不是线性扫描
+-----------------------------------
+导航条放的是**整个相册**的顺序（大相册上万格），而 ``row_of`` 会被每个
+「缩略图加载完 / 生成完」的回调调到。线性扫描在那种规模下是 O(n²)：打开一次
+详情页要几秒，而且这期间主线程一直被占着（看起来就是"无响应"）。所以模型自己
+维护一张 ``标识 → 行号`` 的字典：查询 O(1)，结构性改动（整体装载 / 增删行 /
+换条目）后重建一次。
 """
 
 from __future__ import annotations
@@ -79,6 +87,9 @@ class NavigationModel(EntryListModel[NavigationEntry]):
         self._lazy_provider = lazy_provider
         #: 已向 provider 问过的行，避免每帧重复请求
         self._asked: set[int] = set()
+        #: 标识 → 行号（``row_of`` 用的索引；结构性改动后重建）
+        self._row_by_id: dict[str, int] = {}
+        self._rebuild_index()
 
     # ------------------------------------------------------------------ #
     # 数据：缩略图按需加载
@@ -113,6 +124,50 @@ class NavigationModel(EntryListModel[NavigationEntry]):
     # ------------------------------------------------------------------ #
     # 装载
     # ------------------------------------------------------------------ #
+    def set_entries(
+            self,
+            entries: Iterable[NavigationEntry],
+            *,
+            skip_if_equal: bool = True,
+    ) -> None:
+        """整体替换条目；索引与懒加载账本跟着失效（行号全变了）。"""
+        before = self._entries
+        super().set_entries(entries, skip_if_equal=skip_if_equal)
+        if self._entries is not before:
+            self._rebuild_index()
+
+    def clear(self) -> None:
+        super().clear()
+        self._rebuild_index()
+
+    def append(self, entry: NavigationEntry) -> int:
+        row = super().append(entry)
+        self._rebuild_index()
+        return row
+
+    def append_many(self, entries: Iterable[NavigationEntry]) -> int:
+        total = super().append_many(entries)
+        self._rebuild_index()
+        return total
+
+    def insert_entries(self, row: int, entries: Iterable[NavigationEntry]) -> bool:
+        changed = super().insert_entries(row, entries)
+        if changed:
+            self._rebuild_index()
+        return changed
+
+    def remove_rows(self, row: int, count: int = 1) -> bool:
+        changed = super().remove_rows(row, count)
+        if changed:
+            self._rebuild_index()
+        return changed
+
+    def update_entry(self, row: int, entry: NavigationEntry) -> bool:
+        changed = super().update_entry(row, entry)
+        if changed:
+            self._rebuild_index()
+        return changed
+
     def set_items(
             self,
             items: Iterable[tuple[str, QIcon | QPixmap | None]],
@@ -159,12 +214,12 @@ class NavigationModel(EntryListModel[NavigationEntry]):
         return entry.id if entry is not None else ""
 
     def row_of(self, nav_id: Any) -> int:
-        """返回标识对应的行号；找不到时返回 ``-1``。"""
+        """返回标识对应的行号（``O(1)``）；找不到时返回 ``-1``。
+
+        重复标识取**第一次出现**的行（与"一行一行找"的结果一致）。
+        """
         target = "" if nav_id is None else str(nav_id)
-        for row, entry in enumerate(self._entries):
-            if entry.id == target:
-                return row
-        return -1
+        return self._row_by_id.get(target, -1)
 
     def index_of(self, nav_id: Any) -> QModelIndex:
         row = self.row_of(nav_id)
@@ -199,6 +254,18 @@ class NavigationModel(EntryListModel[NavigationEntry]):
     # ------------------------------------------------------------------ #
     # 内部
     # ------------------------------------------------------------------ #
+    def _rebuild_index(self) -> None:
+        """重建「标识 → 行号」索引，并把懒加载账本清空。
+
+        清空账本是因为**行号跟着条目一起变了**：旧账本里"第 7 行问过了"记的
+        是换表前那第 7 行；不清的话，换表后的第 7 行会被一直跳过（永远空白）。
+        """
+        index: dict[str, int] = {}
+        for row, entry in enumerate(self._entries):
+            index.setdefault(str(getattr(entry, "id", "")), row)
+        self._row_by_id = index
+        self._asked.clear()
+
     def _to_pixmap(self, icon: QIcon | QPixmap | None) -> QPixmap | None:
         if isinstance(icon, QPixmap):
             return None if icon.isNull() else icon

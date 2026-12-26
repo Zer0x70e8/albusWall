@@ -56,9 +56,10 @@ from albuswall.infrastructure.ipc import (
 )
 from albuswall.log import getLogger
 
+from . import commands as modules
+from . import progress
 from .command import CommandRegistry, Dispatcher
 from .command import exceptions as command_errors
-from . import commands as modules
 from .dispatch_errors import translate_service_error
 from .errors import BadRequest, CliCommandError, UnknownCommand
 
@@ -274,11 +275,25 @@ class CliService:
 
     # ---- handler 入口 ----
 
-    def __call__(self, req: dict[str, Any]) -> Any:
-        """IPC 层的 handler：异常在这里翻译，别让它们裸奔到连接线程。"""
-        self._log.debug("IPC request: %r", req)
+    def __call__(self, req: dict[str, Any], emit: Any = None) -> Any:
+        """IPC 层的 handler：异常在这里翻译，别让它们裸奔到连接线程。
+
+        ``emit`` 是端点服务给的**进度出口**（``emit(payload)`` → 一帧中间帧），
+        只在客户端要求了 ``stream`` 时才不为 ``None``（见
+        ``infrastructure/ipc/_service``）。它被装进 :mod:`albuswall.cli.progress`
+        的上下文，命令 / 服务层从那里取 —— handler 签名因此一个都没变。
+        """
+        # 别把整个 ``req`` 打成一行 ``%r``（params 里可能有长文本 / 令牌）：
+        # 只报方法 + 参数键名，够定位「哪条命令」。
+        params = req.get("params") if isinstance(req, dict) else None
+        self._log.debug(
+            "IPC request: method=%s params_keys=%s",
+            req.get("method") if isinstance(req, dict) else "-",
+            sorted(params) if isinstance(params, dict) else type(params).__name__,
+        )
         try:
-            return self._dispatch(req)
+            with progress.use(progress.Reporter(emit)):
+                return self._dispatch(req)
         except IpcRemoteError:
             raise
         except AppError as e:
@@ -289,7 +304,12 @@ class CliService:
                 exit_code=getattr(e, "exit_code", None),
             ) from e
         except Exception as e:  # noqa: BLE001  一条请求不该掀掉服务
-            self._log.exception("cli service crashed")
+            # 回溯里没有方法名 —— 而「哪条命令把服务打崩了」正是这里最该答的问题。
+            self._log.exception(
+                "cli service crashed: method=%s params_keys=%s",
+                req.get("method") if isinstance(req, dict) else "-",
+                sorted(req.get("params") or {}) if isinstance(req, dict) else "-",
+            )
             raise IpcRemoteError(
                 f"{type(e).__name__}: {e}", code="internal_error",
             ) from e

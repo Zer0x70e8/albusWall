@@ -111,6 +111,11 @@ class IngestSource:
     #: 读路径解析失败降级为 ``[]``（脏数据不阻塞源读取）。
     #: 空列表 = 该源在导入期不做任何处理（默认值，与 schema DEFAULT 一致）。
     import_rules: List[Dict[str, Any]] = field(default_factory=list)
+    #: 去重规则（存储形态：JSON 数组 → ``list[dict]``）。与 ``import_rules``
+    #: 同一套条件组，动作为「是否参与去重 + 重复 / 保留各打哪些标签」。
+    #: 语义实现只有一个地方：``service/dedupe/rules.py``。空列表 = 该源用默认
+    #: 口径去重（不排除任何资产，标签用 ``__system__/duplicate`` / ``keep``）。
+    dedupe_rules: List[Dict[str, Any]] = field(default_factory=list)
     subfolder_recursion: bool = False
     subfolder_recursion_depth: Optional[int] = None
     trigger_config: Optional[Dict[str, Any]] = None
@@ -161,6 +166,7 @@ class IngestSource:
             ),
             file_types=json_loads_list(row_get(row, "file_types")),
             import_rules=json_loads_dicts(row_get(row, "import_rules")),
+            dedupe_rules=json_loads_dicts(row_get(row, "dedupe_rules")),
             tags=json_loads_list(row_get(row, "tags")),
             subfolder_recursion=bool(row_get(row, "subfolder_recursion", 0)),
             subfolder_recursion_depth=row_get(row, "subfolder_recursion_depth"),

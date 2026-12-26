@@ -29,11 +29,11 @@ UI 状态同步
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Signal
 
+from albuswall.log import getLogger
 from albuswall.service.asset import AssetTagError
 from albuswall.service.tag import TagError
 from albuswall.ui.model import TagChipModel, TagTreeModel
@@ -49,7 +49,9 @@ if TYPE_CHECKING:
 
 __all__ = ["TagBarPresenter"]
 
-logger = logging.getLogger(__package__)
+# ``albuswall.log.getLogger``：带上带类型的 ``trace()``，不依赖
+# 「别人先补过丁」这种 import 顺序。
+logger = getLogger(__package__)
 
 
 class TagBarPresenter(Presenter):

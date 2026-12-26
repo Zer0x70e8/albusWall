@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- 淡灰色圆形背景（与 album_button / more_button 同一套观感） -->
+  <circle cx="12" cy="12" r="12" fill="#888" fill-opacity="0.2" />
+
+  <!-- 回收站：盖 + 提手 + 桶身 + 两道竖筋 -->
+  <g fill="none" stroke="#e0e0e0" stroke-width="1.6"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6.4 7.4h11.2" />
+    <path d="M10.1 7.4V6.1a1.2 1.2 0 0 1 1.2-1.2h1.4a1.2 1.2 0 0 1 1.2 1.2v1.3" />
+    <path d="M7.6 7.4l.9 10a1.7 1.7 0 0 0 1.7 1.6h3.6a1.7 1.7 0 0 0 1.7-1.6l.9-10" />
+    <path d="M10.6 10.4v5.6" />
+    <path d="M13.4 10.4v5.6" />
+  </g>
+</svg>

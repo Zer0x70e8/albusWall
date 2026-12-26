@@ -75,6 +75,39 @@ def _convert_gps(val: Any) -> Any:
 
 
 # ---------- 图片解析 ----------
+#: Exif 子 IFD 的 tag id。IFD0 里只有一个指针（``ExifOffset``），
+#: ``DateTimeOriginal(36867)`` / ``DateTimeDigitized(36868)`` 以及曝光 / 光圈 /
+#: ISO / 镜头这些**真正的拍摄信息**都住在这个子 IFD 里 —— 只遍历 IFD0 的话
+#: 一张照片的拍摄时间永远读不出来（见 ``_TAKEN_AT_TAGS``）。
+_EXIF_SUB_IFD = 0x8769
+#: 子 IFD 里优先填进 meta 的"关键"字段：同名的先到先得（IFD0 的 ``DateTime``
+#: 与子 IFD 的 ``DateTimeOriginal`` 不冲突，但别的重复键不该被子 IFD 覆盖）。
+_SUB_IFD_TAGS = frozenset({
+    "DateTimeOriginal", "DateTimeDigitized", "ExposureTime", "FNumber",
+    "ISOSpeedRatings", "PhotographicSensitivity", "FocalLength",
+    "LensModel", "LensMake", "WhiteBalance", "ExposureProgram",
+    "MeteringMode", "Flash", "ExposureBiasValue", "SceneCaptureType",
+    "UserComment", "SubsecTimeOriginal",
+})
+
+
+def _read_exif_sub_ifd(exif: Any) -> Dict[str, Any]:
+    """Exif 子 IFD（``0x8769``）→ ``{tag 名: 值}``；读不到就空 dict。
+
+    边界函数：Pillow 的 ``get_ifd`` 在坏 Exif 上会抛（结构越界 / 类型不对），
+    这里一律降级成"没有子 IFD"，不让一个像素文件拖垮整条导入。
+    """
+    try:
+        raw = exif.get_ifd(_EXIF_SUB_IFD) or {}
+    except Exception:  # noqa: BLE001 - 坏 Exif 是常态，不是异常路径
+        return {}
+    out: Dict[str, Any] = {}
+    for tid, val in raw.items():
+        name = ExifTags.TAGS.get(tid, str(tid))
+        out[name] = _safe_value(val)
+    return out
+
+
 def parse_image_exif(path: Path) -> Dict[str, Any]:
     if not HAS_PILLOW:
         raise RuntimeError("Pillow 未安装，无法解析图片。请执行: pip install Pillow")
@@ -99,6 +132,14 @@ def parse_image_exif(path: Path) -> Dict[str, Any]:
                     meta["GPS"] = gps
                 else:
                     meta[tag] = _safe_value(val)
+            # 子 IFD：拍摄时间那一类字段只在这里。键已在 IFD0 出现时不覆盖
+            # （IFD0 是主信息，子 IFD 是补充）；只把我们要的那一组填进来，
+            # 免得把 ``ExifOffset`` / ``InteropOffset`` 这类指针与内部尺寸
+            # （ExifImageWidth/Height，和真宽高可能不一致）灌进 meta。
+            sub = _read_exif_sub_ifd(exif)
+            for tag in _SUB_IFD_TAGS:
+                if tag in sub and tag not in meta:
+                    meta[tag] = sub[tag]
     return meta
 
 

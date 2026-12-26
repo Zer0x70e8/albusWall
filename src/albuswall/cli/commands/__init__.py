@@ -50,7 +50,9 @@ from . import (
     album,
     asset,
     config,
+    dedupe,
     import_,
+    job,
     keymap,
     source,
     tag,
@@ -68,12 +70,14 @@ MODULES: tuple[HandlerModule, ...] = (
     # ---- 业务域：一个域一个 ``<域>`` 命名空间入口 + 若干叶子命令 ----
     source,      # 导入源（五层）+ 源回收站：最底层，别的域引用它的实体
     import_,     # 手动唤醒导入 worker（正常链路是扫描完成信号自动驱动）
+    dedupe,      # 同源去重（正常链路是导入完成信号自动驱动）
     asset,       # 资产写命令（收藏 / 回收站 / 相册成员 / 标签绑定）
     album,       # 相簿生命周期（主语是「一个相簿」）
     tag,         # 标签树 + 别名（``tag.alias.*``）
     trash,       # **资产级**回收站（保留期清理 / 清空 / 恢复）
     thumbnail,   # 按需生成 + 维护（统计 / 路径 / 手动催 / 清孤儿）
-    task,        # 后台任务查询
+    task,        # 后台任务查询（TaskService 自身的水位）
+    job,         # 后台作业：提交完走人，回头查状态（async 入口的另一半）
     config,      # 软件设置（``config.ini`` 读写；没有 configue 门面时不登记）
     # 只读内省（keymap / ui 的依赖由 UI 启动流程写入容器，命令体内懒取）
     keymap,

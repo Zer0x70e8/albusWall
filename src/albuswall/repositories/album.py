@@ -113,9 +113,10 @@ class AlbumRepository(BaseRepository):
         if patch.description is not UNSET:
             set_parts.append("description = ?")
             params.append(str(patch.description or ""))
-        if patch.album_type is not UNSET:
+        album_type = patch.derived_album_type
+        if album_type is not None:
             set_parts.append("album_type = ?")
-            params.append(_int_param(patch.album_type))
+            params.append(_int_param(album_type))
         if patch.sort_order is not UNSET:
             set_parts.append("sort_order = ?")
             params.append(_int_param(patch.sort_order))

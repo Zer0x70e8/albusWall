@@ -3,17 +3,20 @@
 
 from __future__ import annotations
 
+import logging
 from enum import Enum
 
-from ._endpoints import get_endpoint, get_authkey
+from ._client import IpcClient
+from ._endpoints import get_authkey, get_endpoint
 from ._errors import (
+    IpcError,
+    IpcProtocolError,
+    IpcRemoteError,
     IpcTimeout,
     IpcUnavailable,
-    IpcRemoteError,
-    IpcProtocolError,
-    IpcError,
 )
-from ._client import IpcClient
+
+_logger = logging.getLogger(__name__)
 
 
 def probe_instance(endpoint: str | None = None,
@@ -30,15 +33,30 @@ def probe_instance(endpoint: str | None = None,
     endpoint = endpoint or get_endpoint()
     authkey = authkey if authkey is not None else get_authkey(create=False)
     if authkey is None:
+        # 没有 authkey = 这个用户从没起过实例（端点/密钥都还没生成）。
+        _logger.debug("probe %s: no authkey yet; treating as no instance", endpoint)
         return None
     try:
         with IpcClient(endpoint, authkey, timeout=timeout) as c:
             return c.ping(timeout=timeout)
     except IpcTimeout:
+        # 端点在手但不答：保守判为**有**实例，日志里必须留痕 —— 否则用户看到的是
+        # 「第二个实例起来了」或「莫名其妙退出」，没人知道是卡住了。
+        _logger.warning(
+            "probe %s: endpoint is held but does not answer within %.1fs; "
+            "treating it as a stalled instance (refusing a second one)",
+            endpoint, timeout,
+        )
         return {"pid": None, "stalled": True, "endpoint": endpoint}
-    except (IpcUnavailable, IpcRemoteError, IpcProtocolError):
+    except (IpcUnavailable, IpcRemoteError, IpcProtocolError) as exc:
+        # 「没有实例」和「探不动」在结论上一样，但原因必须留在日志里：单实例保护
+        # 就架在这一句上，静默 return None 等于把保护失效的原因全丢掉。
+        _logger.debug("probe %s: %s: %s; treating as no instance",
+                      endpoint, type(exc).__name__, exc)
         return None
-    except IpcError:
+    except IpcError as exc:
+        _logger.debug("probe %s: IPC error %s: %s; treating as no instance",
+                      endpoint, type(exc).__name__, exc)
         return None
 
 

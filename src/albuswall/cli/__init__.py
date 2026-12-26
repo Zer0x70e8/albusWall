@@ -9,7 +9,7 @@ bind，``python -m albuswall.infrastructure.ipc`` 能探到实例、``call`` 能
   :func:`bootstrap.registry_cli`（端点管理器 ``IpcManager`` 与请求处理服务
   ``_service.CliService`` 进容器），在 ``start`` 期登记 ``on_loop`` 钩子
   （:func:`bootstrap.mount_cli`：装配命令注册表 + 挂 handler）。
-  ``main._boot`` 不碰命令面，只 import ``cli.conf`` 的 ``[cli]`` 段声明；
+  ``entry.main._boot`` 不碰命令面，只 import ``cli.conf`` 的 ``[cli]`` 段声明；
 * ``cli.conf``                   —— ``[cli] enabled`` 的声明（必须早于
   ``setup_config`` 的 load）；``[ipc] enabled`` 由 ``infrastructure.ipc`` 声明，
   为假时本包拒绝启动；
@@ -47,26 +47,22 @@ bind，``python -m albuswall.infrastructure.ipc`` 能探到实例、``call`` 能
 
 bootstrap 的名字按需导入（``from albuswall.cli import registry_cli`` 一样
 可用），import 本包不会拉起 IPC 管理器。
+
+``__getattr__`` 就是那条「按需」的边：本包只留一份名字表（``__all__``），
+类型检查那一侧用 ``TYPE_CHECKING`` 把**真签名** import 进来（不是手抄一份
+stub —— 抄的那份一定会与实现走散），运行期一个字节都不 import。
 """
 
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:                       # static view only; never executed
-    from albuswall.core import Container
-
     from ._service import CliService
-
-
-    def registry_cli(
-            container: Container,
-            *,
-            endpoint: str | None = None,
-            authkey: bytes | None = None,
-            meta: dict | None = None,
-            slow_call_seconds: float = 0.2,
-            enabled: bool | None = None,
-            ipc: bool | None = None,
-    ) -> CliService | None: ...
+    from .bootstrap import (
+        CLI_MANAGER_KEY,
+        CLI_SERVICE_KEY,
+        mount_cli,
+        registry_cli,
+    )
 
 __all__ = [
     "CLI_MANAGER_KEY",
@@ -76,15 +72,21 @@ __all__ = [
     "registry_cli",
 ]
 
+#: ``__all__`` 里哪些名字住在 ``bootstrap``、哪些住在 ``_service``。
+_LAZY_SOURCES: dict[str, str] = {
+    "CLI_MANAGER_KEY": ".bootstrap",
+    "CLI_SERVICE_KEY": ".bootstrap",
+    "mount_cli": ".bootstrap",
+    "registry_cli": ".bootstrap",
+    "CliService": "._service",
+}
 
-def __getattr__(name: str):
-    if name in ("registry_cli", "mount_cli", "CLI_MANAGER_KEY", "CLI_SERVICE_KEY"):
-        from . import bootstrap
 
-        return getattr(bootstrap, name)
-    if name == "CliService":
-        from ._service import CliService
+def __getattr__(name: str) -> object:
+    """按需取 ``bootstrap`` / ``_service`` 的名字（import 本包不拉起装配）。"""
+    module_name = _LAZY_SOURCES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
 
-        return CliService
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
+    return getattr(import_module(module_name, __name__), name)

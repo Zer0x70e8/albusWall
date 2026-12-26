@@ -7,12 +7,14 @@ import logging
 from typing import Self, Callable, Any
 
 from albuswall.utils.hooks import run_hooks
+from albuswall.utils.options import UNSET
 
 from .builtin_hooks import register_builtin_hooks
 from .container import Container
 from .excepthook import install_excepthook
 from .exit_codes import ExitCode
 from .main_loop import MainLoop
+from .options import MAIN_LOOP_KEY, build_default_options
 from .plugins import PluginManager
 from .registry import hooks_map, register
 from .slot import SlotNotResolvedError, build_default_slots
@@ -50,9 +52,67 @@ class CoreApplication:
         self._is_finally = False
         self.container = Container()
         self.container.set("app", self)  # 让 PluginManager 能从容器取
+        # 两条「可替换」通道，职责不同：
+        #   * ``slots``   —— 宿主的 host-only 槽位（config / plugins），插件碰不到；
+        #   * ``options`` —— 插件**提供选项**、配置**选一个**的可替换项（main_loop）。
         self.slots = build_default_slots()
+        self.options = build_default_options()
         if main_loop is not None:
-            self.slots.get("main_loop").set_explicit(main_loop)
+            self.options.set_explicit(MAIN_LOOP_KEY, main_loop)
+
+    # ---------------- 选项 API ----------------
+    def provide_option(
+            self,
+            key: str,
+            name: str,
+            factory: Any = UNSET,
+            *,
+            source: str = "host",
+    ) -> Any:
+        """登记一个候选选项（``key`` 对应容器里那一项）。
+
+        插件走这里提供自己的实现，**不碰容器**：容器里那一项由
+        :meth:`resolve_option` 按配置选好之后写入，谁是赢家由配置决定、由
+        ``source`` 记得清清楚楚。
+
+        **省略 ``factory`` 时返回装饰器**（与 ``Container.register`` 同形），
+        也就是插件里最常见的那种写法：
+
+        .. code-block:: python
+
+            @container.require("app").option("main_loop", "builtin",
+                                             source="plugin:builtin_ui")
+            def make_loop(c: Container) -> Any:
+                ...
+
+        装饰器把工厂原样返回，所以工厂可以有名字、有 docstring —— 日志与
+        ``str(app.options)`` 里看到的就是它。
+        """
+        if factory is UNSET:
+            def decorator(fn: Callable[[Container], Any]) -> Any:
+                self.options.register(key, name, fn, source=source)
+                return fn
+
+            return decorator
+        self.options.register(key, name, factory, source=source)
+        return None
+
+    #: 装饰器形态的别名：``@app.option("main_loop", "builtin")``。
+    option = provide_option
+
+    def set_option(self, key: str, value: Any) -> None:
+        """显式指定某一项的值：跳过配置选择，直接定死。"""
+        self.options.set_explicit(key, value)
+
+    def resolve_option(self, key: str) -> Any:
+        """按配置选一个选项构造出来，并**写进容器里那个键**。
+
+        宿主是唯一碰容器的一方：插件登记选项、配置决定选谁，这一句把选中的
+        东西放到 ``container[key]`` 上（可选一次，重复调用不会重新构造）。
+        """
+        value = self.options.resolve(key, self.container)
+        self.container.set(key, value)
+        return value
 
     # ---------------- 槽位 API ----------------
     def provide_slot(
@@ -68,9 +128,26 @@ class CoreApplication:
             name, factory, priority=priority, source=source)
 
     def set_slot(self, slot_name: str, value: Any) -> None:
+        """显式指定槽位 / 可替换项的值。
+
+        主循环已从槽位改成**选项注册表**的 key（见 :mod:`albuswall.core.options`），
+        这里因此先看名字是不是一个选项 key：是就转发到显式覆盖。形状不变，所以
+        ``app.set_slot("main_loop", loop)`` 这类既有调用点一处都不用改。
+        """
+        if self.options.is_defined(slot_name):
+            self.options.set_explicit(slot_name, value)
+            return
         self.slots.get(slot_name).set_explicit(value)
 
     def resolve_slot(self, slot_name: str) -> Any:
+        """解析槽位；名字若是一个选项 key，转发到 :meth:`resolve_option`。
+
+        与 :meth:`set_slot` 对称：主循环这个可替换项换了实现所在的层，但
+        ``resolve_slot("main_loop")`` 这个写法仍然认它，转发过去就是按配置选
+        并把结果写进容器（它本来做的那件事）。
+        """
+        if self.options.is_defined(slot_name):
+            return self.resolve_option(slot_name)
         slot = self.slots.get(slot_name)
         if slot.resolved is not None:
             return slot.resolved
@@ -100,16 +177,15 @@ class CoreApplication:
             run_hooks(hooks_map["boot"])
             run_hooks(hooks_map["init"])
 
-            self.resolve_slot("main_loop")  # 插件此时可提供候选
+            self.resolve_option(MAIN_LOOP_KEY)  # 按 [plugin] main_loop 选一个
 
             if not plugins.started:
                 plugins.start_all()
             run_hooks(hooks_map["loop"], args=(self,))
 
-            loop_slot = self.slots.get("main_loop")
-            loop = loop_slot.resolved
+            loop = self.options.resolved(MAIN_LOOP_KEY)
             assert loop is not None
-            loop_slot.mark_started()
+            self.options.mark_started(MAIN_LOOP_KEY)
             return _to_exit_code(loop.run())
         finally:
             self.finally_()
@@ -195,18 +271,17 @@ class Application:
     def resolve_slot(cls, slot_name):
         return cls._instance.resolve_slot(slot_name)
 
-    # 兼容糖（保留旧调用点）
     @classmethod
-    def set_main_loop(cls, loop):
-        cls.set_slot("main_loop", loop)
+    def provide_option(cls, key, name, factory, *, source="host"):
+        cls._instance.provide_option(key, name, factory, source=source)
 
     @classmethod
-    def provide_main_loop(cls, name, factory, *, priority=0):
-        cls.provide_slot("main_loop", name, factory, priority=priority)
+    def set_option(cls, key, value):
+        cls._instance.set_option(key, value)
 
     @classmethod
-    def resolve_main_loop(cls):
-        return cls.resolve_slot("main_loop")
+    def resolve_option(cls, key):
+        return cls._instance.resolve_option(key)
 
     @classmethod
     def on_select_config(cls, hook):
@@ -215,10 +290,6 @@ class Application:
     @classmethod
     def on_select_plugins(cls, hook):
         register("select_plugins", hook)
-
-    @classmethod
-    def on_select_loop(cls, hook):
-        register("select_loop", hook)
 
     @classmethod
     def plugins(cls) -> PluginManager:

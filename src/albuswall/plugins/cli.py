@@ -1,7 +1,7 @@
 #
 """cli —— 命令面插件：端点 + ``CliService`` + 业务命令注册表。
 
-为什么是插件而不是 ``main._boot``
+为什么是插件而不是 ``entry.main._boot``
 ================================
 
 命令面是**可换 / 可关**的一块：它 owns IPC 端点、请求分派与 85 条业务命令。
@@ -42,8 +42,7 @@ init 之后、loop 之前）     ``on_loop`` 钩子：装配命令注册表 → 
 
 from __future__ import annotations
 
-from albuswall.core import Application, Container
-from albuswall.core.plugins import plugin
+from albuswall.core.plugins import PluginContext, plugin
 from albuswall.log import getLogger
 
 _logger = getLogger(__name__)
@@ -54,18 +53,28 @@ CLI_SERVICE_KEY = "cli_service"
 
 
 @plugin("cli", version="1.0.0")
-def cli(container: Container):
-    """装配命令面：``setup`` 期登记端点与服务，``start`` 期让业务面上线。"""
+def cli(ctx: PluginContext):
+    """装配命令面：``setup`` 期登记端点与服务，``start`` 期让业务面上线。
+
+    工厂收 :class:`~albuswall.core.plugins.PluginContext`（与 ``BasePlugin.setup``
+    同一个对象）；装配本体在 :mod:`albuswall.cli.bootstrap`，它收的是容器本体，
+    所以这里把 ``ctx.container`` 交出去。
+    """
     from albuswall.cli.bootstrap import mount_cli, registry_cli
 
+    container = ctx.container
     service = registry_cli(container)
     if service is None:
         # [ipc] / [cli] 的开关已经各自打过日志，这里不再重复。
         return None
 
+    def _mount() -> None:
+        mount_cli(container)
+
     def start() -> None:
-        # 长包一层：loop hook 的签名是 ``hook(app)``，我们只需要容器。
-        Application.on_loop(lambda _app: mount_cli(container))
+        # ``ctx.on("loop")`` 交的是**零参**回调（包成 ``hook(app)`` 由 ctx 负责），
+        # 所以这里不必自己接住 ``app``；登记的时机仍是 start（见模块 docstring）。
+        ctx.on("loop")(_mount)
 
     def stop() -> None:
         # 幂等：``registry_cli`` 也登记了 ``on_exit(service.shutdown)``，两条

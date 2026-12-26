@@ -1,10 +1,10 @@
-# startup: 主实例的「目录 / 配置文件」覆盖项，从一行命令里读出来。
+# argv: 主实例的「目录 / 配置文件 / 主循环」覆盖项，从一行命令里读出来。
 
-"""``--main`` 这一侧的三条启动开关：配置文件在哪、其余目录在哪。
+"""``--main`` 这一侧的启动开关：配置文件在哪、其余目录在哪、主循环用哪个。
 
 默认启动不读任何参数：配置目录是平台给的（``albuswall.configue.bootstrap``
 按 ``__about__`` 的身份算出来的 8 个目录），主配置文件名由 ``__about__`` 定死。
-本模块只回答一个问题——**这一次启动，调用方是否要求换掉这些位置**：
+本模块只回答一个问题——**这一次启动，调用方要求换掉什么**：
 
 =====================  =====================================================
 ``--config PATH``      主配置文件的位置。``PATH`` 是目录（存在且是目录，或以
@@ -16,19 +16,35 @@
 ``--path NAME=DIR``    覆盖任意一个平台目录（``config`` / ``data`` / ``cache`` /
                        ``state`` / ``log`` / ``runtime`` / ``temp`` /
                        ``preference``，即 ``[path]`` 段的 8 个名字），可重复。
+``--main-loop NAME``   主循环用哪个选项（``[plugin] main_loop`` 的命令行版）：
+                       ``builtin`` / ``web`` / ``headless`` / 任何插件登记的
+                       选项名。命令行**压过配置行**，所以不必为了换个界面去改
+                       ``config.ini``（见 :func:`albuswall.plugin.conf.
+                       configured_main_loop` 的优先级）。
 =====================  =====================================================
 
-三条都是**主实例**的开关，所以只在命令行里出现 ``--main`` / ``--headless`` 时才
-认（:data:`MAIN_FLAGS`）。理由不是懒：``--path`` 完全可能是某条客户端命令的
-kwargs（``albuswall source add --path <dir>``），不设这道门，客户端参数会被当成
-启动开关吃掉。``--main`` 已经写明「本进程是主实例」，此时才没有歧义。
+四条都是**主实例**的开关，所以只在命令行里出现 ``--main`` / ``--headless`` /
+``--main-loop`` 时才认（:data:`MAIN_FLAGS`）。理由不是懒：``--path`` 完全可能是
+某条客户端命令的 kwargs（``albuswall source add --path <dir>``），不设这道门，
+客户端参数会被当成启动开关吃掉。``--main`` 已经写明「本进程是主实例」，此时才
+没有歧义；``--main-loop`` 自己也在这张名单里 —— 它只在起主实例时有意义，写它就
+等于说「我要起主实例，而且主循环要这个」。
+
+``--main-loop`` 与位置无关
+==========================
+
+它不碰任何目录，也因此不校验位置：上面那三条管「配置在哪、库和缓存写到哪」，
+这条只管「主循环那个容器键选哪个候选」。宿主写进容器的容器键与配置行见
+:mod:`albuswall.plugin.conf`（``main_loop_choice``）；这里只负责**把词从命令行
+里读出来并摘掉**，词本身是不是一个已登记的选项名由选项注册表判定（点了一个没
+登记的选项名：记 WARNING 并回落到默认选项，不会让进程起不来）。
 
 位置在这里一次定死，之后不再动
 ==============================
 
 相对路径按 :func:`os.getcwd` 解析成**绝对**路径，目录也按同一规则展开（``~``
-在这里展开）。后面的装配（``main._boot`` → ``configue.bootstrap.registry_config``）
-因此拿到的是绝对位置：进程中途 ``chdir`` 不会把已经决定的位置改掉，写回也就落到
+在这里展开）。后面的装配（``entry.main._boot`` →
+``configue.bootstrap.registry_config``）因此拿到的是绝对位置：进程中途 ``chdir`` 不会把已经决定的位置改掉，写回也就落到
 读的那一份文件上。
 
 ``--config`` 的目录还会被当成配置目录（``[path] config``），于是它旁边的
@@ -52,6 +68,7 @@ __all__ = [
     "CONFIG_NAME_FLAG",
     "FLAGS",
     "MAIN_FLAGS",
+    "MAIN_LOOP_FLAG",
     "PATH_FLAG",
     "PATH_NAMES",
     "Startup",
@@ -70,15 +87,21 @@ CONFIG_NAME_FLAG: str = "--config-name"
 #: 单个平台目录的开关：``--path name=dir``，可重复。
 PATH_FLAG: str = "--path"
 
-#: 三条开关：本模块要摘掉的就是它们（连同各自的值）。
-FLAGS: frozenset[str] = frozenset(
-    {CONFIG_FLAG, CONFIG_NAME_FLAG, PATH_FLAG})
+#: 主循环选项名的开关（``[plugin] main_loop`` 的命令行版）：``--main-loop NAME``。
+MAIN_LOOP_FLAG: str = "--main-loop"
 
-#: 「本进程是主实例」的开关：只在它们出现时，上面三条才生效。
+#: 本模块要摘掉的开关（连同各自的值）。
+FLAGS: frozenset[str] = frozenset(
+    {CONFIG_FLAG, CONFIG_NAME_FLAG, PATH_FLAG, MAIN_LOOP_FLAG})
+
+#: 「本进程是主实例」的开关：只在它们出现时，上面那些才生效。
 #:
-#: 值照抄 ``entrypoint.MODE_MAIN`` / ``MODE_HEADLESS``（那边是入口决策的定义点，
-#: 这里不 import 它： ``entrypoint`` 会 import 本模块做 argv 摘除，反向 import 成环）。
-MAIN_FLAGS: frozenset[str] = frozenset({"--main", "--headless"})
+#: ``--main`` / ``--headless`` 照抄 ``entrypoint.MODE_MAIN`` / ``MODE_HEADLESS``
+#: （那边是入口决策的定义点，这里不 import 它： ``entrypoint`` 会 import 本模块
+#: 做 argv 摘除，反向 import 成环）。:data:`MAIN_LOOP_FLAG` 也在里面：它只在起
+#: 主实例时有意义，写它就等于说「我要起主实例 —— 而且主循环要这个」。
+MAIN_FLAGS: frozenset[str] = frozenset(
+    {"--main", "--headless", MAIN_LOOP_FLAG})
 
 #: 可以覆盖的目录名：与 ``[path]`` 段的 8 个键、``PATH_BUILDERS`` 的表一致。
 PATH_NAMES: tuple[str, ...] = (
@@ -103,23 +126,28 @@ class StartupError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Startup:
-    """一次主实例启动的位置决定，外加摘掉本模块开关后剩下的 argv。
+    """一次主实例启动的覆盖决定，外加摘掉本模块开关后剩下的 argv。
 
     :config_file: 主配置文件的绝对位置；``None`` → 没指定，按 ``<config 目录>/
         <__about__ 定的名字>`` 读。
     :paths: 被 ``--path`` 覆盖过的目录，``{名字: 绝对目录}``；没被覆盖的目录不在
         里面，装配层因此仍用平台默认。
-    :rest: 摘掉 ``--config`` / ``--config-name`` / ``--path``（连同各自的值）之后
-        的 argv —— 客户端那套解析看到的应该是命令，不是启动开关。
+    :main_loop: ``--main-loop`` 点名的主循环选项名；``None`` → 命令行没表态，
+        由主配置 ``[plugin] main_loop`` 决定（见 :mod:`albuswall.plugin.conf`）。
+    :rest: 摘掉 ``--config`` / ``--config-name`` / ``--path`` / ``--main-loop``
+        （连同各自的值）之后的 argv —— 客户端那套解析看到的应该是命令，不是启动
+        开关。
     """
 
     config_file: Path | None = None
     paths: Mapping[str, Path] = field(default_factory=dict)
+    main_loop: str | None = None
     rest: list[str] = field(default_factory=list)
 
     def __bool__(self) -> bool:
-        """是否有任何一条开关真的改变了位置（``rest`` 不算）。"""
-        return self.config_file is not None or bool(self.paths)
+        """是否有任何一条开关真的改了东西（``rest`` 不算）。"""
+        return (self.config_file is not None or bool(self.paths)
+                or self.main_loop is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -133,20 +161,22 @@ def parse(argv: list[str] | None = None) -> Startup:
         argv: 命令行参数（不含程序名）；``None`` → ``sys.argv[1:]``。
 
     Returns:
-        ``Startup``。命令行里没有 ``--main`` / ``--headless`` 时它是**惰性**的：
-        ``config_file`` / ``paths`` 为空、``rest`` 原样返回 —— 客户端命令的
-        ``--path`` 之类不能被当成启动开关。
+        ``Startup``。命令行里没有 ``--main`` / ``--headless`` / ``--main-loop``
+        时它是**惰性**的：``config_file`` / ``paths`` / ``main_loop`` 为空、
+        ``rest`` 原样返回 —— 客户端命令的 ``--path`` 之类不能被当成启动开关。
 
     Raises:
         StartupError: 开关缺值、``--path`` 不是 ``name=dir``、名字不在
-            :data:`PATH_NAMES` 里、目录为空、``--config`` 指的文件不存在。
+            :data:`PATH_NAMES` 里、目录为空、``--config`` 指的文件不存在、
+            ``--main-loop`` 给了一个空词。
     """
     tokens = list(sys.argv[1:] if argv is None else argv)
-    if not MAIN_FLAGS.intersection(tokens):
+    if not _main_flag_present(tokens):
         return Startup(rest=tokens)
 
     raw_config: str | None = None
     raw_name: str | None = None
+    raw_loop: str | None = None
     overrides: dict[str, Path] = {}
     rest: list[str] = []
 
@@ -164,6 +194,8 @@ def parse(argv: list[str] | None = None) -> Startup:
             raw_config = value
         elif name == CONFIG_NAME_FLAG:
             raw_name = value
+        elif name == MAIN_LOOP_FLAG:
+            raw_loop = _option_name(name, value)
         else:
             key, directory = _split_override(name, value)
             overrides[key] = directory
@@ -171,6 +203,7 @@ def parse(argv: list[str] | None = None) -> Startup:
     return Startup(
         config_file=_config_file(raw_config, raw_name, overrides),
         paths=overrides,
+        main_loop=raw_loop,
         rest=rest,
     )
 
@@ -200,6 +233,25 @@ def present(argv: list[str] | None = None) -> list[str]:
 # 内部
 # ---------------------------------------------------------------------------
 
+def _main_flag_present(tokens: list[str]) -> bool:
+    """argv 里有没有「本进程是主实例」的那几个开关（:data:`MAIN_FLAGS`）。
+
+    按**开关名**认，不是按整词比对：``--main-loop=web`` 是一个词，但它说的就是
+    ``--main-loop``。写成惰性门（而不是 ``MAIN_FLAGS.intersection(tokens)``）正是
+    为了这个内联写法。
+
+    注意不能用 :func:`_split`：它只认 :data:`FLAGS` 里的开关，而 ``--main`` /
+    ``--headless`` 只在 :data:`MAIN_FLAGS` 里（它们没有值，不参与摘除）。
+    """
+    for token in tokens:
+        if not token.startswith("--"):
+            continue
+        name = token[2:].split("=", 1)[0]
+        if f"--{name}" in MAIN_FLAGS:
+            return True
+    return False
+
+
 def _split(token: str) -> tuple[str | None, str | None]:
     """一个词 → ``(本模块的开关名, 内联值)``；不是本模块的开关就 ``(None, None)``。"""
     body = token[2:] if token.startswith("--") else None
@@ -226,9 +278,25 @@ def _take(
     if i + 1 >= len(tokens):
         raise StartupError(f"{name} needs a value")
     value = tokens[i + 1]
-    if value in FLAGS:
+    # 下一个词是任何一条本族的开关（含 ``--main`` / ``--headless``）都算缺值：
+    # ``--main-loop --headless`` 不是在说「主循环叫 --headless」。
+    if value in FLAGS or value in MAIN_FLAGS:
         raise StartupError(f"{name} needs a value, got {value}")
     return value, i + 2
+
+
+def _option_name(name: str, value: str) -> str:
+    """``--main-loop`` 的值 → 选项名（去掉首尾空白，空词是用法错误）。
+
+    这里**不**校验名字是不是一个已登记的选项：选项注册表在插件装配之后才有
+    内容（``builtin`` / ``web`` / 插件自己的候选都是那时候登记的），而这一步发生
+    在入口判定里。点了一个没人登记的选项名由注册表处理 —— 记一条 WARNING 并
+    回落到默认选项，不让进程起不来。
+    """
+    text = value.strip()
+    if not text:
+        raise StartupError(f"{name} needs a non-empty option name")
+    return text
 
 
 def _split_override(name: str, value: str) -> tuple[str, Path]:

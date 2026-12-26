@@ -18,6 +18,7 @@ from .command import (
     IngestSourceCreate,
     IngestSourceForm,
     IngestSourceUpdate,
+    dedupe_rules_from_text,
     form_from_source,
     import_rules_from_text,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "MANUAL_SOURCE_ID",
     "SourcePurgeReport",
     "SourceScanFinished",
+    "dedupe_rules_from_text",
     "form_from_source",
     "import_rules_from_text",
 ]

@@ -18,7 +18,7 @@
    :meth:`ConfigSettingsService.reset` / :meth:`ConfigSettingsService.delete` 走
    ``registry.delete_value``（"恢复默认"就是"删掉这一行"：没有配置就取声明的
    默认），它们都只把行标脏，**不碰磁盘**。落盘只有两个时机——显式的 :meth:`ConfigSettingsService.flush`，
-   或主进程退出时的 ``app.on_exit(facade.flush)``（``main._boot`` 里已挂）。
+   或主进程退出时的 ``app.on_exit(facade.flush)``（``entry.main._boot`` 里已挂）。
    :meth:`ConfigSettingsService.status` 因此是「还有没有没落盘的改动」的唯一出口，
    也是 CLI 里"落盘情况查询"命令的实现。**唯一的例外**是那几个「改了就该立刻
    生效」的键（见 :data:`_IMMEDIATE_SETTINGS`，目前只有 ``log.level``）：它们

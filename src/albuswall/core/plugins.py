@@ -10,9 +10,9 @@
                   ``_pending``；发现层只负责 import（副作用即注册）
 管理              :class:`PluginManager`（**实例级**）收集插件、拓扑排序、
                   跑三阶段 ``setup`` / ``start`` / ``stop``
-上下文            :class:`PluginContext` 是插件唯一需要的 API：记录
-                  ``provide`` / ``on`` / ``provide_format`` 的产物，
-                  供 setup 失败时回滚
+上下文            :class:`PluginContext` 是插件唯一需要的 API（``@plugin`` 工厂
+                  也收到它）：记录 ``provide`` / ``set`` / ``on`` /
+                  ``provide_format`` 的产物，供 setup 失败时回滚
 ===============  ==========================================================
 
 设计边界（刻意的选择，不是遗漏）：
@@ -24,10 +24,18 @@
   才记进回滚账本，直接调 ``register_format`` 等不记。
 * **不做 ServiceProxy**、**不做静态急切加载检测**：只在 ``setup_all`` 里量每
   个插件的 setup 耗时，超过 ``setup_slow_threshold_ms`` 打 warning。
-* **工厂签名统一**为 ``Callable[[Container], Any]``：永远收容器，不看
-  ``_wants_container`` 的形参判断。所以 ``@plugin`` 工厂的形参名无所谓。
-* **容器 last-wins**（后注册覆盖先注册）由 :class:`~albuswall1.core.container.
-  Container` 自己的语义决定，本模块不引入 ``override`` 之类的新参数。
+* **工厂签名统一**为 ``Callable[[PluginContext], Any]``：``@plugin`` 工厂收到的
+  是 :class:`PluginContext`（与 ``BasePlugin.setup(ctx)`` 同一个对象），不看
+  ``_wants_container`` 的形参判断，形参名也无所谓。容器照样拿得到
+  （``ctx.container``），只是**写**要走 ``ctx.set`` / ``ctx.provide`` 才记进回滚
+  账本。上一版的 ``Callable[[Container], Any]`` 同样接受（``builtin_web`` 仍是
+  那个签名），因为 ``ctx`` 在 ``get`` / ``require`` / ``set`` / ``register`` 上
+  与容器同形。
+* **要替换容器里某一项，走选项而不是改容器**：``ctx.provide_option`` 把候选
+  登记进选项注册表（来源自动记成 ``plugin:<名字>``），由宿主按配置选一个再写
+  进容器。容器自己的 last-wins 语义没变（后注册覆盖先注册），只是插件之间不
+  再靠它分胜负——配置才是裁判。插件若绕过这条路直接 ``container.register``，
+  仍然是「谁后 setup 谁赢」，而且回滚管不着。
 
 顶层 import 限制：不允许 import ``albuswall1.core.application``（运行期会成环）、
 ``albuswall1.log`` / ``albuswall1.configue``（会拉入 configue + core）。
@@ -45,10 +53,13 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Protocol,
+    TypeVar,
     cast,
     overload,
     runtime_checkable,
 )
+
+from albuswall.utils.options import UNSET
 
 from .container import Container
 from .registry import register, unregister
@@ -75,13 +86,46 @@ logger = logging.getLogger(__package__)
 #: 第三方插件在 ``pyproject.toml`` 里声明的 entry point 组名。
 ENTRY_POINT_GROUP = "albuswall1.plugins"
 
-#: ``@plugin`` 工厂：永远接收依赖容器。
-PluginFactory = Callable[[Container], Any]
+#: ``@plugin`` 工厂的签名约定。
+#:
+#: **新插件一律收 :class:`PluginContext`**（``def my_plugin(ctx: PluginContext)``）：
+#: 工厂收到的就是这个对象，与 ``BasePlugin.setup(ctx)`` 同一个，``ctx.set`` /
+#: ``ctx.provide`` / ``ctx.on`` 全部记在回滚账本上。
+#:
+#: 联合里的 ``Callable[[Container], Any]`` 是**过渡形态，不是长期契约**：它只为
+#: 「按容器写的老工厂」留门（``ctx`` 在 ``get`` / ``require`` / ``set`` /
+#: ``register`` 上与容器同形，所以那种工厂一个字节不改也能跑，只是它的写入不在
+#: 账本上、要它自己保证幂等）。仓内插件已经全部迁到 ``ctx``；第三方按容器写的
+#: 插件仍然能加载，但请改收 ``ctx``。
+PluginFactory = (
+        Callable[["PluginContext"], Any] | Callable[[Container], Any]
+)
 
 #: 插件 logger 的命名空间前缀：``albuswall1.plugins.<插件名>``。
 _PLUGIN_LOGGER_ROOT = (
     f"{(__package__ or 'albuswall1.core').rsplit('.', 1)[0]}.plugins"
 )
+
+
+def _plugin_source(name: str) -> str:
+    """本插件登记的东西的来源标识：``plugin:<插件名>``。
+
+    选项注册表按它撤回一个插件登记的全部候选（setup 失败时的收尾），排障时也
+    靠它回答「这个实现是谁放的」。
+    """
+    return f"plugin:{name}"
+
+
+#: :meth:`PluginContext.set` 的写前状态之一：这个键**本来就不存在** —— 回滚时
+#: 把它整个删掉（``container.unregister``）。
+_ABSENT: Any = object()
+
+#: :meth:`PluginContext.set` 的写前状态之一：键上有注册，但它是个**还没构造过
+#: 的工厂**。容器没有「读回工厂本体」的公开接口，而为了拿旧值去构造它又会有
+#: 副作用（工厂可能依赖此刻还没就位的东西），所以这种情况回滚不了 —— 见
+#: :meth:`PluginContext._rollback`：只记一条 warning，插件写的值留在键上。
+_UNRESTORABLE: Any = object()
+
 
 
 # ===========================================================================
@@ -238,8 +282,19 @@ class _DecoratedPlugin:
         self._stop: Callable[[], None] | None = None
 
     def setup(self, ctx: PluginContext) -> None:
-        result = self._factory(ctx.container)
+        # 工厂收到的是**上下文**（不是 ``ctx.container``）：插件作者因此不必为了
+        # 「能回滚」去改写成 ``BasePlugin`` 子类。
+        #
+        # ``_ctx_factory()`` 那一步只是把 ``PluginFactory`` 这个「可调用联合」收窄
+        # 成「收 ctx」的那一支：运行时两条签名收到的都是 ctx（``ctx`` 与容器在
+        # ``get`` / ``require`` / ``set`` / ``register`` 上同形），pyright 对联合
+        # 可调用的实参只认其中一支，所以要在这里收窄一次。
+        result = self._ctx_factory()(ctx)
         self._start, self._stop = _resolve_lifecycle(result)
+
+    def _ctx_factory(self) -> Callable[[PluginContext], Any]:
+        """把工厂收窄成「收 ``PluginContext``」的那一支（见 :data:`PluginFactory`）。"""
+        return cast("Callable[[PluginContext], Any]", self._factory)
 
     def start(self) -> None:
         if self._start is not None:
@@ -254,9 +309,15 @@ class _DecoratedPlugin:
         return f"<_DecoratedPlugin {self.name!r} factory={factory}>"
 
 
+#: 装饰器保持被装饰函数的**原类型**：``plugin`` 本来就返回原函数（见下），返回
+#: 类型写成 :data:`PluginFactory` 会把工厂的精确签名抹成「可调用联合」，于是
+#: ``builtin_web(ctx)`` 这种直接调用在类型层面就变成「可能收容器」。
+_FactoryT = TypeVar("_FactoryT", bound="Callable[..., Any]")
+
+
 # noinspection overloads
 @overload
-def plugin(fn: PluginFactory, /) -> PluginFactory: ...
+def plugin(fn: _FactoryT, /) -> _FactoryT: ...
 
 
 # noinspection overloads
@@ -267,7 +328,7 @@ def plugin(
         *,
         version: str = "0.0.0",
         requires: tuple[str, ...] = (),
-) -> Callable[[PluginFactory], PluginFactory]: ...
+) -> Callable[[_FactoryT], _FactoryT]: ...
 
 
 def plugin(
@@ -275,7 +336,7 @@ def plugin(
         *,
         version: str = "0.0.0",
         requires: tuple[str, ...] = (),
-) -> Callable[[PluginFactory], PluginFactory] | PluginFactory:
+) -> Any:
     """声明插件：``@plugin`` / ``@plugin("name")``。
 
     两种形态：
@@ -283,12 +344,17 @@ def plugin(
     .. code-block:: python
 
         @plugin                       # 裸用：名字取函数名
-        def my_plugin(container):
+        def my_plugin(ctx):
             ...
 
         @plugin("my-plugin", version="1.2.0", requires=("base",))
-        def my_plugin(container):
+        def my_plugin(ctx):
+            ctx.set("my_service", MyService())
+            ctx.on("init", first=True)(my_init)
             ...
+
+    ``ctx`` 是 :class:`PluginContext`（与 ``BasePlugin.setup(ctx)`` 同一个对象），
+    按容器写的 ``def my_plugin(container)`` 也一样能跑（见 :data:`PluginFactory`）。
 
     装饰**返回原函数**（保持可调用，方便直接 import 后调用），真正的注册动作
     是「把 :class:`_DecoratedPlugin` 追加到 ``_pending``」。所以发现层只需要
@@ -305,9 +371,10 @@ def plugin(
     if isinstance(arg0, str):
         name = arg0
 
-        def decorator(fn: PluginFactory) -> PluginFactory:
+        def decorator(fn: _FactoryT) -> _FactoryT:
             _pending.append(_DecoratedPlugin(
-                name, fn, version=version, requires=tuple(requires),
+                name, cast("PluginFactory", fn),
+                version=version, requires=tuple(requires),
             ))
             return fn
 
@@ -317,7 +384,7 @@ def plugin(
         fn = arg0
         _pending.append(_DecoratedPlugin(
             getattr(fn, "__name__", "<anonymous>"),
-            fn,
+            cast("PluginFactory", fn),
             version=version,
             requires=tuple(requires),
         ))
@@ -334,14 +401,37 @@ def plugin(
 class PluginContext:
     """交给插件的上下文：最小 API，不做权限围墙。
 
-    字段 ``container`` / ``app`` 是**真实对象**，插件可以直接操作；``provide``
-    / ``on`` / ``provide_format`` 等只是「顺手记一笔」，让 ``PluginManager`` 在
-    setup 失败时能撤销这个插件自己新增的东西。
+    ``@plugin`` 工厂与 ``BasePlugin.setup`` 拿到的都是**这个对象**。字段
+    ``container`` / ``app`` 是**真实对象**，插件可以直接操作；``provide`` /
+    ``set`` / ``on`` / ``provide_format`` 等只是「顺手记一笔」，让
+    :class:`PluginManager` 在 setup 失败时能撤销这个插件自己新增的东西。
+
+    读用 :meth:`require` / :meth:`get`（与容器同一个口径，未注册一个抛错一个
+    给默认值）。**写**有三种，按「会不会跟别人抢」选：
+
+    ==========================  =============================================
+    :meth:`set`                 一个常量值进容器（插件自己的资源，多数情况）；
+                                回滚**还原写前状态**（删掉 / 放回旧值）
+    :meth:`provide`             一个工厂进容器（延迟构造 / 需要注入容器）；
+                                回滚只删自己新增的键
+    :meth:`provide_option`      **可替换项**的候选：由配置选一个，宿主写容器
+    ==========================  =============================================
+
+    ``set`` 与 ``provide`` 的回滚语义不一样，因为容器读不回工厂本体（见各自
+    的 docstring）；「多个插件写同一个键，谁说了算」这两条路都不回答 —— 那要走
+    :meth:`provide_option`。
+
+    **要换掉容器里某一项，用 :meth:`provide_option` 而不是改容器**：插件登记
+    候选（带上自己的 ``source``），由宿主按配置选一个再写进容器。直接
+    ``container.register`` 仍然是 last-wins，也正是这条路要避免的局面。
 
     配置器的类型表（格式 / 转换器 / 工厂）是另一类：格式表是**模块级全局状
     态**，插件直接往 ``loader.READERS`` 里写一行，回滚够不着。所以有
     ``provide_format`` / ``provide_converter`` / ``provide_factory`` 三个动词：
     它们把注册记在本对象里，setup 失败时随 ``_rollback`` 一起撤掉。
+
+    同一个边界也说明**围墙不存在**：``ctx.container`` 就在这儿，绕过 ``ctx``
+    直接 ``container.set`` 照样能写，代价只是回滚不认账（见 ``_rollback``）。
 
     Attributes:
         name: 本插件名。
@@ -353,10 +443,15 @@ class PluginContext:
     container: Container
     app: CoreApplication
     _registered_services: list[str] = field(default_factory=list[str])
+    #: :meth:`set` 写过的键 → **写前状态**。与 ``_registered_services`` 分开记：
+    #: 一个是工厂（``provide``）、一个是常量（``set``）。值是要还原回去的东西：
+    #: 真实旧值 / :data:`_ABSENT`（本来没有这个键）/ :data:`_UNRESTORABLE`。
+    #: 用 ``dict`` 而不是 ``list``：同一个键被本对象写多次时只保留**第一次**的
+    #: 写前状态，那才是「本插件动手之前」的样子。
+    _written_keys: dict[str, Any] = field(default_factory=dict[str, Any])
     _registered_hooks: list[tuple[str, Callable[..., Any]]] = field(
         default_factory=list[tuple[str, Callable[..., Any]]],
     )
-    _slot_candidates: list[tuple[str, str]] = field(default_factory=list)
     #: 配置器类型表的新增项（见 ``provide_format`` / ``provide_converter`` /
     #: ``provide_factory``）：全局表回滚不到，只能由记录下它们的这里撤。
     #: 每项都带着「注册前那一行」，所以撤销是**复原**而不是「删掉」——一个插件
@@ -389,11 +484,96 @@ class PluginContext:
         if name not in self._registered_services:
             self._registered_services.append(name)
 
-    def on(self, event: str) -> Callable[[SimpleHook], SimpleHook]:
+    def set(self, name: str, value: Any) -> None:
+        """把一个**常量值**放进容器；setup 失败时**还原写前状态**。
+
+        这是插件写自己资源的那条路（``ctx.set("my_service", svc)``）：与
+        ``container.set`` 同一个动作，区别是这里记了一笔，:meth:`_rollback` 能
+        把容器改回去。写前状态三种，还原方式对应三种：
+
+        ==========================  =========================================
+        键本来不存在                回滚时 ``container.unregister``（删掉）
+        键上有实例（常量 / 已构造   回滚时 ``container.set(name, 旧值)``（放回去）
+        的工厂 —— 例如 ``ui.bootstrap``
+        也写 ``ui_app``）
+        键上是还没构造的工厂        还原不了：只记 warning，插件写的值留在键上
+        ==========================  =========================================
+
+        同一键写多次时只记**第一次**的写前状态（账目是 ``dict``）：还原目标是
+        「本插件动手之前」的样子，不是中间某一步。
+
+        两条边界（刻意的，不是遗漏）：
+
+        * **不做全局栈**。还原是「按自己动手那一刻的快照」，所以两个插件先后写
+          同一个键时，只有在**逆序回滚**（``_rollback_setup`` 就是这个顺序）的
+          前提下才逐层还原得对；宿主在这期间又改了这个键、或者有人手工乱序调
+          ``_rollback``，还原出来的是陈旧值。需要跨插件仲裁的项请走
+          :meth:`provide_option` —— 那才是「多个候选按配置选一个」的通道。
+        * **还原的是值，不是注册方式**：一个已解析的工厂被放回去时变成常量
+          （``container.set`` 强制单例），懒构造与 ``returns`` 元数据不保留。
+          容器没有「读回工厂本体」的公开接口。
+        """
+        if name not in self._written_keys:
+            self._written_keys[name] = self._previous_state_of(name)
+        self.container.set(name, value)
+
+    def _previous_state_of(self, name: str) -> Any:
+        """读 :meth:`set` 要记的写前状态（见该方法的三种情形）。
+
+        ``container.get`` 只在**已有缓存实例**时用：否则它会去调工厂，把一个还没
+        就位的依赖提前构造出来（setup 阶段尤其不能这么干）。所以「有注册但没实
+        例」这一支直接回答 :data:`_UNRESTORABLE`。
+        """
+        if name not in self.container:
+            return _ABSENT
+        if self.container.has_instance(name):
+            return self.container.get(name)
+        return _UNRESTORABLE
+
+    def provide_option(
+            self,
+            key: str,
+            name: str,
+            factory: Any = UNSET,
+            *,
+            source: str | None = None,
+    ) -> Any:
+        """登记一个**候选选项**（``key`` 就是容器里那一项的键名）。
+
+        与 :meth:`provide` 的区别正是这条接口存在的理由：``provide`` 直接写进
+        容器（last-wins，谁后注册谁赢），而 ``provide_option`` 只是把候选放进
+        选项注册表 —— 用哪个由配置决定，宿主负责写进容器。
+
+        **省略 ``factory`` 时返回装饰器**（与 ``Container.register`` 同形）：：
+
+            @ctx.provide_option("main_loop", "mine")
+            def make_loop(container) -> MainLoop:
+                ...
+
+        ``source`` 省略时自动填成 ``plugin:<本插件名>``，所以 setup 失败时
+        :meth:`_rollback` 能按来源把本插件登记的选项一起撤掉，插件自己不必记
+        账 —— 显式给 ``source`` 只用在「两个插件共用一个实现来源」这类少见的
+        场合（回滚会连带撤掉同来源的其他候选）。
+        """
+        real_source = _plugin_source(self.name) if source is None else source
+        return self.app.provide_option(key, name, factory, source=real_source)
+
+    def on(
+            self,
+            event: str,
+            *,
+            first: bool = False,
+    ) -> Callable[[SimpleHook], SimpleHook]:
         """注册 hook 的装饰器形态。
 
         ``event`` 为 ``"loop"`` 时自动把零参回调包成 ``hook(app)``：插件作者
         不需要写 ``def fn(app)``，要 app 就 ``ctx.app``。
+
+        ``first=True`` 把本 hook 插到该事件表的**表头**（别人跑之前先跑我）。
+        需要它的只有一种情形：其它插件的 ``on_init`` 一上来就要用我在这个
+        hook 里造出来的东西（``builtin_ui`` 的界面装配就是这样）。没有它，插件
+        只能自己去 ``hooks_map[event].insert(0, ...)`` —— 那条路既不在回滚账本
+        上，也让插件去碰全局表。
 
         .. code-block:: python
 
@@ -404,10 +584,14 @@ class PluginContext:
             @ctx.on("loop")          # 仍然是零参
             def loop() -> None:
                 ...
+
+            @ctx.on("init", first=True)   # 界面装配：插到 init 表头
+            def assemble() -> None:
+                ...
         """
 
         def decorator(fn: SimpleHook) -> SimpleHook:
-            self.register(event, _wrap_hook(event, fn))
+            self.register(event, _wrap_hook(event, fn), first=first)
             return fn
 
         return decorator
@@ -416,9 +600,16 @@ class PluginContext:
             self,
             event: str,
             hook: Callable[..., Any],
+            *,
+            first: bool = False,
     ) -> None:
-        """直接注册一个 hook（已经是 hook 的最终形态，不再包装）。"""
-        register(_as_hook_name(event), hook)  # type: ignore[arg-type]
+        """直接注册一个 hook（已经是 hook 的最终形态，不再包装）。
+
+        ``first=True`` 与 :meth:`on` 的同名参数同义：插到表头。撤销不看位置
+        （:func:`~albuswall.core.registry.unregister` 按 hook 本体摘），所以插
+        队登记的那些在 ``_rollback`` 里同样撤得掉。
+        """
+        register(_as_hook_name(event), hook, first=first)  # type: ignore[arg-type]
         self._registered_hooks.append((event, hook))
 
     # ---------------- 取用 ----------------
@@ -437,11 +628,21 @@ class PluginContext:
 
     # ---------------- 回滚 ----------------
     def _rollback(self) -> None:
-        """撤销本插件通过 ``provide*`` / ``on`` / ``register`` 新增的东西。
+        """撤销本插件通过 ``provide*`` / ``set`` / ``on`` / ``register`` 新增的东西。
 
         仅供 :class:`PluginManager` 在 setup 失败时调用；幂等（记录会被消费）。
-        **只删自己新增的**：已存在的同名依赖被覆盖后不会「复原」，容器
-        last-wins 语义也不追踪已解析引用。
+
+        三类资源的撤销方式各不相同，差别写在各自的记账处：
+
+        * ``on`` / ``register`` —— 按 hook 本体摘（不看位置）；
+        * ``provide`` —— ``container.unregister``，**只删本对象新增的键**：同一个
+          名字被别人注册过时，覆盖不复原（容器读不回工厂本体）；
+        * ``set`` —— 按**写前状态**还原（删掉 / 放回旧值 / 有一个还原不了），
+          见 :meth:`set`。
+
+        选项注册表那一类按 ``source`` 撤（:meth:`~albuswall.utils.options.
+        OptionRegistry.revoke_source`）：插件不必自己记账，也不管它是从 ctx 还是
+        从 ``container.require("app")`` 登记的 —— 来源就是它自己的名字。
         """
         while self._registered_hooks:
             event, hook = self._registered_hooks.pop()
@@ -459,36 +660,32 @@ class PluginContext:
                 logger.exception(
                     "plugin %r failed to unregister dependency %r", self.name, name)
 
-
-        while self._slot_candidates:
-            slot_name, cand = self._slot_candidates.pop()
+        # :meth:`set` 写的常量值：按写前状态还原（删掉 / 放回旧值 / 还原不了）。
+        # 后进先出（``popitem``），与 hooks / services 两段的逆序撤销一致。
+        while self._written_keys:
+            name, previous = self._written_keys.popitem()
             try:
-                self.app.slots.get(slot_name).revoke(cand)
-            except Exception:
+                if previous is _ABSENT:
+                    self.container.unregister(name)
+                elif previous is _UNRESTORABLE:
+                    logger.warning(
+                        "plugin %r overwrote %r, which held an unconstructed "
+                        "factory at that moment; the key cannot be restored and "
+                        "keeps this plugin's value", self.name, name)
+                else:
+                    self.container.set(name, previous)
+            except Exception:  # noinspection PyBroadException
                 logger.exception(
-                    "plugin %r failed to revoke slot %r/%r",
-                    self.name, slot_name, cand)
+                    "plugin %r failed to restore value %r", self.name, name)
+
+        try:
+            self.app.options.revoke_source(_plugin_source(self.name))
+        except Exception:  # noinspection PyBroadException
+            logger.exception(
+                "plugin %r failed to revoke its options", self.name)
 
         # 配置器的类型表：全局/命名空间状态，只能靠本对象记的账撤回来。
         self._undo_types()
-
-    def provide_slot(
-            self,
-            slot_name: str,
-            name: str,
-            factory: Callable[[Container], Any],
-            *,
-            priority: int = 0,
-    ) -> None:
-        """向应用登记一个槽位候选。
-
-        ``host_only`` 槽位会抛 ``SlotHostOnlyError`` —— 这是给插件作者
-        的明确边界，不是遗漏。
-        """
-        self.app.provide_slot(
-            slot_name, name, factory,
-            priority=priority, source=f"plugin:{self.name}")
-        self._slot_candidates.append((slot_name, name))
 
     # ---------------- 注册：配置器的类型表 ----------------
     def provide_format(self, format: Any) -> None:
@@ -781,7 +978,9 @@ class PluginManager:
                     # 失败者自己也要撤销，但不调它的 stop（从没 start 过）
                     attempted.pop()
                     self._contexts.pop(name, None)
-                    ctx._rollback()
+                    # ``_rollback`` 是私有方法，而 PluginManager 就是它文档里写明
+                    # 的那个唯一调用方（见 PluginContext._rollback）。
+                    ctx._rollback()  # pyright: ignore[reportPrivateUsage]
                     raise
                 elapsed_ms = (time.perf_counter() - started_at) * 1000.0
                 if elapsed_ms > self.setup_slow_threshold_ms:
@@ -904,7 +1103,8 @@ class PluginManager:
             self._safe_stop(name)
             ctx = self._contexts.pop(name, None)
             if ctx is not None:
-                ctx._rollback()
+                # 同 setup_all 里那一处：本类是 ``_rollback`` 的既定调用方。
+                ctx._rollback()  # pyright: ignore[reportPrivateUsage]
         self._setup_done = False
 
     def _safe_stop(self, name: str) -> None:

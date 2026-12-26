@@ -80,7 +80,7 @@ def declared_rows() -> Iterator[None]:
 
 @pytest.fixture
 def config_container(tmp_path) -> Container:
-    """一个装好配置门面的容器（相当于 ``main._boot`` 的前两个阶段）。"""
+    """一个装好配置门面的容器（相当于 ``entry.main._boot`` 的前两个阶段）。"""
     container = Container()
     registry_config(
         container,

@@ -320,6 +320,28 @@ class InfoCellDelegate(QStyledItemDelegate):
     # ------------------------------------------------------------------ #
     # 内部：缩略图
     # ------------------------------------------------------------------ #
+    def _report_pixmap_failure(self, row: int, exc: Exception) -> None:
+        """``pixmap_getter`` 抛错：**每行只报一次** WARNING（带原因），栈走 DEBUG。
+
+        ``_paint_pixmap`` 由 ``paint()`` 每帧调用，一个坏行一屏就能刷出几十条
+        一模一样的回溯 —— 那等于把日志淹掉。去重之后日志里是一条能看的记录，
+        第一次出现的地方仍然有栈（DEBUG）。
+        """
+        reported: set[int] = getattr(self, "_pixmap_failures", None)  # type: ignore[assignment]
+        if reported is None:
+            reported = set()
+            self._pixmap_failures = reported           # type: ignore[attr-defined]
+        if row in reported:
+            return
+        reported.add(row)
+        _logger.warning(
+            "info cell: pixmap getter failed row=%s error=%s: %s",
+            row, type(exc).__name__, exc,
+        )
+        _logger.debug(
+            "info cell: pixmap getter traceback (row=%s)", row, exc_info=exc,
+        )
+
     def _paint_pixmap(
             self,
             painter: QPainter,
@@ -331,8 +353,11 @@ class InfoCellDelegate(QStyledItemDelegate):
         if self._get_pixmap is not None:
             try:
                 pixmap = self._get_pixmap(row)
-            except Exception:  # noqa: BLE001 —— paint 期间不允许异常外泄
-                _logger.exception("pixmap_getter failed at index=%s", row)
+            except Exception as exc:  # noqa: BLE001 —— paint 期间不允许异常外泄
+                # 这是 ``paint()`` 里的路径：每个重绘帧都会走到，``logger.exception``
+                # 会把同一份回溯按帧刷满整份日志。改成「每行只报一次」的 WARNING
+                # （原因留在文案里），把栈交给 DEBUG 那一遍。
+                self._report_pixmap_failure(row, exc)
         elif index is not None:
             pixmap = index.data(ItemRole.Pixmap)
             if not isinstance(pixmap, QPixmap):

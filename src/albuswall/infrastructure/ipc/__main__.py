@@ -17,15 +17,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 
 from ._client import IpcClient
 from ._constants import PROTOCOL_VERSION
 from ._endpoints import authkey_path, get_authkey, get_endpoint, runtime_dir
 from ._errors import (
-    IpcTimeout, IpcUnavailable, IpcRemoteError, IpcProtocolError,
+    IpcProtocolError,
+    IpcRemoteError,
+    IpcTimeout,
+    IpcUnavailable,
 )
 from ._probe import probe_instance
-
 
 # ---- 子命令 ----
 
@@ -151,7 +154,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         return main_(args)
-    except Exception:
+    except Exception as exc:
+        # 这个入口就是给人排障用的：只回一个退出码等于什么都不说。
+        print(f"ipc: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return 1
 
 

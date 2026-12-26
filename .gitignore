@@ -75,3 +75,7 @@ assets/
 
 # editor / shell leftovers
 nvim.log
+# 本机调试 dump 的抓包 / 运行日志（几十 MB），以及 FUSE 挂载留下的隐藏残留文件
+.cap.txt
+log*.log
+.fuse_hidden*

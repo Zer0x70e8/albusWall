@@ -7,11 +7,17 @@
                                       │
              :func:`resolve`（方法名就是 cmd，**不折行**）
                                       ▼
-             IpcClient.call(method, {"args": [...], "kwargs": {...}})
+             IpcClient.call_raw(..., on_progress=cb)
                                       │
              实例里的 cli._service：方法表命中，否则交给命令注册表
+                                      │
+             ├─ 中间帧（进度）──► on_progress（cli.cli 画成 stderr 上的进度条）
                                       ▼
-             result（JSON）──► cli.render 输出（表格 / --json）
+             result（JSON）──► cli.render 输出（表格 / --json / --compact）
+
+**多段回传**：请求一律带 ``stream: true``（见 :func:`build_request`），于是长命令
+可以边跑边回中间帧。老实例不发中间帧也不会读错 —— 客户端那边只是一段
+"零帧中间帧"的循环；老客户端（不发 ``stream``）面对新实例也只会收到终帧。
 
 **为什么不在客户端折行**：``config list`` 该不该变成 ``config.list``，只有实例
 的注册表知道。客户端猜一次就要维护一张与注册表平行的名字表（``REMOTE_COMMANDS``
@@ -43,7 +49,11 @@ __all__ = ["build_request", "execute", "method_of", "resolve"]
 
 logger = getLogger(__name__)
 
-#: 一次远端调用的超时（秒）：比探活宽松，但别让 CLI 挂死。
+#: 一帧的超时（秒）：比探活宽松，但别让 CLI 挂死。
+#:
+#: 这是**帧与帧之间**的最大静默，不是整条命令的总时长 —— 长命令只要持续报进度
+#: （多段回传，见 :func:`execute` 的 ``on_progress``）就一直不算超时；一声不吭
+#: 卡住 5 秒仍然判超时。没有进度可报的老命令维持原来的行为。
 _CALL_TIMEOUT = 5.0
 
 
@@ -67,13 +77,26 @@ def method_of(request: dict[str, Any]) -> str:
 
 
 def build_request(request: dict[str, Any]) -> dict[str, Any]:
-    """解析结果 → IPC 请求：``{"v": 协议版本, "method": 方法名, "params": {...}}``。"""
+    """解析结果 → IPC 请求：``{"v": 协议版本, "method": 方法名, "params": {...}}``。
+
+    ``stream: true`` 表示"这条连接上可能先回中间帧"（多段回传，见
+    ``infrastructure/ipc/_service``）。老实例不认识这个键、也不发中间帧 ——
+    新客户端照样只收到终帧，所以不需要按实例版本分叉。
+    """
     method, params = resolve(request)
-    return {"v": PROTOCOL_VERSION, "method": method, "params": params}
+    return {
+        "v": PROTOCOL_VERSION, "method": method, "params": params,
+        "stream": True,
+    }
 
 
-def execute(request: dict[str, Any]) -> Any:
+def execute(request: dict[str, Any], on_progress: Any = None) -> Any:
     """发一次远端请求并返回实例给的 ``result``。
+
+    Args:
+        request: ``cli.argv`` 的解析结果。
+        on_progress: 中间帧回调（``cb(payload: dict)``）。给了就会在命令执行期间
+            被调若干次（服务端报进度时）；不给 = 只等结果。
 
     Raises:
         NoInstance: 连不上端点（实例没了 / authkey 缺失）。
@@ -84,7 +107,10 @@ def execute(request: dict[str, Any]) -> Any:
 
     try:
         with IpcClient(timeout=_CALL_TIMEOUT) as client:
-            return client.call(method, params, timeout=_CALL_TIMEOUT)
+            return client.call_raw(
+                build_request(request), timeout=_CALL_TIMEOUT,
+                on_progress=on_progress,
+            )
     except IpcRemoteError as e:
         raise RemoteFailed(
             str(e), code=e.code, exit_code=e.exit_code,

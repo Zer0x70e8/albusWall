@@ -42,10 +42,16 @@ from albuswall.dto.source.command import (
     IngestSourceForm,
     IngestSourceUpdate,
     form_from_source,
+    dedupe_rules_from_text,
     import_rules_from_text,
+    normalize_dedupe_rules,
+    normalize_import_rules,
 )
 from albuswall.dto.source.query import IngestSource
-from albuswall.service.importer.rules import ImportRuleSet
+from albuswall.service.importer.rules import (
+    FIELD_SOURCE_TOKENS,
+    ImportRuleSet,
+)
 from albuswall.service.source.errors import SourceNotFound
 
 from ._namespace import register_namespace
@@ -67,16 +73,19 @@ def _row(source: IngestSource, *, detailed: bool = True) -> dict[str, Any]:
     收回成"一眼看得懂"的形态。``trigger_config`` 在 DTO 里已经是存储形态
     （JSON-able dict），不需要再处理。
 
-    ``detailed=False``（列表命令）把 ``import_rules`` 换成条数：一条源的规则
-    是几条嵌套 JSON，把整份拍进列表就是几十列宽的一张表，谁也读不了。
-    想看规则内容用 ``source.get``（整份）或 ``source.rules``（带人话摘要）。
+    ``detailed=False``（列表命令）把 ``import_rules`` / ``dedupe_rules`` 换成
+    条数：一条源的规则是几条嵌套 JSON，把整份拍进列表就是几十列宽的一张表，
+    谁也读不了。想看规则内容用 ``source.get``（整份）、``source.rules``
+    （导入规则的人话摘要）或 ``dedupe.rules <id>``（去重规则的人话摘要）。
     """
     data = dataclasses.asdict(source)
     mode = source.file_type_check
     data["file_type_check"] = mode.value if isinstance(mode, Enum) else None
-    rules = data.get("import_rules")
-    if isinstance(rules, list) and not detailed:
-        data["import_rules"] = len(rules)
+    if not detailed:
+        for key in ("import_rules", "dedupe_rules"):
+            value = data.get(key)
+            if isinstance(value, list):
+                data[key] = len(value)
     return data
 
 
@@ -117,41 +126,68 @@ def _device_trigger_config(enabled: bool) -> Optional[dict[str, Any]]:
     return IngestSourceForm(device_trigger_enabled=True).to_trigger_config()
 
 
+def _as_rules(
+        value: Any,
+        *,
+        field: str = "import_rules",
+        path: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """``--import_rules`` / ``--dedupe_rules``（+-``_file``）→ 规则数组。
+
+    三处输入合起来才是完整语义（与 ``file_types`` 的"两种形态都收"一致）：
+
+    * ``value`` 是**文本**  —— 内联 JSON（``'[{"tags": ["x"]}]'``）：IPC / 直接
+      调 handler 的人给的是这个形态；
+    * ``value`` 是**对象**  —— 命令行给的是这个形态：argv 的取值先过
+      ``ast.literal_eval``（见 ``cli/argv.py``），同一个内联 JSON 到 handler
+      手里已经是 ``list`` / ``dict``；
+    * ``path``   —— 从文件读 JSON（规则是多行 JSON，脚本里更好维护）。
+
+    解析与形状校验都交给 ``dto.source.command`` 的对应入口：写路径不静默降级
+    —— 坏 JSON / 不是数组 / 元素不是对象一律 ``BadRequest``（CLI 的错用出口），
+    不把用户的规则吞掉。
+    """
+    if value is not None and path is not None:
+        raise BadRequest(f"{field}: give either inline JSON or a file, not both")
+
+    if path is not None:
+        try:
+            value = Path(str(path)).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise BadRequest(f"{field}: cannot read {path!r}: {exc}") from exc
+
+    if value is None:
+        return []
+    dedupe = field == "dedupe_rules"
+    try:
+        if isinstance(value, str):
+            return (dedupe_rules_from_text if dedupe
+                    else import_rules_from_text)(value)
+        # 已经不是文本（argv 解出来的 list / dict / 数字…）：按对象校验，
+        # 口径与上面那条文本入口完全一致，只是不必再 json.loads 一次。
+        return (normalize_dedupe_rules if dedupe
+                else normalize_import_rules)(value)
+    except ValueError as exc:
+        raise BadRequest(f"{field}: {exc}") from exc
+
+
 def _as_import_rules(
         value: Any,
         *,
         field: str = "import_rules",
         path: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """``--import-rules`` / ``--import-rules-file`` → 规则数组。
+    """``import_rules`` 那一列的入口（``_as_rules`` 的具名转发）。"""
+    return _as_rules(value, field=field, path=path)
 
-    两处输入合起来才是完整语义（与 ``file_types`` 的"两种形态都收"一致）：
 
-    * ``value``   —— **内联 JSON 文本**（``'[{"tags": ["x"]}]'``）；
-    * ``path``    —— 从文件读 JSON（规则是多行 JSON，脚本里更好维护）。
-
-    解析与形状校验都交给 ``dto.source.command.import_rules_from_text``：
-    写路径不静默降级 —— 坏 JSON / 不是数组 / 元素不是对象一律
-    ``BadRequest``（CLI 的错用出口），不把用户的规则吞掉。
-    """
-    if value is not None and path is not None:
-        raise BadRequest(f"{field}: give either inline JSON or a file, not both")
-
-    text = value
-    if path is not None:
-        try:
-            text = Path(str(path)).expanduser().read_text(encoding="utf-8")
-        except OSError as exc:
-            raise BadRequest(f"{field}: cannot read {path!r}: {exc}") from exc
-
-    if text is None:
-        return []
-    if not isinstance(text, str):
-        raise BadRequest(f"{field}: expected JSON text, got {type(text).__name__}")
-    try:
-        return import_rules_from_text(text)
-    except ValueError as exc:
-        raise BadRequest(f"{field}: {exc}") from exc
+def _as_dedupe_rules(
+        value: Any,
+        *,
+        path: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """``dedupe_rules`` 那一列的入口（``_as_rules`` 的具名转发）。"""
+    return _as_rules(value, field="dedupe_rules", path=path)
 
 
 def _as_file_type_check(value: Any) -> Optional[FileTypeCheckMode]:
@@ -235,8 +271,8 @@ def _import_rules_help() -> dict[str, Any]:
     return {
         "stored_in": "ingest_source.import_rules（JSON 数组，每个元素是一条规则）",
         "how_to_write": (
-            "source.create --import-rules '<json>' / --import-rules-file <path>；"
-            "source.update <id> --import-rules '<json>'（整份替换，[] = 清空）"
+            "source.create --import_rules '<json>' / --import_rules_file <path>；"
+            "source.update <id> --import_rules '<json>'（整份替换，[] = 清空）"
         ),
         "apply_when": (
             "导入 worker 落库**前**按数组顺序应用（见 service/importer/rules.py）；"
@@ -255,8 +291,24 @@ def _import_rules_help() -> dict[str, Any]:
             "set": {
                 "type": "object", "optional": True,
                 "format": "入库前**改写资产字段**（键必须是下面这些 assets 列名；"
-                          "认不出的键在解析期丢弃并记日志）",
+                          "认不出的键在解析期丢弃并记日志）。值是**字面量** ——"
+                          "要从文件路径取值请用 set_from",
                 "keys": _set_fields_help(),
+            },
+            "set_from": {
+                "type": "object", "optional": True,
+                "format": "入库前改写资产字段，但值**从这条资产的路径取**："
+                          "键是 assets 列名，值是下面的取值来源。"
+                          "取不到的列不写（该列保持原值）；"
+                          "同一列同时出现在 set 里时 set（字面量）胜出。"
+                          "例：按文件夹日期归档 → "
+                          '\'{"set_from": {"taken_at": "parent_date"}}\'；'
+                          "这比自动兜底强：自动兜底只在文件自己读不到时间时"
+                          "才用目录日期，规则是显式覆盖",
+                "keys": {
+                    token: {"type": "str", "format": description}
+                    for token, description in FIELD_SOURCE_TOKENS.items()
+                },
             },
             "albums": {
                 "type": "list[str]", "optional": True,
@@ -282,6 +334,10 @@ def _import_rules_help() -> dict[str, Any]:
                 "match": {"names": ["catppuccin-*"]},
                 "albums": ["Catppuccin"],
                 "tags": ["palette/catppuccin"],
+            },
+            {
+                "name": "date-from-folder",
+                "set_from": {"taken_at": "parent_date"},
             },
             {"set": {"is_favorite": 1}},          # 无 match = 该源全部资产
         ],
@@ -352,10 +408,19 @@ def setup(registry: CommandRegistry, container: Container) -> None:
                      "见 media_library_schema.sql 的结构示例）"),
             opt("import_rules_file", default=None,
                 help="同上，从文件读 JSON（规则通常是多行 JSON）"),
+            opt("dedupe_rules", default=None,
+                help="去重规则：JSON 数组文本（触发条件 + 是否参与 / 打什么标签，"
+                     "见 media_library_schema.sql 与 dedupe.rules-help）"),
+            opt("dedupe_rules_file", default=None,
+                help="同上，从文件读 JSON"),
             flag("auto_mount", help="设备插入时自动挂载"),
             flag("device_trigger",
                  help="设备插入即触发（配合 --device / --auto-mount / "
                       "--mount-point 使用）"),
+            flag("subfolder_recursion",
+                 help="递归扫描子目录（默认关：只看源目录下的文件）"),
+            opt("subfolder_recursion_depth", default=None, type=int,
+                help="递归深度（源目录 = 0；省略 = 开了递归就不限）"),
             flag("disabled", help="建好后先禁用"),
         ),
     )
@@ -370,8 +435,12 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             file_types: Any = None,
             import_rules: Any = None,
             import_rules_file: Optional[str] = None,
+            dedupe_rules: Any = None,
+            dedupe_rules_file: Optional[str] = None,
             auto_mount: bool = False,
             device_trigger: bool = False,
+            subfolder_recursion: bool = False,
+            subfolder_recursion_depth: Optional[int] = None,
             disabled: bool = False,
     ) -> dict:
         new_id = source_service.create(IngestSourceCreate(
@@ -389,7 +458,16 @@ def setup(registry: CommandRegistry, container: Container) -> None:
                 field="import_rules",
                 path=import_rules_file,
             ),
+            dedupe_rules=_as_dedupe_rules(
+                dedupe_rules, path=dedupe_rules_file,
+            ),
             trigger_config=_device_trigger_config(bool(device_trigger)),
+            subfolder_recursion=bool(subfolder_recursion),
+            subfolder_recursion_depth=(
+                None if subfolder_recursion_depth is None
+                else as_int(subfolder_recursion_depth,
+                            field="subfolder_recursion_depth", minimum=0)
+            ),
             disabled=bool(disabled),
         ))
         return {"id": new_id}
@@ -414,7 +492,15 @@ def setup(registry: CommandRegistry, container: Container) -> None:
                 help="导入规则（JSON 数组文本，整份替换）；空串 / [] = 清空"),
             opt("import_rules_file", default=None,
                 help="同上，从文件读 JSON"),
+            opt("dedupe_rules", default=None,
+                help="去重规则（JSON 数组文本，整份替换）；空串 / [] = 清空"),
+            opt("dedupe_rules_file", default=None,
+                help="同上，从文件读 JSON"),
             opt("auto_mount", default=None, help="是否自动挂载（true / false）"),
+            opt("subfolder_recursion", default=None,
+                help="是否递归扫描子目录（true / false）"),
+            opt("subfolder_recursion_depth", default=None,
+                help="递归深度（源目录 = 0；空串 = 不限）"),
             opt("device_trigger", default=None,
                 help="是否在设备插入时触发（true / false）"),
         ),
@@ -432,7 +518,11 @@ def setup(registry: CommandRegistry, container: Container) -> None:
             file_type_check: Any = None,
             import_rules: Any = None,
             import_rules_file: Optional[str] = None,
+            dedupe_rules: Any = None,
+            dedupe_rules_file: Optional[str] = None,
             auto_mount: Any = None,
+            subfolder_recursion: Any = None,
+            subfolder_recursion_depth: Any = None,
             device_trigger: Any = None,
     ) -> dict:
         source_id = as_int(source_id, field="source_id", minimum=0)
@@ -463,9 +553,28 @@ def setup(registry: CommandRegistry, container: Container) -> None:
                 field="import_rules",
                 path=import_rules_file,
             )
+        if dedupe_rules is not None or dedupe_rules_file is not None:
+            patch["dedupe_rules"] = _as_dedupe_rules(
+                dedupe_rules, path=dedupe_rules_file,
+            )
         auto = _as_optional_bool(auto_mount, field="auto_mount")
         if auto is not None:
             patch["auto_mount"] = auto
+        recursion = _as_optional_bool(
+            subfolder_recursion, field="subfolder_recursion")
+        if recursion is not None:
+            patch["subfolder_recursion"] = recursion
+        if subfolder_recursion_depth is not None:
+            # 空串 = 不限（置 NULL），数字 = 往下几层。数字之外的字面量由
+            # ``as_int`` 报 ``BadRequest``（它就是要显式表态，不做隐式转换）。
+            if isinstance(subfolder_recursion_depth, str) and not (
+                    subfolder_recursion_depth.strip()):
+                patch["subfolder_recursion_depth"] = None
+            else:
+                patch["subfolder_recursion_depth"] = as_int(
+                    subfolder_recursion_depth,
+                    field="subfolder_recursion_depth", minimum=0,
+                )
 
         device_trigger_flag = _as_optional_bool(
             device_trigger, field="device_trigger")

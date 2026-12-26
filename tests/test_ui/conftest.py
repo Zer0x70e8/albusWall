@@ -89,7 +89,7 @@ def qapp():
 #:
 #: 界面层在测试环境里不 show 自己（``builtin_ui`` 的显示门认
 #: ``PYTEST_CURRENT_TEST`` / ``ALBUSWALL_HEADLESS``，见
-#: :func:`albuswall.entrypoint.headless_from_env`），所以"我要一个真的在屏幕上
+#: :func:`albuswall.entry.entrypoint.headless_from_env`），所以"我要一个真的在屏幕上
 #: 的窗口"是用例自己的事。这里只补齐、不重复 ``show()``：重复显示会再触发一次
 #: map / 激活事件，计时类用例（chord 超时）会因此变脆。
 @pytest.fixture

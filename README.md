@@ -111,7 +111,7 @@ AlbusWall is designed so the core is independent from any specific UI toolkit.
 └───────────────────────────────────────────────────────────┘
 ```
 
-`main.py` is the composition root: `configue.bootstrap` assembles the config
+`entry/main.py` is the composition root: `configue.bootstrap` assembles the config
 (two phases — registry, then read), `log.bootstrap` assembles logging,
 `plugins` resolves the plugin slot, then `infrastructure` / `repositories` /
 `service` register their factories in the `Container` and their hooks in
@@ -211,8 +211,12 @@ holds the dispatcher the console script points at): `entrypoint.should_launch_ma
 decides whether this process becomes the GUI or acts as an IPC client
 (`help` / `version` run locally; every domain command such as
 `config list` is forwarded to the running instance, or with `--cli`).
-There is no `--ui` selector — the built-in UI is a plugin, picked through the
-plugin slot, so alternative frontends are chosen by plugins rather than flags.
+There is no `--ui` selector: the UI is a plugin offering main-loop options, and a
+frontend is picked by naming one of those options — `[plugin] main_loop` in
+`config.ini`, or `--main-loop NAME` on the command line (see below). The
+alternative shipped today is the web UI: either `albuswall --main-loop web`, or
+the persistent pair `[ui] ui = web` in `ui.ini` + `[plugin] main_loop = web` in
+`config.ini` (see *The web UI* under the plugin system).
 
 `--headless` starts the main instance without showing the window: the UI is
 assembled exactly as usual (presenter tree, services, shortcuts) and the IPC
@@ -227,13 +231,31 @@ The same switch has an environment form, which is what automation uses:
 that need a visible one ask for it themselves
 (`tests/test_ui/conftest.py::ensure_visible`).
 
+`--main-loop NAME` picks the main loop straight from the command line — it is the
+command-line form of `[plugin] main_loop` and it **wins over the config row**, so
+switching frontend for one run needs no config edit:
+
+```bash
+albuswall --main-loop web          # the FastAPI frontend (needs --extra web)
+albuswall --main-loop headless     # no UI, IPC still answers
+albuswall --main-loop builtin      # the shipped Qt GUI (the default)
+```
+
+It implies a main instance (like `--headless`), refuses to start over a running
+instance, and is rejected together with `--cli` (usage error). The option name and
+the UI implementation are the same word, so `--main-loop web` also means "FastAPI
+comes into this process": `builtin_ui` stands down without importing Qt, and
+`--main-loop headless` keeps both frontends out of the process. A name no plugin
+registered is not a crash: the option registry logs a WARNING and falls back to
+`headless`.
+
 ### Run against a copy of your configuration
 
 A main instance normally reads the platform config directory and writes the
 database, cache, state and logs into the platform directories. Three switches
-move a single run somewhere else (`albuswall/startup.py`; they only apply next to
-`--main` / `--headless`, so a client command's own `--path` argument is never
-mistaken for one):
+move a single run somewhere else (`albuswall/entry/argv.py`; they only apply next to
+`--main` / `--headless` / `--main-loop`, so a client command's own `--path`
+argument is never mistaken for one):
 
 | Switch | Meaning |
 |---|---|
@@ -287,16 +309,26 @@ AlbusWall now treats functionality and frontends as plugins.
 |---|---|
 | `core/container.py` | `Container`: lazy factories, singletons, dependency graph, the only edge between layers |
 | `core/plugins.py` | `Plugin` protocol, `PluginManager`, `@plugin` registration |
-| `core/application.py` | `Application` lifecycle, slot resolution, hook dispatch |
+| `core/application.py` | `Application` lifecycle, slot / option resolution, hook dispatch |
 | `core/registry.py` | `hooks_map` + `register` / `unregister` (what a plugin appends and rolls back) |
-| `core/slot.py` | `SlotRegistry`: replaceable application-level slots (`config`, `plugins`, `main_loop`, …) |
+| `core/options.py` | The replaceable items plugins may offer: `main_loop` — a set of factory options (`utils/options.py`), one of which `[plugin] main_loop` picks; the host publishes the winner into the container |
+| `core/slot.py` | `SlotRegistry`: host-only application-level slots (`config`, `plugins`) — the ones only the host can set |
 | `core/runtime.py` | `Runtime`: exception hooks, main loop, `SystemExit`-based exit |
 | `core/main_loop.py` | `MainLoop` protocol (`call_soon` / `run` / `stop`) |
 | `plugin/discovery.py` | Finding available plugins (entry points, directories, packages) |
-| `plugins/builtin_ui.py` | The default UI as a plugin: provides `main_loop`, runs the UI boot |
+| `plugins/builtin_ui.py` | The default UI as a plugin: offers the `builtin` main-loop option, runs the UI boot |
+| `plugins/builtin_web.py` | The web UI as a plugin: offers the `web` main-loop option (`[ui] ui = web` + `[plugin] main_loop` / `--main-loop web`), runs the web boot |
 | `plugins/cli.py` | Owns the command surface: registers the IPC endpoint + `CliService` in `setup`, mounts the registry and handler in `start` |
 | `ui/application.py` | Qt `MainLoop` (`Application` / `UIApplication`) — passive, no boot |
 | `ui/bootstrap.py` | UI boot: `[ui] language` → window → shortcut registry → presenters → container keys (the window is taken from the container, so a derived window replaces it) |
+| `web/application.py` | uvicorn `MainLoop` (`WebApplication`) — passive: no boot, no routes |
+| `web/bootstrap.py` | Web boot: `[web] host/port` → the FastAPI app → container keys (`web_loop` / `web_app`) |
+| `web/server.py` | The FastAPI app over the running main process: page shell + `[web]` mount + one `install()` per domain |
+| `web/api/` | The HTTP surface, one domain per module (`albums` / `assets` / `tags` / `sources` / `settings` / `app`); reads hit the service, writes go through `main_loop_service` |
+| `web/static/` | The interface: one page shell + CSS / JS / icons (no build step, no framework) |
+| `web/conf.py` | The `[web]` section: `host` / `port` / `token` / `trust_loopback` (loopback only by default) |
+| `web/auth.py` | Access for other devices: the token (config / `<state>/web_token` / per-run), the ASGI gate on `/api/*`, pairing URLs |
+| `web/access_log.py` | Who connected: an ASGI middleware outside the gate — `INFO` per new device, `WARNING` per refusal, `DEBUG` per request (never the token) |
 | `ui/window/`, `ui/widgets/` | Pure views (they only emit intent signals) |
 | `ui/presenter/` | Presentation layer: `MainPresenter` + one presenter per screen |
 | `ui/keymap/` | Key identities, sequences, registry and the Qt `ShortcutBinder` |
@@ -308,6 +340,405 @@ AlbusWall now treats functionality and frontends as plugins.
 - The built-in UI can be replaced without changing domain logic.
 - New features can be added as plugins.
 - Future CLI, headless tools, or alternative frontends are not blocked by the GUI architecture.
+
+### The web UI
+
+The second shipped frontend is a FastAPI app served **by the main process
+itself** — no second process, no IPC: request handlers reach the same container
+the Qt presenters use. It mirrors the Qt UI screen for screen (title bar with the
+album / search / more buttons, the tile grid, and the four overlay pages: albums,
+import sources, asset detail, settings), reusing the same design language — the
+`main_window.qss` colour table, the Big Capsule sizes and the frosted glass
+surfaces are ported to CSS in `web/static/css/`.
+
+Both rows are needed to switch to it — they answer different questions (the UI
+implementation vs. the main loop, exactly as with Qt):
+
+```ini
+# ui.ini
+[ui]
+ui = web          # builtin_ui stands down, Qt is not imported at all
+
+# config.ini
+[plugin]
+main_loop = web   # the host picks the `web` option out of the registry
+```
+
+Or skip both files for a single run — the command line names the option and, since
+the option name *is* the UI implementation, `--main-loop web` alone brings FastAPI
+into the process (Qt is never imported):
+
+```bash
+albuswall --main-loop web
+```
+
+`[plugin] main_loop` defaults to `builtin`, so writing only `[ui] ui = web` leaves
+the registry with no `builtin` candidate and the loop falls back to `headless`; the
+log says so and offers both ways to fix it. Install the extra first
+(`uv sync --extra web` → `fastapi` + `uvicorn`); without it `builtin_web` stands
+down silently, exactly like `builtin_ui` without PySide6.
+
+### Connecting another device
+
+Where it listens comes from `[web]` in the main config. Loopback only by default:
+
+```ini
+[web]
+host = 127.0.0.1     # 0.0.0.0 = also reachable from the local network
+port = 8730
+token =              # empty = generated once into <state>/web_token (0600)
+trust_loopback = true
+```
+
+The rule is one sentence: **a non-loopback address always needs the access token**.
+There is no row that turns that off. Loopback (this machine) is trusted by default —
+`trust_loopback = false` makes it need the token too, for a shared machine.
+
+To let a phone or another computer in:
+
+1. set `host = 0.0.0.0` and restart. The startup log prints the URLs, token included:
+
+   ```
+   web: open http://192.168.1.20:8730/?token=Q2f…     # on the other device
+   web: open http://127.0.0.1:8730/                   # this machine
+   ```
+2. open one of the LAN links on that device. The `?token=` is exchanged for an
+   `HttpOnly` cookie (so `<img>` / `<video>` requests carry it automatically) and
+   stripped from the address bar; afterwards the device is paired. Without the link
+   it sees a login screen and you paste the token there once.
+
+If the other device says `no route to host` or just times out, the **firewall on this
+machine** is rejecting the port (a host firewall that allows ICMP but drops inbound
+TCP gives exactly that error) — allow TCP 8730, ideally only from your LAN:
+
+```bash
+sudo nft insert rule inet filter input ip saddr { 10.0.0.0/8, 192.168.0.0/16 } tcp dport 8730 accept
+# persist: put the same line into the input chain of /etc/nftables.conf, then
+sudo systemctl reload nftables
+```
+
+#### When the firewall stays closed: tunnel over SSH
+
+If the machine's firewall cannot be opened (a `policy drop` input chain that only
+allows ICMP + ssh is the common case — ICMP answers make `ping` work while TCP
+gives `No route to host`), tunnel the port through ssh instead. Nothing about the
+web UI changes: it keeps listening on loopback, and the tunnel lands on that
+loopback port.
+
+```text
+phone browser → 127.0.0.1:8730 (on the phone)
+                  └─ ssh -L ─→ this machine's sshd ─→ 127.0.0.1:8730 (the web UI)
+```
+
+Two small scripts do the bookkeeping:
+
+| Script | Runs on | What it does |
+|---|---|---|
+| `scripts/albuswall-web.sh` | this machine | `start` (runs the web main loop, waits for `/api/health`, prints the tunnel commands) / `status` / `stop` / `tunnel-cmd` / `add-key` |
+| `scripts/albuswall-termux.sh` | the phone (Termux) | opens `ssh -N -L 8730:127.0.0.1:8730 <user>@<host>`, waits until the port answers, opens the browser |
+
+A pleasant side effect: through the tunnel the server sees a loopback client, so
+**no access token is needed** on the phone (`[web] trust_loopback` default). The
+token only matters for a direct connection from another device.
+
+The ssh account is whatever **sshd allows** — `AllowUsers` in `/etc/ssh/sshd_config`
+points at one account (here `sshadm`, not the desktop login), and that account
+needs the phone's public key:
+
+```bash
+# on the phone
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519    # only if there is no key yet
+cat ~/.ssh/id_ed25519.pub
+
+# on this machine, paste the line
+scripts/albuswall-web.sh add-key
+```
+
+Then, on the phone:
+
+```bash
+./albuswall-termux.sh -H 10.27.0.117        # -u sshadm is the default; -p changes the local port
+```
+
+The same links are in the UI: **More → Connect a device…** copies them. Scripts can
+send `X-AlbusWall-Token: <token>` (or `?token=`), and `POST /api/auth/session` is
+the exchange itself. `/api/health` and `/api/auth/*` are the only public `/api`
+routes; the page shell and `/static/*` carry no data and stay public (that is where
+the login screen comes from).
+
+Tokens: leave `[web] token` empty and it is generated once into `<state>/web_token`
+(0600, so it survives restarts); set it to pin your own. The log prints it either
+way — that is the pairing channel, on the same trust level as the IPC authkey file.
+
+#### Who connected (the web access log)
+
+`web/access_log.py` is one pure-ASGI middleware wrapped **around** the token gate
+(a refusal has to be logged too, and a gate wrapped outside it would never see
+those 401s). The gate writes its verdict into `scope["albuswall.auth_note"]`; the
+log line reads it — the decision is still made in exactly one place.
+
+| Level | One line per | Example |
+|---|---|---|
+| `INFO` | **new device** (non-loopback address, once per address per run) | `web.access: a device connected from 192.168.1.20:53124 (user-agent: Mozilla/5.0 (Linux; Android 14) …) [token via cookie]` |
+| `WARNING` | refused request (non-loopback, no valid token) | `web.access: refused 192.168.1.20:53124 GET /api/albums -> 401 (auth=denied)` |
+| `DEBUG` | every request | `web.access: 192.168.1.20:53124 GET /api/albums -> 200 (12.3 ms, auth=token:cookie)` |
+
+`auth=` is the gate's verdict: `loopback` / `token:header` / `token:cookie` /
+`token:query` / `public` (a public path — `/api/health`, `/api/auth/*`, the shell
+and `/static/*`) / `denied`. Loopback never counts as a "new device" (same person),
+so a browser on this machine only produces `DEBUG` lines.
+
+**The token is never logged** — not the `?token=…` in the query string, not the
+header, not the cookie. The request line is `scope["path"]` only (no query string),
+and the only headers read are `User-Agent` and `X-Forwarded-For`. The latter is
+recorded as a *clue* (it tells you a proxy is in front) and never used for a
+decision — the address that matters is `scope["client"]`, the same one
+`is_loopback` reads.
+
+The shipped `log_config.ini` sets root to `WARNING` ("a healthy start is silent"),
+which would have hidden the `INFO` line, so that file carries one section of its own:
+
+```ini
+[logger_albuswall.web.access_log]
+level=INFO
+handlers=
+qualname=albuswall.web.access_log
+```
+
+That section has its own level, so `[log] level = DEBUG` does **not** reach it —
+for a line per request, change that `level` to `DEBUG` (or drop the section). Older
+config directories (seeded before this section existed) are never overwritten, so
+`web/bootstrap.py` lifts the logger to `INFO` at startup when it has no level of its
+own; it only ever loosens towards `INFO`, never below a level you configured.
+
+#### The HTTP surface
+
+One domain per module under `web/api/` — the same shape `cli/commands/` uses for the
+command line, so a new domain is a new file plus one `install()` line:
+
+| Module | Resources |
+|---|---|
+| `web/api/auth.py` | `GET /api/auth/status` / `POST /api/auth/session` (token → cookie) / `logout` / `GET /api/auth/link` (pairing URLs) |
+| `web/api/albums.py` | list / detail / one page of assets (with `?tag=`) / create / rename / delete |
+| `web/api/assets.py` | detail (asset + tags + albums + navigation) / thumbnail / original file / favorite / hidden / trash / restore / tags / album membership |
+| `web/api/tags.py` | tag search suggestions (`GET /api/tags?q=`) / create-or-reuse a tag (`POST /api/tags`: `path` → `ensure_path`, or `name` + `parent` → `create`) / the whole tree with counts (`GET /api/tags/tree`) / rename (`PATCH`) / delete (`DELETE`, `?cascade=true`; children without it is a `409`) |
+| `web/api/sources.py` | import sources: list / detail / create / patch / delete (the flat `IngestSourceForm` field names) |
+| `web/api/settings.py` | settings: list / set one value / reset to default / `POST /api/settings/flush` |
+| `web/api/app.py` | `POST /api/app/quit` (the web equivalent of closing the Qt window) |
+
+Plus `GET /` (the page shell), `GET /static/…` (CSS / JS / icons) and
+`GET /api/health`. `/docs` carries the generated API docs.
+
+A third thing sits in front of them all: `web/auth.py` wraps the app in an ASGI
+middleware that answers `401` for any `/api/*` request that arrives without the
+access token. It runs before routing, so a new domain module cannot forget it.
+
+Two conventions hold across every module:
+
+* **reads** call the service straight from the request thread (a repository query is
+  pure read — the same rule the IPC worker threads follow);
+* **writes** always go through `main_loop_service.call` (`web/api.write`). FastAPI
+  runs a sync endpoint in a worker thread, while service writes must execute on the
+  main-loop thread (it owns `TrackingState`, and `Signal` dispatches synchronously).
+  `WebApplication.call_soon` is what makes the hop work: it captures the asyncio
+  loop uvicorn runs on and dispatches with `call_soon_threadsafe`.
+
+#### The interface itself
+
+`web/static/` holds the whole UI — no build step, no framework: the browser loads
+the page shell and ES modules, and every byte of data comes from `/api/*`.
+
+```text
+web/static/
+├─ index.html          # 壳：浮动的主页顶栏 / 内容层 / 五个子页 / 菜单 / 对话框
+├─ css/theme.css       # 设计令牌 + 通用件（按钮 / 输入 / 卡片 / 胶囊 / 弹出层）
+├─ css/app.css         # 主窗口（浮动主页顶栏 / 浮动搜索栏 / 网格 / 子页框与返回按钮）
+├─ css/pages.css       # 五个子页各自的版式
+├─ js/app.js           # 总装与全部动作（对应 presenter/main.py）
+├─ js/api.js           # /api/* 的唯一入口，一个端点一个函数
+├─ js/state.js         # 界面状态（普通对象，没有响应式魔法）
+├─ js/dom.js           # 造节点 / 格式化 / URL / 防抖
+├─ js/ui.js            # toast 与模态框（确认 / 输入）
+├─ js/views/*.js       # 视图：titlebar / content / album / tags / detail / source / settings / search
+└─ icons/              # 随包图标（从 theme/default/icons 复制，语义一致）
+```
+
+The three pages that carry the gallery itself (home / album / detail) share one
+floating-bar layout: the bars are *pinned over* the content instead of eating
+layout height, and the content reserves a matching blank channel (`padding-top`
+on `.content` / `.album-scroll`, the `inset` of `.media-fit`) that is measured at
+runtime into CSS variables — so any tile can be scrolled (or a photo panned) out
+from under them, without having to stay clear all the time.
+
+| Where | Top bar (floating) | Content | Bottom bar (floating) |
+|---|---|---|---|
+| home | cover + album name (stacked) · album · spring · search · more | virtual thumbnail grid (Ctrl+wheel / pinch zooms the columns) | — |
+| album page | back button, then the action row (spring · new album) | album picker + library views | — |
+| detail page | back button + status (index / file / zoom) | the asset, full bleed | tag bar · neighbours strip · actions (favourite / info / albums / trash) |
+
+The grid reads **oldest at the top, newest at the bottom**, and opening an album
+lands at the bottom (the cursor sits on the newest asset). The service still pages
+the other way round — `GET /api/albums/{uuid}/assets` is `taken_at DESC` — so the
+web layer keeps `state.assets` in *display* order and translates server page →
+display index in one place (`displayIndex` in `app.js`); page 0 of the server is
+exactly the bottom page the first paint needs, so the default view costs no extra
+request. The detail page's `←/→` and `index / total` follow the same display order
+(`displayNavigation` in `views/detail.js`), so flipping through stays consistent
+with what the grid shows.
+
+Keyboard keys follow the Qt defaults: `Esc` closes the current layer, `Alt+A` /
+`Alt+T` / `Alt+S` / `Alt+P` open the album / tag / import-source / settings pages,
+`F11` goes full screen, `/` opens the search bar, arrows move the grid cursor,
+`Enter` opens the detail page, and there `F` / `I` / `D` toggle the favourite, the
+info panel and the trash, with `←/→` flipping through the album.
+
+Zooming follows the Qt `MediaViewer` rule for rule (`views/detail.js`, the `ZOOM`
+block): `+` / `=` / `-` / `0` are zoom in / out / fit (`detail.zoom_in` / `_out` /
+`_fit`), `Ctrl`+wheel zooms around the pointer (a trackpad pinch arrives on the same
+path), a plain wheel pans, dragging with the left or middle button pans, and a
+double click flips between fit and 1:1. `scale` is a multiplier on *fit* (range
+0.05–64) and the pan offset is clamped so at least 25 % of the content stays inside
+the viewport — panning out entirely would leave nothing to grab. Switching asset
+resets both, and the status row shows the effective scale (`set_zoom`), exactly as
+the Qt status bar does.
+
+#### Organising: albums and tags
+
+Everything either UI does to *organise* a library is on the web UI too:
+
+| Operation | Where |
+|---|---|
+| New / rename / delete an album (its assets stay) | album page (`Alt+A`) → `+` / `Edit` / `Delete` |
+| Put an asset in / out of albums | detail page → **Albums** (or `A`) → the checkbox picker |
+| New root tag / new child tag | tag page (`Alt+T`) → the page's `+` / the row's `+` |
+| Rename a tag | tag page → the row's ✎ (prefilled with the current label) |
+| Delete a tag | tag page → the row's ✕ — a tag with children asks first, then cascades |
+| Tag / untag an asset | detail page tag bar: the picker lists the whole tree, one click toggles a row on or off (see below) |
+| Filter the grid by a tag | tag page → click the tag's name; or `/` search, then pick a suggestion |
+| Find assets that have no tags | `/` search bar → the `∅` toggle (adds `untagged:true`), or type `untagged:true` and press Enter |
+| Group an album's assets (each group becomes one block) | `/` search bar → the `⧉` toggle (writes `groups:expand`, off writes `groups:flat`); it is a modifier, not a fifth sort — the four orders keep deciding the direction |
+| Search videos including hidden ones | `/` search bar → `mime:video/ include-hidden:true` (deleted assets stay excluded) |
+| Browse the whole tree (with asset counts) | tag page — tags orphaned by a deleted parent are listed apart |
+
+#### Tagging on the detail page
+
+The other side of this UI is a phone, so the tag bar is built for taps — and the
+tree is a **floating panel** over the picture, opened from a button in the bar,
+so a closed tree costs the photo nothing:
+
+```text
+tag bar (in the bottom strip)     chips  ·  [search] [Tags ▾] [↶ Undo]
+                                  chips = the tags on this asset, each with its
+                                  own ✕ — the only untag path
+floating tree (above the bar)     [Select] [Edit tree]  …count…  ✕
+                                  Select: every row is an ADD button
+                                          (already-tagged rows are dimmed and
+                                          inert) — no checkboxes, no toggles, so
+                                          a stray tap can never remove a tag
+                                  Edit:   every row carries + (new child) /
+                                          ✎ (rename) / ✕ (delete), plus a
+                                          "New root tag" row — the tree is edited
+                                          right here, no trip to the tag page
+```
+
+* branches expand from their caret (the asset's own branches open by
+  themselves); rows carry no checkbox at all — an already-tagged row is just
+  dimmed and inert, so the only way to untag is the chip's `✕`;
+* **`Tags ▾` pops the panel up** and the same button (or the panel's `✕`) puts
+  it away; it floats over the picture, so it never shrinks the picture the way an
+  in-flow panel did, and the open/closed state is remembered in `localStorage`
+  (default: closed). Typing in the search box opens it too — it filters the
+  tree;
+* the panel is built **once**: switching asset re-renders its rows but keeps the
+  same DOM, so the branches you opened, the mode tab and the scroll position
+  stay put from one shot to the next;
+* the search box filters the flattened tree locally (exact name, then prefix,
+  then substring — `parent/child` paths too, hits highlighted). That is the way
+  to reach one tag out of hundreds without hunting. A name that is not an exact
+  tag gets a *Create “…”* row first (`ensure_path`);
+* **`↶ Undo`** walks back through the last 20 tag changes *of this asset*, so a
+  wrong tap does not mean hunting the tag down again;
+* writes are optimistic (the chip flips instantly) and serialized, so hammering
+  the rows cannot let an older response overwrite a newer set;
+* keyboard still works as a shortcut: `↑/↓` pick, `Enter` adds, `Backspace` in
+  an empty box drops the last chip, `Esc` clears the query.
+
+The tag page (`Alt+T`) is the same tree one page over: the `+` / `✎` / `✕`
+actions are always visible (they used to appear on hover only, which a phone
+cannot do), rows are sized for a finger, and any branch can be collapsed.
+
+#### Browsing inside the detail page
+
+The strip above the action bar holds the current asset plus `NAV_RADIUS` (12)
+neighbours on each side — a window of the album, horizontally scrollable, the
+current one centred. When the grid's loaded page does not contain the current
+asset any more (an album can have tens of thousands), the window is fetched
+around `navigation.index` instead of degrading to three cells.
+
+Three ways to flip: the strip (click a cell), the keyboard (`←/→`), and a
+horizontal touch swipe on the picture — a swipe pans the picture instead once it
+is zoomed in past fit, the way a phone gallery behaves.
+
+#### When the link is flaky
+
+The phone reaches this process through an SSH tunnel, so a bad Wi-Fi hop shows up as
+requests that simply hang (measured on this machine: retransmits, `cwnd` collapsed to
+1, a 180 KB response taking tens of seconds). Three things keep the UI usable:
+
+* **every request has a 15 s timeout** (`AbortController`) and a `GET` is retried twice
+  with backoff; writes are never retried, so nothing happens twice;
+* **a banner** appears when the retries are exhausted — `no answer from the main
+  process … Retry` — instead of leaving a half-drawn page; the banner clears itself as
+  soon as any request answers again, and `Retry` re-runs the boot or re-reads the
+  album. Before that, `loading…` in the title bar and `Loading “All”…` in the grid
+  cover the slow path, and a shell-level watchdog (plain inline script, no modules)
+  says so on screen if the app has not started after 8 s;
+* **the first screen is small**: a page is 60 assets (~66 KB, was 200 → 183 KB) and
+  the album cover thumbnail is `spec=small` (~22 KB, was `medium` → 216 KB) — 89 KB in
+  total instead of 400 KB before the grid fills in with lazy thumbnails.
+
+#### The home grid: a real scrollbar and a zoom
+
+`/api/albums/{uuid}/assets` reports a `total`, so the grid is a **virtual list
+over the whole album**: the canvas (`#grid-canvas`) is as tall as every row of
+the album, only the rows in the viewport (plus two on each side) exist as DOM,
+and the pages covering them are fetched on demand. A 3000-asset album scrolls
+over 3000 rows and dragging the thumb to the middle lands on the middle shot —
+the old version sized the scrollbar by whatever happened to be loaded.
+
+Tiles per row zoom the way the Qt `TileView` does it: **Ctrl+wheel** (a trackpad
+pinch arrives on the same `wheel` event), in whole steps of 120 units so a
+trackpad's tiny deltas cannot jitter the column count, a direction flip
+resetting the accumulator, and the tile under the pointer anchoring the zoom
+(captured before, restored after). Columns run from 1 to 12, default to whatever
+the viewport width suggests at ~150 px per tile, and are remembered in
+`localStorage`. On a touch screen the same thing is a **two-finger pinch** on
+the grid. The page itself never zooms: `preventDefault()` on the Ctrl+wheel.
+
+Zooming on a touch screen follows the same `MediaViewer` rules as the desktop
+path (`views/detail.js`, the `ZOOM` block): **pinch** scales around the midpoint
+of the two fingers, **one finger drags** the picture while zoomed, a **double
+tap** flips between fit and 1:1, and the pan limit keeps at least 25 % of the
+picture inside the viewport. The page itself is not allowed to zoom — the
+viewport meta sets `user-scalable=no`, `touchmove` is cancelled while zoomed,
+and iOS `gesturestart` is blocked — the whole point is that a pinch grows the
+picture, not the page. Videos zoom and pan on exactly the same path: their
+element carries `touch-action: none` too, otherwise the browser claims the pinch
+for a page zoom before the handler ever sees it.
+
+The tag page mirrors the Qt side's tag bar / `TagEditDialog` / `TagEditorPresenter`:
+one `island` card holding a nested list, and structural edits dispatched as intents
+to `app.js` (the only module that knows both the views and `/api/*`), exactly as
+`views/album.js` does for albums.
+
+Two things stay CLI-only, in both UIs alike: *moving* a tag under another parent
+(`tag move`) and *restoring* a soft-deleted tag (`tag restore` — nothing lists
+deleted tags, so there is no id to hand it). The import-source page, by contrast, is
+web-only in shape but complete: it edits the same `IngestSourceForm` the Qt form
+does.
+
+`--headless` means nothing to this frontend (there is no window to hide), and it is
+mutually exclusive with the Qt UI — one main loop, one implementation.
 
 ### Theming & objectName inspection
 
@@ -494,14 +925,40 @@ failure) · `2` config error · `64` usage · `70` software error · `71` OS err
 | Errors | `cli/errors.py`, `cli/dispatch_errors.py` | `AppError` families + `ServiceError` → exit-code translation |
 | Transport | `infrastructure/ipc/manager.py` | `register_ipc`: accept loop, connections, forwarding |
 | Client | `cli/cli.py` | entry: parse → probe → run → render (no GUI imports) |
-| Output | `cli/render.py` | aligned tables / `--json`, CJK display width |
+| Output | `cli/render.py` | aligned tables / `--json` (auto-pretty) / `--compact`, CJK display width, progress lines |
+| Progress | `cli/progress.py` | outbound progress reporter — long commands report while they run |
+| Jobs | `infrastructure/job/` | background job registry: submit → `job_id` → poll status / progress |
 
 - **Transport is `multiprocessing.connection`**: `AF_UNIX` on POSIX,
   named pipes (`AF_PIPE`) on Windows — one code path, zero dependencies.
   Frames are `send_bytes`/`recv_bytes` JSON, never pickle.
 - **Commands never format output themselves**: they return JSON-ready
   structures and `cli/render.py` decides human table vs `--json`, so every
-  domain (~80 commands) prints the same way.
+  domain (~80 commands) prints the same way. `--json` is **auto-pretified**:
+  a result that is itself a JSON string is decoded and re-indented, and
+  `--compact` gives the un-indented variant for scripts.
+- **Multi-frame replies (streaming)**: a long command may report progress while
+  it runs. The client always sends `stream: true`; the endpoint answers with
+  zero or more `{"ok": true, "partial": true, "progress": {label, current,
+  total, message}}` frames and then the usual terminal frame. Old clients never
+  set `stream` and therefore never see a partial frame, old servers simply send
+  none and the client loop ends on the first frame — so `PROTOCOL_VERSION` is
+  unchanged. The CLI draws those frames as a **single-line progress bar on
+  stderr**, only when stderr is a terminal, and clears it afterwards (stdout
+  stays machine-clean for `--json` pipelines). Per-frame timeout, not
+  per-command: a command that keeps reporting never trips the 5 s call timeout.
+- **Long commands have two entries, one implementation**: *watch it* (streaming,
+  above) or *submit and come back later* (jobs). `dedupe.clean` / `trash.empty`
+  are the watching form; `dedupe.clean-async` / `trash.empty-async` submit to
+  `job_service` and return a `job_id` immediately, then `job status <id>` /
+  `job wait <id>` / `job list` answer "where is it now". Both drive the very
+  same service call through the same `progress=` hook — only the exit differs
+  (IPC partial frames vs. a record you poll). `job wait` blocks server-side and
+  rebroadcasts the job's progress as partial frames, so the two entries compose:
+  a background job can still show a progress bar while you wait for it.
+  Jobs live in memory (last 50 finished) and are not cancellable — Python
+  threads have no safe cancellation point, so `job.status` reports `running`
+  rather than a fake `cancelled`.
 - **Address** lives in `$XDG_RUNTIME_DIR/<author>/<app>/ipc.sock` (`0600`, dir
   `0700`), with `<XDG cache>/<author>/<app>/run-<uid>/ipc.sock` as the fallback when
   `XDG_RUNTIME_DIR` is unusable, or `\\.\pipe\albuswall-<user>` on Windows; the
@@ -548,6 +1005,22 @@ explicit on purpose, no directory scanning, and `registry.freeze()` in
 instead of a silent gap. Output is never printed by the command: it returns a
 JSON-ready structure and `cli/render.py` decides table vs `--json`.
 
+Long-running commands can report progress without changing their signature:
+
+```python
+from albuswall.cli.progress import report
+
+report(label="scanning", total=len(items))       # phase change → one frame
+for index, item in enumerate(items, start=1):
+    ...
+    report(label="scanning", current=index, total=len(items))
+```
+
+`report` is a no-op when nobody is listening (GUI, tests, an old client), so it
+is safe to call unconditionally; a service that wants to stay CLI-agnostic takes
+a `progress=` callable and calls it with the same keywords
+(`albuswall.service.shared.notify_progress` is the None-safe wrapper).
+
 Layout:
 
 ```text
@@ -563,7 +1036,9 @@ cli/command/                        # Command / Param, registry, dispatcher
 cli/local/                          # client-side commands (help, version)
 cli/remote/                         # name table + forwarding + error translation
 cli/argv.py                         # argv → {"cmd", "args", "kwargs"}
-cli/render.py                       # tables / --json output
+cli/render.py                       # tables / --json output / progress lines
+cli/progress.py                     # outbound progress reporter (multi-frame replies)
+infrastructure/job/service.py       # background jobs: submit → job_id → status/progress
 cli/bootstrap.py                    # registry_cli / mount_cli: container + hooks
 cli/cli.py                          # client entry: parse → probe → run → render
 tests/test_cli/                     # headless end-to-end tests
@@ -590,6 +1065,11 @@ The shipped `[log] level` is *empty* on purpose (do not touch the level, let
 `level = DEBUG` (or `TRACE`) in `<config dir>/config.ini` — or change the level in
 `log_config.ini` directly.
 
+The web access log (`web.access:`) is the one exception to "silent by default":
+its logger has its own section at `INFO`, so `a device connected from …` and
+`refused …` lines are printed without touching any config — see
+[Who connected](#who-connected-the-web-access-log).
+
 No-log quick check instead of reading logs:
 
 ```bash
@@ -605,12 +1085,17 @@ src/
 └── albuswall/
     ├── __about__.py           # version, authors, supported Python range, file names
     ├── __main__.py            # dispatcher: `albuswall` script + `python -m albuswall`
-    ├── entrypoint.py          # decide: launch GUI / --headless / act as IPC client
-    ├── main.py                # composition root: container + plugins (phase 0..6)
+    ├── entry/                 # the argv → main loop layer
+    │   ├── entrypoint.py      # decide: launch GUI / --headless / act as IPC client
+    │   ├── argv.py            # --config / --config-name / --path / --main-loop
+    │   ├── bootstrap.py       # the entry's own wiring: argv facts → container,
+    │   │                      #   process shell (Runtime + log buffer), lifecycle logs, gc
+    │   └── main.py            # composition root: the phase 0..6 call sequence
     ├── cli/                   # command surface: client + IPC request handler
     │   ├── cli.py             # client entry: parse → probe → run → render
     │   ├── argv.py            # argv → {"cmd", "args", "kwargs"} (shlex/literal_eval)
-    │   ├── render.py          # output: aligned tables / --json, CJK width, ✓ marks
+    │   ├── render.py          # output: aligned tables / --json / --compact, CJK width, ✓ marks
+    │   ├── progress.py        # outbound progress reports (multi-frame replies)
     │   ├── command/           # machinery: Command/Param, registry, dispatcher
     │   ├── commands/          # one module per domain (album, source, config, …)
     │   ├── conf.py            # the `[cli]` section declaration
@@ -701,7 +1186,8 @@ application's `--headless` negation.
 - Python ≥ 3.11 (3.11 – 3.14 supported)
 - SQLite via the standard library
 - Core: standard library + `psutil`, `apscheduler`
-- Optional built-in UI: PySide6
+- Optional built-in UI: PySide6 (`--extra ui`)
+- Optional web UI: FastAPI + uvicorn (`--extra web`), a port of the Qt design
 - Image processing: Pillow ≥ 12.3.0
 
 `pyproject.toml` pins the ranges actually tested:
@@ -711,10 +1197,14 @@ application's `--headless` negation.
 | `psutil` | `>=7.2.2` | load/memory aware concurrency control |
 | `apscheduler` | `>=3.10.0` | trash cleanup + scheduled tasks |
 | `pillow` | `>=12.3.0` | thumbnails, EXIF, format sniffing |
-| `pyside6` | `>=6.11.0` | the built-in UI plugin |
+| `pyside6` | `>=6.11.0` | the built-in UI plugin (`--extra ui`) |
+| `fastapi` | `>=0.115.0` | the web UI plugin: the HTTP surface over the main process (`--extra web`) |
+| `uvicorn` | `>=0.30.0` | the web UI plugin: the ASGI server that plays the main-loop role |
 
 PySide6 is no longer a mandatory core dependency.  
-It is required only when using the built-in PySide6 UI plugin.
+It is required only when using the built-in PySide6 UI plugin; FastAPI + uvicorn
+are required only when using the web UI plugin (both stand down silently when
+their dependencies are missing, and the main loop falls back to `headless`).
 
 ---
 
@@ -827,7 +1317,7 @@ transaction.
 
 Both databases carry a schema version in `PRAGMA user_version`, and each one is
 its **own** number: `SCHEMA_VERSION` for the main database and
-`CACHE_SCHEMA_VERSION` for the cache database (both `1` in
+`CACHE_SCHEMA_VERSION` for the cache database (`2` and `1` today — see
 `infrastructure/database/connector.py`). The packaged `resources/sql/*.sql`
 always describes the **current** shape, and opening a file compares its
 `user_version` against the number the code expects:
@@ -836,9 +1326,11 @@ always describes the **current** shape, and opening a file compares its
   indexes/triggers someone dropped by hand) without touching the version or
   the metadata;
 * **the file is older** — the main database is upgraded by the update scripts in
-  `infrastructure/database/migrations/`, one version step at a time. A
-  migration script is a `.py` file whose **filename is the version range**:
-  `v{from}_to_v{to}.py` (optionally `_description`), and it exposes
+  `infrastructure/database/migrations/`, one version step at a time. A shape
+  that never reached a real database does not get a step of its own: the whole
+  round lands in one script, so an upgrade is one transaction and one pair of
+  WARNINGs. A migration script is a `.py` file whose **filename is the version
+  range** (`v{from}_to_v{to}.py`, optionally `_description`), and it exposes
   `upgrade(conn)`. Each step runs in its own transaction with foreign keys off,
   is verified with `PRAGMA foreign_key_check`, then stamps the new version and
   is recorded in `schema_migrations`; a failing step is rolled back whole and
@@ -870,7 +1362,9 @@ never by the replayed schema script.
 A schema change therefore touches three things together: edit
 `resources/sql/*.sql`, bump `SCHEMA_VERSION` (or `CACHE_SCHEMA_VERSION`), and
 drop a `v{old}_to_v{new}.py` into `migrations/` — the last one only for the
-main database; the cache database gets the bump and the rebuild.
+main database; the cache database gets the bump and the rebuild. A change that
+has not shipped yet is folded into the pending script instead of getting a new
+version number of its own.
 
 Seeding (`infrastructure.seed`) copies the packaged templates into
 `${path:config}` **only when they are missing** — an existing file is never
@@ -983,6 +1477,9 @@ The new architecture is intended to make these features faster to restore and ea
 
 | Document | Content |
 |---|---|
+| `docs/DEDUPE.md` | deduplication: how a duplicate group is found, the `__system__/{duplicate,keep}` tags, the per-source `dedupe_rules`, the “possibly duplicated” library view, and `dedupe.clean` (trash the non-kept members) |
+| `docs/TAG_STRUCTURE.md` | the tag model (canonical tree / aliases / bindings), what each operation means structurally, and how to design your own scheme |
+| `docs/plugin-author-guide.md` | writing a plugin: `PluginContext`, factory signatures, write paths and rollback |
 | `docs/PORTING_NOTES.md` | what the repository / service / UI port changed, and every place where the new framework won over the old one |
 | `docs/SETTINGS_PAGE_PLAN.md` | the settings page redesign: measured layout, plan, implementation record |
 | `docs/UI_TODO.md` | window layout / interaction audit and the open items |

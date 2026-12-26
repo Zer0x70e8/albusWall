@@ -1,7 +1,7 @@
 # test_bootstrap: the project-level boot, with only the main loop mocked.
 
 """``main.main()`` assembles four fragments: the startup log buffer + ``Runtime``,
-the boot (``main._boot``), ``app.exec()``, and a main loop that blocks until a
+the boot (``entry.main._boot``), ``app.exec()``, and a main loop that blocks until a
 signal.
 
 The only fragment a test cannot run as-is is the loop, so this module keeps the
@@ -11,10 +11,11 @@ real boot and rebuilds the rest around a bounded one:
   :class:`~albuswall.core.main_loop.HeadlessMainLoop` and adds a single deadline:
   after :data:`BOOT_SECONDS` it calls ``quit()``, so ``run()`` ends exactly the way
   a signal would end it, with code ``0``;
-* :func:`_main` is ``main._main`` re-assembled: it claims the ``main_loop`` slot
-  *before* ``main._boot(app)``, so the boot's own ``resolve_slot("main_loop")``
-  picks the bounded loop up, then calls the real ``_boot`` and the real
-  ``app.exec()``;
+* :func:`_main` is ``main._main`` re-assembled: it claims ``main_loop`` through
+  ``app.set_slot`` *before* ``entry.main._boot(app)``, so the boot's own
+  ``resolve_option("main_loop")`` picks the bounded loop up instead of the option
+  ``[plugin] main_loop`` would have chosen, then calls the real ``_boot`` and the
+  real ``app.exec()``;
 * the case wraps that in ``Runtime(MemoryCacheHandler())`` like ``main()`` does, so
   the top-level exception mapping and the exit-hook teardown are covered too.
 
@@ -31,10 +32,10 @@ The declaration table needs the same treatment
 (``clean_default_namespace``), and that is the right isolation for unit tests:
 they declare their own classes inside the case. A boot case is the exception —
 the declarations it needs were made at **collection time**, when this module
-imported ``albuswall.main`` (its module-level ``@configclass ... Confs``, plus
-whatever that import chain declares). Clearing the table afterwards leaves those
-rows unregistered, and the boot's ``Confs().debug`` read raises
-``ItemNotRegisteredError``.
+imported ``albuswall.entry.main`` (which pulls in ``entry.bootstrap`` and with it the
+module-level ``@configclass ... Confs``, plus whatever that import chain declares).
+Clearing the table afterwards leaves those rows unregistered, and the boot's
+``debug_enabled()`` read raises ``ItemNotRegisteredError``.
 
 So this module snapshots the declaration table at collection (:data:`_DECLARED`)
 and puts it back after the clear (:func:`restore_declarations`): rows and id
@@ -58,8 +59,8 @@ from albuswall.configue import DefaultNamespace
 from albuswall.configue.bootstrap import Files, Paths
 from albuswall.core import Application, ExitCode, Runtime, hooks_map
 from albuswall.core.main_loop import HeadlessMainLoop
+from albuswall.entry.main import _boot
 from albuswall.log.handlers import MemoryCacheHandler
-from albuswall.main import _boot
 
 pytestmark = [pytest.mark.bootstrap, pytest.mark.full]
 
@@ -152,10 +153,11 @@ class BoundedHeadlessLoop(HeadlessMainLoop):
 
 
 def _main(app: Application) -> ExitCode:
-    """``main._main`` with the loop mocked: claim the slot, boot, then exec.
+    """``main._main`` with the loop mocked: claim the option, boot, then exec.
 
-    The slot is claimed *before* ``_boot``: ``_boot`` resolves ``main_loop`` in its
-    fourth phase, and an explicit value wins without arbitration.
+    The value is claimed *before* ``_boot``: ``_boot`` resolves ``main_loop`` in its
+    fourth phase (``app.resolve_option``), and an explicit value beats the option
+    the configuration would have picked.
     """
     app.set_slot("main_loop", BoundedHeadlessLoop(BOOT_SECONDS))
     _boot(app)
@@ -216,14 +218,16 @@ def test_project_bootstrap() -> None:
     assert code == ExitCode.OK
     assert BOOT_SECONDS <= elapsed < BOOT_SECONDS + TOLERANCE_SECONDS
 
-    # the boot really ran: the config facade is in the container and the slot was
-    # resolved, started and stopped
+    # the boot really ran: the config facade is in the container and the main loop
+    # option was resolved, published into the container, started and stopped
     container = Application.container()
     assert container.require("config") is container.require("configue")
-    slot = Application.instance().slots.get("main_loop")
-    assert isinstance(slot.resolved, BoundedHeadlessLoop)
-    assert slot.resolved.code == ExitCode.OK
-    assert slot.started is True
+    options = Application.instance().options
+    loop = options.resolved("main_loop")
+    assert isinstance(loop, BoundedHeadlessLoop)
+    assert container.require("main_loop") is loop
+    assert loop.code == ExitCode.OK
+    assert options.started("main_loop") is True
 
     # the two databases are two files in two directories: user data under
     # ``[path] data``, the deletable cache under ``[path] cache``
@@ -237,5 +241,5 @@ def test_project_bootstrap() -> None:
     assert exits == ["exit"]
 
     # ...and the loop stopped without leaving its timer behind
-    assert slot.resolved.timer is not None
-    assert not slot.resolved.timer.is_alive()
+    assert loop.timer is not None
+    assert not loop.timer.is_alive()

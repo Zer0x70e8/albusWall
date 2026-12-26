@@ -197,7 +197,7 @@ grep -rn --include='*.py' --include='*.md' \
 3. **`service/__init__.py` 的 `_ARG_MAP`** 是一张手写的构造注入表（15 条）。
    它现在是对的，但每加一个服务就要改它一次 —— 什么时候值得换成声明式的
    "依赖签名即注入"，取决于下一次有人漏改它的时候。
-4. **`ui/presenter/*` 里的 `_bind_backend`**（`main.py` 与
+4. **`ui/presenter/*` 里的 `_bind_backend`**（`entry/main.py` 与
    `settings_presenter.py` 逐字相同）可以落到 `Presenter` 基类，但两者的
    handler 语义不同，值得一次专门的重整而不是顺手合并。
 5. **`configue/_reader/ini/`** 与 `configue/_writer/ini/` 各自维护一份

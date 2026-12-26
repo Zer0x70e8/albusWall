@@ -60,7 +60,7 @@ class IngestSourceRepository(BaseRepository):
     _ALL_COLUMNS: Final[str] = """
         id, title, description, tags, 
         source_path, device, mount_point, fs_type, mount_options,
-        auto_mount, file_type_check, file_types, import_rules,
+        auto_mount, file_type_check, file_types, import_rules, dedupe_rules,
         subfolder_recursion, subfolder_recursion_depth,
         trigger_config, 
         disabled, is_deleted, 
@@ -85,6 +85,8 @@ class IngestSourceRepository(BaseRepository):
         "tags": _dump_json,
         # 导入规则（JSON 数组）：写路径整份替换，语义在 service/importer/rules.py。
         "import_rules": _dump_json,
+        # 去重规则（JSON 数组，同样整份替换），语义在 service/dedupe/rules.py。
+        "dedupe_rules": _dump_json,
         "subfolder_recursion": int,
         "subfolder_recursion_depth": _EXACTLY,
         "trigger_config": _dump_json,
@@ -280,9 +282,9 @@ class IngestSourceRepository(BaseRepository):
                 title, description, source_path, device, mount_point,
                 fs_type, mount_options,
                 auto_mount, disabled, file_type_check, file_types, tags,
-                import_rules,
+                import_rules, dedupe_rules,
                 subfolder_recursion, subfolder_recursion_depth, trigger_config
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         trigger_json = (
             None if source.trigger_config is None
@@ -302,6 +304,7 @@ class IngestSourceRepository(BaseRepository):
             _dump_json(source.file_types),
             _dump_json(source.tags),
             _dump_json(source.import_rules),
+            _dump_json(source.dedupe_rules),
             int(source.subfolder_recursion),
             source.subfolder_recursion_depth,
             trigger_json,

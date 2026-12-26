@@ -39,6 +39,7 @@ from albuswall.dto.source.query import MANUAL_SOURCE_ID
 from albuswall.dto.utils import coerce_enum
 from albuswall.log import getLogger
 from albuswall.service.media import plan_for_mime
+from albuswall.service.rule_match import day_taken_at
 
 if TYPE_CHECKING:  # 只为类型标注
     pass
@@ -317,6 +318,14 @@ def process_candidate(
                 width, height, taken_at, exif_json = _extract_image_metadata(
                     abs_path)
 
+        # 路径日期兜底：文件自己不带拍摄时间（截图 / 下载 / Exif 被剥掉的导出），
+        # 就看它所在的目录名。相册导出（按天分目录的 zip）与按天整理的媒体库
+        # 都是 ``<YYYY-MM-DD>/…`` 这个形状，日期明摆在那儿 —— 少了它 ``taken_at``
+        # 全 NULL，而默认排序是 ``taken_at IS NULL`` 打头，整个时间维度就退化成
+        # 按 id 排（见 repositories/utils/asset_order.py）。
+        if taken_at is None:
+            taken_at = _taken_at_from_path(candidate.path)
+
         return ProcessResult("ok", dto=AssetCreate(
             uuid=candidate.uuid,
             # 直接沿用候选表的相对路径（相对 source_path 的 POSIX 路径）。
@@ -340,6 +349,20 @@ def process_candidate(
     except Exception as e:  # noqa: BLE001 —— 单个候选的意外不该炸掉整批
         _logger.exception("Failed to process candidate %s: %s", candidate.uuid, e)
         return ProcessResult("fail", reason="exception")
+
+
+def _taken_at_from_path(rel_path: str) -> Optional[str]:
+    """相对路径里的日期目录 → ``taken_at``（``YYYY-MM-DDT00:00:00``）；没有则 None。
+
+    这是**兜底**：只有 Exif / mp4 元数据都拿不到时间时才会走到。
+
+    口径本身（最深一层日级目录、只认真实日期、年份 1990–2035、时间固定
+    ``T00:00:00``）**不在这里** —— 它是共享原语
+    :func:`albuswall.service.rule_match.day_taken_at`：导入规则的 ``set_from``
+    用的是同一份实现，两边必须给出同一个日期。本函数只是它在导入兜底这条
+    路上的旧名字（``scripts/backfill_taken_at.py`` 与测试按这个名字取用）。
+    """
+    return day_taken_at(rel_path)
 
 
 def _compute_file_hash(path: Path) -> str:

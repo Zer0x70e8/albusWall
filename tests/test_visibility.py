@@ -7,15 +7,17 @@
 ===========================  ========  =============================================
 ``DELETED``                  持久      ``assets.is_deleted``（回收站）
 ``SOURCE_DELETED``           持久      ``ingest_source.is_deleted``（整源下线）
-``USER_HIDDEN``              持久      ``assets.is_hidden``（用户主动隐藏）
+``USER_HIDDEN``              持久      ``hidden`` 系统标签的绑定（总根下）
 ``SOURCE_OFFLINE``           运行时    ``SourceAvailability``（拔盘 / 挂载失败 / 目录消失）
 ===========================  ========  =============================================
 
 分层：
 
 * **一条定义**：:class:`~albuswall.dto.visibility.AssetVisibility`（放行哪些原因）；
-* **一处实现**：``repositories/utils/visibility.visible_where`` /
-  ``deleted_where`` —— 持久原因拼进默认谓词，运行时原因按快照拼 ``NOT IN``；
+* **一处实现**：``repositories/utils/visibility.visible_where`` ——
+  持久原因拼进默认谓词，运行时原因按快照拼 ``NOT IN``。回收站不再是反面
+  特例：它是 ``AssetVisibility.TRASH_VIEW``（``only={DELETED}`` 切片），
+  原来的 ``deleted_where`` 已随极性翻转一起退役；
 * **一个参数**：仓储 / 服务 / 命令的读接口统一收 ``visibility``，不再有
   ``include_deleted`` / ``include_offline`` 这类逐项布尔；
 * **数据不丢**：默认过滤，``ALLOW_ALL`` 与各旗标随时能查到（CLI 全都能查）。
@@ -29,18 +31,22 @@ import pytest
 
 from albuswall.common.constants.albums import (
     VIRTUAL_ALBUM_ALL_UUID,
+    VIRTUAL_ALBUM_DUPLICATE_UUID,
     VIRTUAL_ALBUM_HIDDEN_UUID,
     VIRTUAL_ALBUM_OFFLINE_UUID,
     VIRTUAL_ALBUM_TRASH_UUID,
 )
+from albuswall.common.constants.tags import HIDDEN_TAG_UUID
 from albuswall.common.enums import SourceAvailability
 from albuswall.common.enums.visibility import HiddenReason
 from albuswall.dto.album import Asset
+from albuswall.dto.asset_set import TRASH_SET, AssetSet
 from albuswall.dto.source.command import IngestSourceCreate
 from albuswall.dto.source.query import MANUAL_SOURCE_ID, IngestSource
 from albuswall.dto.visibility import (
     ALLOW_ALL,
     TRASH,
+    TRASH_VIEW,
     VISIBLE,
     VISIBLE_IF_ONLINE,
     AssetVisibility,
@@ -55,7 +61,6 @@ from albuswall.repositories.asset import AssetRepository
 from albuswall.repositories.source import IngestSourceRepository
 from albuswall.repositories.utils.visibility import (
     active_asset_where,
-    deleted_where,
     lifecycle_asset_where,
     visible_where,
 )
@@ -112,7 +117,7 @@ def test_visibility_with_offline_is_a_new_snapshot():
     assert merged.offline_sources == (3, 7)        # 事实去重保序
     assert base.offline_sources == ()              # 原对象不可变
     assert merged.describe() == (
-        "allow=deleted,source_deleted; only=-; offline=2")
+        "allow=deleted,source_deleted; only=-; offline=2; members=-; albums=-")
 
 
 def test_visibility_for_translates_the_three_cli_flags():
@@ -130,10 +135,11 @@ def test_visible_where_emits_the_three_persistent_clauses():
     clause, params = visible_where("a")
     assert params == ()
     assert "a.is_deleted = 0" in clause
-    assert "a.is_hidden = 0" in clause
+    # 第 3 段：隐藏标签闭包的否定（不是列检查 —— 隐藏是标签绑定）
+    assert "a.id NOT IN (SELECT at.asset_id FROM asset_tags AS at" in clause
     assert "EXISTS (SELECT 1 FROM ingest_source AS s" in clause
-    # 没有离线快照就不拼第 4 段
-    assert "NOT IN" not in clause
+    # 没有离线快照就不拼第 4 段（第 3 段的 NOT IN 是隐藏闭包，不是它）
+    assert "source_id NOT IN" not in clause
 
 
 def test_visible_where_injects_the_runtime_exclusion():
@@ -149,19 +155,30 @@ def test_visible_where_respects_the_allow_set():
     # 只放行删除 → 隐藏与离线仍然生效
     clause, _ = visible_where("", TRASH.with_offline([9]))
     assert "is_deleted" not in clause
-    assert "is_hidden = 0" in clause
-    assert "NOT IN" in clause
+    assert "asset_tags AS at" in clause          # 隐藏那一段照旧在
+    assert "source_id NOT IN" in clause
     # 只放行拔盘 → 删除 / 隐藏照样过滤，且不再拼排除集
     clause, params = visible_where("", VISIBLE_IF_ONLINE.with_offline([9]))
     assert params == ()
-    assert "is_deleted = 0" in clause and "NOT IN" not in clause
+    assert "is_deleted = 0" in clause
+    assert "source_id NOT IN" not in clause      # 不放行拔盘也不拼排除集
 
 
-def test_deleted_where_flips_only_the_lifecycle_clause():
-    clause, params = deleted_where("", TRASH.with_offline([4]))
+def test_trash_view_is_a_slice_not_a_polarity_flip():
+    """回收站集合口径 = ``only={DELETED}`` 切片（极性翻转已退役）。
+
+    切片产出 ``is_deleted = 1``，其余三段照旧：隐藏的资产在回收站里也不出现，
+    源已删放行（``allow`` 里有 ``SOURCE_DELETED``），离线源按快照排除。
+    """
+    assert TRASH_VIEW.only == frozenset({HiddenReason.DELETED})
+    clause, params = visible_where("", TRASH_VIEW.with_offline([4]))
     assert "is_deleted = 1" in clause
-    assert "is_hidden = 0" in clause        # 隐藏的资产在回收站里也不出现
+    assert "asset_tags AS at" in clause          # 隐藏的资产在回收站里也不出现
+    assert "EXISTS (SELECT 1 FROM ingest_source" not in clause   # 源已删放行
     assert params == (4,)
+    # 集合口径与调用方口径是两件事：TRASH 放行已删除但不切片
+    assert TRASH.only is None
+    assert TRASH_SET.visibility.only == frozenset({HiddenReason.DELETED})
 
 
 def test_visible_where_chunks_large_offline_sets():
@@ -184,14 +201,16 @@ def test_lifecycle_where_asks_only_whether_the_row_is_alive():
     """
     clause = lifecycle_asset_where("a")
     assert "a.is_deleted = 0" in clause
-    assert "a.is_hidden" not in clause
+    assert "asset_tags" not in clause            # 隐藏（标签绑定）不算"死"
     assert "NOT IN" not in clause
     # 旧名字仍然指向同一段（兼容既有调用点）
     assert active_asset_where("a") == clause
-    # 与读路径口径的差别恰好是"隐藏"那一段
-    assert visible_where("a")[0] == f"a.is_deleted = 0 AND a.is_hidden = 0 AND " \
-        f"EXISTS (SELECT 1 FROM ingest_source AS s " \
-        f"        WHERE s.id = a.source_id AND s.is_deleted = 0)"
+    # 与读路径口径的差别恰好是「隐藏」与「源在线」那两段
+    read_path = visible_where("a")[0]
+    assert read_path.startswith("a.is_deleted = 0 AND a.id NOT IN (")
+    assert read_path.endswith(
+        "AND EXISTS (SELECT 1 FROM ingest_source AS s "
+        "        WHERE s.id = a.source_id AND s.is_deleted = 0)")
 
 
 # --------------------------------------------------------------------------- #
@@ -379,10 +398,37 @@ def _add_source(repo, title: str, path: str, **overrides) -> int:
                                           **overrides))
 
 
+def _hide(connector, asset_uuid: str) -> None:
+    """把一张资产"隐藏"—— 打上总根下的 ``hidden`` 系统标签（schema v2 起）。"""
+    conn = connector.connect()
+    conn.execute(
+        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_uuid) "
+        "SELECT id, ? FROM assets WHERE uuid = ?",
+        (str(HIDDEN_TAG_UUID), asset_uuid))
+    conn.commit()
+
+
+def _unhide_all(connector) -> None:
+    """摘掉全部隐藏绑定（"没人被隐藏"的场景）。"""
+    conn = connector.connect()
+    conn.execute("DELETE FROM asset_tags WHERE tag_uuid = ?",
+                 (str(HIDDEN_TAG_UUID),))
+    conn.commit()
+
+
+def _is_hidden(connector, asset_uuid: str) -> bool:
+    """这张资产挂着隐藏标签吗（直查绑定，不走可见性口径）。"""
+    row = connector.connect().execute(
+        "SELECT 1 FROM asset_tags AS at JOIN assets AS a ON a.id = at.asset_id "
+        "WHERE a.uuid = ? AND at.tag_uuid = ?",
+        (asset_uuid, str(HIDDEN_TAG_UUID))).fetchone()
+    return row is not None
+
+
 def _add_asset(connector, *, source_id: int, name: str,
                taken_at: str = "2024-01-01T00:00:00",
                album_id: int | None = None,
-               is_deleted: int = 0, is_hidden: int = 0) -> str:
+               is_deleted: int = 0, hidden: bool = False) -> str:
     uuid = str(uuid4())
     # Connector 的连接是**线程本地长连接**：不要 with closing() 它。
     conn = connector.connect()
@@ -390,11 +436,13 @@ def _add_asset(connector, *, source_id: int, name: str,
         """
         INSERT INTO assets (uuid, file_path, source_id, original_name,
                             mime_type, file_hash, width, height,
-                            taken_at, is_deleted, is_hidden)
-        VALUES (?, ?, ?, ?, 'image/jpeg', ?, 100, 100, ?, ?, ?)
+                            taken_at, is_deleted)
+        VALUES (?, ?, ?, ?, 'image/jpeg', ?, 100, 100, ?, ?)
         """,
-        (uuid, name, source_id, name, uuid, taken_at, is_deleted, is_hidden),
+        (uuid, name, source_id, name, uuid, taken_at, is_deleted),
     )
+    if hidden:
+        _hide(connector, uuid)
     if album_id is not None:
         row = conn.execute("SELECT id FROM assets WHERE uuid = ?",
                            (uuid,)).fetchone()
@@ -433,7 +481,7 @@ def seeded(media_db, source_repo):
         # 用户主动隐藏
         "hidden": _add_asset(media_db, source_id=src_online, name="hidden.jpg",
                              taken_at="2024-01-04T00:00:00",
-                             album_id=album_id, is_hidden=1),
+                             album_id=album_id, hidden=True),
         # 软删（回收站）
         "deleted": _add_asset(media_db, source_id=src_online, name="trash.jpg",
                               taken_at="2024-01-03T00:00:00",
@@ -456,14 +504,29 @@ def _offline_view(seeded) -> AssetVisibility:
     return VISIBLE.with_offline([seeded["src_offline"]])
 
 
+def _trash_set(*, offline=()) -> AssetSet:
+    """回收站**集合**口径（``TRASH_VIEW`` 切片 + 离线快照）。"""
+    return TRASH_SET.with_visibility(
+        TRASH_SET.visibility.with_offline(offline))
+
+
+def _album_set(album_uuid, visibility=None) -> AssetSet:
+    """物理相册的集合口径：调用方口径 + 成员切片。
+
+    与 ``ViewService._album_set`` 同构（那层分派在服务里，仓储只认 AssetSet）。
+    """
+    base = visibility or VISIBLE
+    return AssetSet(visibility=base.with_member_albums([album_uuid]))
+
+
 # --------------------------------------------------------------------------- #
 # 仓储层：一个参数控制四段可见性
 # --------------------------------------------------------------------------- #
 
 def test_repository_default_hides_every_hidden_reason(view_repo, seeded):
     visible = _offline_view(seeded)
-    uuids = {str(u) for u in view_repo.list_asset_uuids_by_scope(
-        "active", visibility=visible)}
+    uuids = {str(u) for u in view_repo.list_asset_uuids(
+        AssetSet(visibility=visible))}
     assert uuids == {seeded["ok"]}
 
     # 单条读取同一口径（不会"列表里没有、按 uuid 却能打开"）
@@ -480,28 +543,57 @@ def test_repository_visibility_can_select_one_reason(view_repo, seeded):
     # 只看被用户隐藏的那批
     hidden_only = AssetVisibility.of(HiddenReason.USER_HIDDEN)
     hidden_only = hidden_only.with_offline([seeded["src_offline"]])
-    assert {str(u) for u in view_repo.list_asset_uuids_by_scope(
-        "active", visibility=hidden_only)} == {seeded["ok"], seeded["hidden"]}
-
-    # 回收站口径：只有软删那一张（离线 + 软删的那张被离线段挡住）
-    trash = TRASH.with_offline([seeded["src_offline"]])
-    assert {str(u) for u in view_repo.list_asset_uuids_by_scope(
-        "deleted", visibility=trash)} == {seeded["deleted"]}
+    assert {str(u) for u in view_repo.list_asset_uuids(
+        AssetSet(visibility=hidden_only))} == {seeded["ok"], seeded["hidden"]}
+    # 回收站**集合**口径：只有软删那一张（离线 + 软删的那张被离线段挡住）
+    trash = _trash_set(offline=[seeded["src_offline"]])
+    assert {str(u) for u in view_repo.list_asset_uuids(trash)} == {
+        seeded["deleted"]}
 
     # 什么都放行 → 五张全在（含软删 / 隐藏 / 离线）
-    assert len(view_repo.list_asset_uuids_by_scope(
-        "active", visibility=ALLOW_ALL)) == 5
+    assert len(view_repo.list_asset_uuids(
+        AssetSet(visibility=ALLOW_ALL))) == 5
 
 
-def test_repository_counts_and_neighbours_share_the_same_filter(view_repo,
-                                                               seeded):
+def test_a_hidden_asset_can_still_have_its_thumbnail_generated(media_db, seeded):
+    """「被隐藏」库视图里看得见 → 缩略图得能按需生成。
+
+    生成侧（``ThumbnailRepository.get_task_input``）按可见性口径过滤资产；老口径
+    ``VISIBLE`` / ``TRASH`` 都不放行 ``USER_HIDDEN``，于是隐藏的资产永远排不上
+    生成任务 —— 界面上那一页全是占位图，清过缓存之后再也回不来。按需口径
+    ``THUMBNAIL_ON_DEMAND`` 放行"隐藏"，但不放行"拔盘"。
+    """
+    from albuswall.dto.visibility import THUMBNAIL_ON_DEMAND, TRASH
+    from albuswall.repositories.thumbnail import ThumbnailRepository
+
+    repo = ThumbnailRepository(media_db)
+
+    assert repo.get_task_input(seeded["hidden"], visibility=VISIBLE) is None
+    assert repo.get_task_input(seeded["hidden"], visibility=TRASH) is None
+    assert repo.get_task_input(
+        seeded["hidden"], visibility=THUMBNAIL_ON_DEMAND) is not None
+    # 回收站里的照样能出图（"删除"这一原因一直放行）
+    assert repo.get_task_input(
+        seeded["deleted"], visibility=THUMBNAIL_ON_DEMAND) is not None
+    # 「拔盘不放行」是**策略**层的事（``request_bulk`` 的 ``_hidden_now`` 按
+    # ``allows(SOURCE_OFFLINE)`` 决定要不要跳过离线源），SQL 侧只有把
+    # ``offline_sources`` 注入进去才认得它 —— 这里验策略，不验 SQL：
+    assert THUMBNAIL_ON_DEMAND.allows(HiddenReason.USER_HIDDEN)
+    assert THUMBNAIL_ON_DEMAND.allows(HiddenReason.DELETED)
+    assert not THUMBNAIL_ON_DEMAND.allows(HiddenReason.SOURCE_OFFLINE)
+
+
+def test_repository_list_and_neighbours_share_the_same_filter(view_repo,
+                                                              seeded):
+    """列表与邻居定位认的是同一个 ``AssetSet``：同一个 WHERE、同一个排序键。"""
     visible = _offline_view(seeded)
-    assert view_repo.count_assets(seeded["album_uuid"], visibility=visible) == 1
-    assert view_repo.count_assets(
-        seeded["album_uuid"], visibility=ALLOW_ALL) == 5
+    album = seeded["album_uuid"]
+    assert view_repo.list_asset_uuids(_album_set(album, visible)) == [
+        UUID(seeded["ok"])]
+    assert len(view_repo.list_asset_uuids(_album_set(album, ALLOW_ALL))) == 5
 
-    prev, nxt, index, total = view_repo.get_neighbours_by_album(
-        seeded["album_uuid"], seeded["ok"], visibility=visible)
+    prev, nxt, index, total = view_repo.get_neighbours(
+        _album_set(album, visible), seeded["ok"])
     assert (prev, nxt, index, total) == (None, None, 1, 1)
 
 
@@ -555,8 +647,8 @@ def test_asset_can_belong_to_several_albums(media_db, view_repo, seeded):
     assert set(albums) == {seeded["album_uuid"], second_uuid}
     # 反向也成立：两个相册里都能查到这一张
     for album_uuid in (seeded["album_uuid"], second_uuid):
-        members = {str(u) for u in view_repo.list_asset_uuids_by_album(
-            album_uuid, visibility=ALLOW_ALL)}
+        members = {str(u) for u in view_repo.list_asset_uuids(
+            _album_set(album_uuid, ALLOW_ALL))}
         assert seeded["ok"] in members
 
 
@@ -587,11 +679,14 @@ def test_asset_albums_is_empty_for_unknown_or_invalid_uuid(view_repo, seeded):
 # 用户隐藏：写路径 + 往返
 # --------------------------------------------------------------------------- #
 
-def test_asset_dto_exposes_the_hidden_fields(media_db, view_repo, seeded):
+def test_hidden_is_a_tag_binding_not_a_column(media_db, view_repo, seeded):
+    """「被隐藏」= 挂上总根下的 ``hidden`` 系统标签（v3 起不是资产的一列）。"""
     asset = view_repo.get_asset(seeded["hidden"], visibility=ALLOW_ALL)
     assert isinstance(asset, Asset)
-    assert asset.is_hidden is True
     assert asset.is_deleted is False
+    assert not hasattr(asset, "is_hidden")          # 列没了，DTO 字段也没了
+    assert _is_hidden(media_db, seeded["hidden"]) is True
+    assert _is_hidden(media_db, seeded["ok"]) is False
 
 
 def test_set_hidden_hides_and_unhides_round_trip(
@@ -612,8 +707,7 @@ def test_set_hidden_hides_and_unhides_round_trip(
     assert result.changed == (UUID(seeded["ok"]),)   # 与 TrashResult 同口径
     assert seen == [((seeded["ok"],), "hidden")]
     assert view_repo.get_asset(seeded["ok"], visibility=visible) is None
-    stored = view_repo.get_asset(seeded["ok"], visibility=ALLOW_ALL)
-    assert stored.is_hidden is True and stored.hidden_at is not None
+    assert _is_hidden(media_db, seeded["ok"]) is True
 
     # 幂等：再隐藏一次不算变更、不广播
     again = ops.set_hidden([seeded["ok"]], hidden=True)
@@ -625,9 +719,8 @@ def test_set_hidden_hides_and_unhides_round_trip(
     back = ops.set_hidden([seeded["ok"]], hidden=False)
     assert back.changed == (UUID(seeded["ok"]),)
     assert seen[-1] == ((seeded["ok"],), "unhidden")
-    restored = view_repo.get_asset(seeded["ok"], visibility=visible)
-    assert restored is not None and restored.is_hidden is False
-    assert restored.hidden_at is None
+    assert view_repo.get_asset(seeded["ok"], visibility=visible) is not None
+    assert _is_hidden(media_db, seeded["ok"]) is False
 
     # 不存在的 uuid 归进 missing
     ghost = str(uuid4())
@@ -656,23 +749,20 @@ def test_hidden_assets_stay_writable(media_db, asset_repo, view_repo, seeded):
         seeded)) is None
 
 
-def test_hidden_asset_is_hidden_even_in_trash_view(view_repo, seeded):
+def test_hidden_asset_is_hidden_even_in_trash_view(media_db, view_repo, seeded):
     """隐藏是"哪儿都别出现"：回收站里也不列（CLI 用 --hidden 才能捞）。"""
-    manifest = TRASH.with_offline([seeded["src_offline"]])
+    manifest = _trash_set(offline=[seeded["src_offline"]])
     assert seeded["deleted"] in {
-        str(u) for u in view_repo.list_asset_uuids_by_scope(
-            "deleted", visibility=manifest)
+        str(u) for u in view_repo.list_asset_uuids(manifest)
     }
     # 把回收站里那张也隐藏掉
-    view_repo._execute(
-        "UPDATE assets SET is_hidden = 1 WHERE uuid = ?", (seeded["deleted"],))
+    _hide(media_db, seeded["deleted"])
     assert seeded["deleted"] not in {
-        str(u) for u in view_repo.list_asset_uuids_by_scope(
-            "deleted", visibility=manifest)
+        str(u) for u in view_repo.list_asset_uuids(manifest)
     }
     assert seeded["deleted"] in {
-        str(u) for u in view_repo.list_asset_uuids_by_scope(
-            "deleted", visibility=ALLOW_ALL)
+        str(u) for u in view_repo.list_asset_uuids(
+            AssetSet(visibility=ALLOW_ALL, order_key="deleted_at_desc"))
     }
 
 
@@ -881,15 +971,35 @@ def _view_service(view_repo, seeded) -> ViewService:
         offline=[seeded["src_offline"]]))
 
 
-def test_virtual_albums_include_the_three_library_views(view_repo, seeded):
+def test_virtual_albums_include_the_library_views(view_repo, seeded):
     view = _view_service(view_repo, seeded)
     scopes = {str(u): view.get_scope(u) for u in view.list_album_uuids()}
     assert scopes[str(VIRTUAL_ALBUM_ALL_UUID)] == "active"
     assert scopes[str(VIRTUAL_ALBUM_TRASH_UUID)] == "deleted"
     assert scopes[str(VIRTUAL_ALBUM_OFFLINE_UUID)] == "offline"
     assert scopes[str(VIRTUAL_ALBUM_HIDDEN_UUID)] == "hidden"
-    # 三个库视图 + All = 四个虚拟相册，物理相册只有夹具那一个
-    assert len(scopes) == 5
+    assert scopes[str(VIRTUAL_ALBUM_DUPLICATE_UUID)] == "duplicate"
+    # 四个库视图 + All = 五个虚拟相册，物理相册只有夹具那一个
+    assert len(scopes) == 6
+
+
+def test_virtual_album_listing_paginates_like_a_physical_one(view_repo, seeded):
+    """虚拟相册的 ``offset`` / ``limit`` 也要生效 —— 不能全量返回。
+
+    真事：两万行的库上 ``list_assets(VIRTUAL_ALL)`` 把整张表都读出来，
+    JSON 序列化后超过 ipc 的 4 MiB 帧上限，CLI 那条链路直接断掉（客户端还会
+    把它翻译成"没有运行中的实例"）。分页口径必须和物理相册一致。
+    """
+    view = _view_service(view_repo, seeded)
+    full = view.list_assets(VIRTUAL_ALBUM_ALL_UUID, offset=0, limit=100)
+    assert len(full) == 1                      # 夹具里只有这张是可见的
+
+    # 分页 = 全量按序切片，越界页是空的而不是"全量"
+    assert [a.uuid for a in view.list_assets(
+        VIRTUAL_ALBUM_ALL_UUID, offset=0, limit=1)] == [
+        a.uuid for a in full[:1]]
+    assert view.list_assets(VIRTUAL_ALBUM_ALL_UUID, offset=1, limit=1) == []
+    assert view.list_assets(VIRTUAL_ALBUM_ALL_UUID, offset=0, limit=0) == []
 
 
 def test_library_views_list_only_their_own_slice(view_repo, seeded):
@@ -951,9 +1061,80 @@ def test_library_view_cover_and_neighbours_use_the_same_slice(view_repo, seeded)
     assert (prev, nxt, index, total) == (None, None, 1, 1)
 
 
+def _add_member(connector, *, album_id: int, asset_uuid: str,
+                added_at: str) -> None:
+    """把一张资产放进相簿，并钉死 ``album_assets.added_at``（封面兜底靠它）。"""
+    conn = connector.connect()
+    row = conn.execute("SELECT id, taken_at FROM assets WHERE uuid = ?",
+                       (asset_uuid,)).fetchone()
+    conn.execute(
+        "INSERT INTO album_assets (album_id, asset_id, asset_taken_at,"
+        " added_at) VALUES (?, ?, ?, ?)",
+        (album_id, row[0], row[1], added_at),
+    )
+    conn.commit()
+
+
+def _album_cover_fixture(media_db, source_repo):
+    """一个相簿 + 两张「拍摄时间」与「加入时间」相反序的成员。
+
+    返回 ``(album_uuid, 拍得晚但先加入, 拍得早但后加入)`` —— 封面该取后者
+    （「最新加入」），而不是列表首项（``taken_at DESC`` 会给出前者）。
+    """
+    src = _add_source(source_repo, "cover-src", "/tmp/avail-cover")
+    album_id, album_uuid = _add_album(media_db, "cover-order")
+    shot_late = _add_asset(media_db, source_id=src, name="shot-late.jpg",
+                           taken_at="2024-06-01T00:00:00")
+    shot_early = _add_asset(media_db, source_id=src, name="shot-early.jpg",
+                            taken_at="2020-01-01T00:00:00")
+    _add_member(media_db, album_id=album_id, asset_uuid=shot_late,
+                added_at="2024-01-01T00:00:00")
+    _add_member(media_db, album_id=album_id, asset_uuid=shot_early,
+                added_at="2024-02-01T00:00:00")
+    return album_uuid, shot_late, shot_early
+
+
+def test_album_cover_is_the_newest_added_member(media_db, source_repo, view_repo):
+    """没有显式封面的物理相簿：封面取**最新加入**的成员，不是最旧 / 拍得最晚的。
+
+    同一条口径在三个出口上必须一致：相簿 DTO 的 ``cover``（Web 页头 / 相簿卡片）、
+    ``ViewService.get_cover_asset``（桌面端封面）、仓储的兜底查询。
+    """
+    album_uuid, shot_late, shot_early = _album_cover_fixture(
+        media_db, source_repo)
+
+    album = view_repo.get_album(album_uuid)
+    assert album is not None
+    assert str(album.cover) == shot_early
+    # 按标题找相簿（导入规则的入口）走同一份封面解析
+    assert str(view_repo.find_album_by_title("cover-order").cover) == shot_early
+
+    assert str(view_repo.get_newest_member_asset(album_uuid).uuid) == shot_early
+    assert str(ViewService(view_repo).get_cover_asset(album_uuid).uuid) == (
+        shot_early)
+    # 反证：网格首项（taken_at DESC）是另一张 —— 封面与列表顺序本来就不同源
+    assert str(view_repo.list_assets(_album_set(album_uuid))[0].uuid) == (
+        shot_late)
+
+
+def test_explicit_album_cover_wins_and_a_hidden_one_falls_back(
+        media_db, source_repo, view_repo):
+    """显式封面优先；它一旦不可见就退回「最新加入」的可见成员（不落空）。"""
+    album_uuid, shot_late, shot_early = _album_cover_fixture(
+        media_db, source_repo)
+    conn = media_db.connect()
+    conn.execute(
+        "UPDATE albums SET cover_asset_id = "
+        "(SELECT id FROM assets WHERE uuid = ?)", (shot_late,))
+    conn.commit()
+    assert str(view_repo.get_album(album_uuid).cover) == shot_late
+
+    _hide(media_db, shot_late)
+    assert str(view_repo.get_album(album_uuid).cover) == shot_early
+
+
 def test_hidden_view_is_empty_when_nothing_is_hidden(view_repo, seeded, media_db):
-    media_db.connect().execute("UPDATE assets SET is_hidden = 0")
-    media_db.connect().commit()
+    _unhide_all(media_db)
     view = _view_service(view_repo, seeded)
     assert view.list_assets(VIRTUAL_ALBUM_HIDDEN_UUID) == []
 
@@ -1031,18 +1212,44 @@ def test_visibility_commands_and_flags_are_registered():
 # 装配：一个 key 注入两个消费者，schema 版本跟上
 # --------------------------------------------------------------------------- #
 
-def test_schema_version_covers_the_hidden_columns(media_db):
-    """``is_hidden`` 是 schema 的一部分：版本号必须跟着走。
+def test_schema_moved_hidden_into_tags_and_welded_the_builtin_albums(
+        media_db,
+):
+    """当前形态（schema v2）：隐藏是系统标签、内置虚拟相册是 ``albums`` 的行。
 
-    版本号从 v1 重新起算（v1 = 第一个带迁移通道的版本），``is_hidden`` 就在这个
-    形态里；此后每次结构变更都要 +1 并配一个 ``v{旧}_to_v{新}.py``。
+    版本号从 v1 重新起算（v1 = 第一个带迁移通道的版本）；每次结构变更都要
+    +1 并配一个 ``v{旧}_to_v{新}.py``（这次是 ``v1_to_v2.py``）。
     """
-    assert SCHEMA_VERSION >= 1
-    columns = {
-        row["name"] for row in media_db.connect().execute(
-            "PRAGMA table_info(assets)").fetchall()
-    }
-    assert {"is_hidden", "hidden_at"} <= columns
+    from albuswall.common.constants.tags import (
+        DUPLICATE_TAG_UUID,
+        HIDDEN_TAG_NAME,
+        KEEP_TAG_UUID,
+        SYSTEM_TAG_ROOT_UUID,
+    )
+
+    assert SCHEMA_VERSION >= 2
+    conn = media_db.connect()
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(assets)")}
+    assert "is_hidden" not in columns and "hidden_at" not in columns
+
+    # 四个系统标签焊死在库里：hidden 在**总根**，其余三个在 __system__ 下
+    tags = {row["uuid"]: (row["parent_id"], row["name"])
+            for row in conn.execute("SELECT uuid, parent_id, name FROM tags")}
+    assert str(HIDDEN_TAG_UUID) in tags
+    assert tags[str(HIDDEN_TAG_UUID)][0] is None            # 总根
+    assert tags[str(HIDDEN_TAG_UUID)][1] == HIDDEN_TAG_NAME
+    assert str(SYSTEM_TAG_ROOT_UUID) in tags
+    root_id = conn.execute("SELECT id FROM tags WHERE uuid = ?",
+                           (str(SYSTEM_TAG_ROOT_UUID),)).fetchone()["id"]
+    for uuid in (DUPLICATE_TAG_UUID, KEEP_TAG_UUID):
+        assert tags[str(uuid)][0] == root_id
+
+    # 五个内置相册是 albums 的行，album_type 2..6、排在最前
+    rows = conn.execute(
+        "SELECT uuid, album_type, sort_order FROM albums "
+        "WHERE album_type != 0 ORDER BY sort_order").fetchall()
+    assert [r["album_type"] for r in rows] == [2, 3, 4, 5, 6]
+    assert all(r["sort_order"] < 0 for r in rows)
 
 
 def test_availability_service_is_wired_into_both_consumers(tmp_path):

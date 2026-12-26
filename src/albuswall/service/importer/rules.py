@@ -17,16 +17,35 @@
 条件组之间是 **AND**，组内任一模式命中即算命中（**OR**）；``match`` 缺省或
 三个组都为空 = 恒真。
 
-处理（三类，都可以同时出现）
+处理（四类，都可以同时出现）
 ----------------------------
 * ``set``     —— 入库前**改写资产字段**（键是 ``AssetCreate`` 的列名；
   认不出的键在解析期就丢掉并记日志，不会拖到落库才炸）；
+* ``set_from`` —— 同上，但值不是字面量而是**从文件路径取**的（键是
+  ``AssetCreate`` 的列名，值见 :data:`FIELD_SOURCE_TOKENS`）。``{"taken_at":
+  "parent_date"}`` 就是把目录名里的日期写进 ``taken_at``——"按文件夹日期归
+  档"这类源配置走的就是它（兜底的自动填日期只在文件自己没时间时才生效，
+  规则则是显式覆盖，见下）；
 * ``albums``  —— 入库**后**加入相簿（按标题，不存在就建；相簿视图抽象见
   :mod:`.actions` 的 ``AlbumDirectory``）；
 * ``tags``    —— 入库**后**打标签（按 ``parent/child`` 路径，不存在就建）。
 
-多个规则按数组顺序依次应用：命中的规则**全部**生效，``set`` 后者覆盖前者，
-``albums`` / ``tags`` 累加去重。
+多个规则按数组顺序依次应用：命中的规则**全部**生效，``set`` / ``set_from``
+后者覆盖前者，``albums`` / ``tags`` 累加去重。同一条规则里同一列出在两边时
+``set``（字面量）胜出 —— "派生值打底、字面量定稿"。取值取不到的列
+（例如 ``parent_date`` 但路径里没有日期目录）**不写**，该列保持原值。
+
+两条日期来路
+------------
+``taken_at`` 有两个来源，别混：
+
+* **自动兜底**（``processing.process_candidate``）：Exif / ffprobe 都读不到
+  时间才用目录日期填，文件自己说了算；
+* **规则显式覆盖**（本模块的 ``set_from``）：规则命中就改，不管文件自己有
+  没有时间 —— 前提是取得到值（没有日期目录就什么都不做，依旧是 Exif 的）。
+
+两者共用同一份日期口径（:func:`albuswall.service.rule_match.day_taken_at`），
+所以同一个文件不会出现"自动填的和规则填的不是同一天"。
 
 两个"一次"约定
 --------------
@@ -45,6 +64,13 @@ JSON 原样贴出来 —— 所以 ``"suffixes": ["PNG"]`` 会显示成 ``.png``
 （``ui/model/import_rules.py``），CLI 的 ``source.rules`` 也复用它们：一份
 形状解释，两个出口。
 
+匹配口径在共享层
+----------------
+``match`` 的三个条件组与"文件地址"（父目录 / 逻辑名 / 尾缀）的实现**不在本
+模块**：它们在 :mod:`albuswall.service.rule_match`，去重规则（
+``service/dedupe/rules.py``）用的是同一份 —— 同一个 JSON 在两处必须给出同一种
+判定。本模块只做"导入语义"（``set`` / ``albums`` / ``tags`` 与规则集匹配）。
+
 容错口径（与其它读路径一致）
 ----------------------------
 脏 JSON / 坏规则项**降级**，绝不打断导入：单条规则解析失败就跳过它并记
@@ -57,167 +83,84 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from fnmatch import fnmatchcase
-from pathlib import PurePosixPath
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from albuswall.dto.import_ import AssetCreate
 from albuswall.log import Logger, getLogger
+from albuswall.service.rule_match import (
+    AssetAddress,
+    RuleMatchSpec,
+    day_taken_at,
+    normalize_suffix,
+)
 
 from .mutators import AssetDraft, AssetMutationContext
 
 __all__ = [
     "AssetAddress",
+    "FIELD_SOURCE_TOKENS",
     "ImportRule",
     "ImportRuleSet",
     "ImportRuleSnapshot",
     "RuleMatchOutcome",
     "RuleMatchSpec",
     "RuleBasedMutator",
+    "resolve_field_source",
 ]
 
 _logger: Logger = getLogger(__name__)
 
 
-# ===========================================================================
-# 文件的"地址"：触发条件作用的那三个字段
-# ===========================================================================
-@dataclass(frozen=True, slots=True)
-class AssetAddress:
-    """一条资产在源里的可匹配身份（父目录 / 逻辑名 / 尾缀）。
+#: ``set_from`` 的**值**能写什么：一块封闭的词表（键是 token，值是人话）。
+#:
+#: 为什么是封闭词表而不是模板语言：模板要回答"取不到怎么办 / 怎么转义 /
+#: 能不能拼字符串"这一堆问题，而这里真正需要的只有"把这个字段设成路径里的
+#: 某个东西"。词表可以逐项在解析期校验、在界面上原样列出（
+#: ``cli/commands/source.py`` 的 ``source.rules-help`` 就是照它生成的），
+#: 也永远不会有"用户写了个拼错的占位符，结果整个字符串被写进 taken_at"。
+#:
+#: 取值一律是字符串（或取不到 → ``None`` → 该列不写）。非字符串列的转换由
+#: 落库前的 DTO 自己负责（照旧）。
+FIELD_SOURCE_TOKENS: Mapping[str, str] = {
+    "parent_date": (
+        "最深的日期目录（YYYY-MM-DD）→ taken_at 形态 YYYY-MM-DDT00:00:00；"
+        "路径里没有日期目录时不写这一列（口径见 rule_match.day_taken_at）"
+    ),
+    "parent_dir": '相对源根的父目录路径（源根 = ""）',
+    "parent_name": '最近一级父目录名（源根 = ""）',
+    "name": "文件名（含尾缀）",
+    "stem": "逻辑名（去掉最后一段尾缀：a.b.png → a.b）",
+    "suffix": "短尾缀，带前导点（.png）；没有尾缀时为空串",
+}
 
-    全部由 ``file_path``（相对源根的 POSIX 路径）推出，**不**读
-    ``original_name``：后者只是展示用名字，钩子 / 规则改过 ``file_path`` 之后
-    它可能已经过时；"文件在哪、叫什么"在这条链路里以路径为唯一事实。
-    不读盘、不查库 —— 匹配是纯计算。
+
+def resolve_field_source(token: str, address: AssetAddress) -> Optional[str]:
+    """``set_from`` 的一个 token → 这条资产上的取值；取不到返回 ``None``。
+
+    ``None`` 的语义是"这一列别动"（不是"设成空字符串"）：``parent_date`` 在
+    没有日期目录的路径上就该什么都不做 —— 文件自己的 Exif 时间还在那儿，
+    把它清空是破坏而不是默认值。
     """
-
-    #: 源 id（``MANUAL_SOURCE_ID`` = 0 表示手动导入的虚拟根）。
-    source_id: int
-    #: 相对源根的父目录（``""`` = 源根本身），POSIX 分隔符。
-    parent_dir: str
-    #: 完整文件名（含尾缀）。
-    name: str
-    #: 逻辑名：去掉**最后一段**尾缀（``a.b.png`` → ``a.b``）。
-    stem: str
-    #: 短尾缀（``".png"``）；没有尾缀时为空串。
-    suffix: str
-    #: 复合尾缀链，长 → 短：``a.tar.gz`` → ``(".tar.gz", ".gz")``。
-    suffixes: Tuple[str, ...]
-
-    @classmethod
-    def from_asset(
-            cls,
-            asset: "AssetCreate | AssetDraft",
-            source_id: Optional[int] = None,
-    ) -> "AssetAddress":
-        """从资产 DTO（或改写草稿）构造。两个对象字段同名，鸭子类型即可。"""
-        file_path = str(getattr(asset, "file_path", "") or "").replace("\\", "/")
-        # 名字取路径的最后一段；``file_path`` 为空时才退回 ``original_name``
-        # （手动导入的极端脏数据），保证"文件名"始终能算出来。
-        name = PurePosixPath(file_path).name or str(
-            getattr(asset, "original_name", "") or ""
-        )
-
-        directories = PurePosixPath(file_path).parent
-        parent_dir = "" if str(directories) == "." else str(directories)
-
-        # stem 去掉**最后一段**尾缀（``a.b.png`` → ``a.b``）；复合尾缀
-        # （``.tar.gz``）只影响 ``suffixes`` 的匹配面，不吞掉名字里的前段。
-        suffixes = _suffix_chain(name)
-        stem = name[: -len(suffixes[-1])] if suffixes else name
-        return cls(
-            source_id=int(
-                getattr(asset, "source_id", 0)
-                if source_id is None
-                else source_id
-            ),
-            parent_dir=parent_dir,
-            name=name,
-            stem=stem,
-            suffix=suffixes[-1] if suffixes else "",
-            suffixes=suffixes,
-        )
-
-    @property
-    def ancestors(self) -> Tuple[str, ...]:
-        """自身目录 + 全部祖先目录（直到源根 ``""``），深 → 浅。"""
-        parts = self.parent_dir.split("/") if self.parent_dir else []
-        return tuple(
-            "/".join(parts[:index]) for index in range(len(parts), -1, -1)
-        )
+    if token == "parent_date":
+        return day_taken_at(address.rel_path)
+    if token == "parent_dir":
+        return address.parent_dir
+    if token == "parent_name":
+        return address.parent_name
+    if token == "name":
+        return address.name
+    if token == "stem":
+        return address.stem
+    if token == "suffix":
+        return address.suffix
+    # 词表外的 token 在解析期就被丢掉了；走到这里说明有人手搓了 ImportRule。
+    _logger.warning("unknown set_from source %r; ignored", token)
+    return None
 
 
-def _suffix_chain(name: str) -> Tuple[str, ...]:
-    """``"a.tar.gz"`` → ``(".tar.gz", ".gz")``；无尾缀 → ``()``。
-
-    尾部点（``"a."``）不算尾缀；隐藏文件（``".bashrc"``）整体是名字，
-    不产生尾缀 —— 与 ``Path.suffixes`` 的口径一致，只是这里额外给出复合形式。
-    """
-    lowered = name.lower()
-    dot = lowered.find(".", 1)  # 跳过首字符，隐藏文件不当尾缀
-    if dot < 0 or dot == len(lowered) - 1:
-        return ()
-    pieces = lowered[dot:].split(".")[1:]      # ["tar", "gz"]
-    return tuple(
-        "." + ".".join(pieces[index:]) for index in range(len(pieces))
-    )
-
-
-# ===========================================================================
-# 触发条件
-# ===========================================================================
-@dataclass(frozen=True, slots=True)
-class RuleMatchSpec:
-    """编译后的 ``match``：三组模式元组（空组 = 不限制）。"""
-
-    parent_dirs: Tuple[str, ...] = ()
-    names: Tuple[str, ...] = ()
-    suffixes: Tuple[str, ...] = ()
-
-    def is_unconstrained(self) -> bool:
-        return not (self.parent_dirs or self.names or self.suffixes)
-
-    def describe(self) -> str:
-        """条件的一段话：``dirs: a, b · names: x* · suffix: .png``。
-
-        空条件（三个组都没写）= 不限制，返回 ``"*"``。多个模式用 ``, `` 连接，
-        组之间用 `` · `` 分隔 —— 与 ``suffixes`` 的写法无关（尾缀统一带点、
-        小写，见 :func:`_normalize_suffix`）。
-        """
-        parts: list[str] = []
-        if self.parent_dirs:
-            parts.append("dirs: " + ", ".join(self.parent_dirs))
-        if self.names:
-            parts.append("names: " + ", ".join(self.names))
-        if self.suffixes:
-            parts.append("suffix: " + ", ".join(self.suffixes))
-        return " · ".join(parts) if parts else "*"
-
-    def matches(self, address: AssetAddress) -> bool:
-        if self.parent_dirs and not _matches_parent_dirs(
-                self.parent_dirs, address):
-            return False
-        if self.names and not any(
-                fnmatchcase(address.stem, pattern) for pattern in self.names):
-            return False
-        return not self.suffixes or self._matches_suffix(address)
-
-    def _matches_suffix(self, address: AssetAddress) -> bool:
-        candidates = set(address.suffixes)
-        if address.suffix:
-            candidates.add(address.suffix)
-        return any(pattern in candidates for pattern in self.suffixes)
-
-
-def _matches_parent_dirs(patterns: Sequence[str], address: AssetAddress) -> bool:
-    ancestors = address.ancestors
-    return any(
-        fnmatchcase(directory, pattern)
-        for pattern in patterns
-        for directory in ancestors
-    )
-
+#: 触发条件与"地址"的实现在共享层（导入 / 去重两套规则共用同一份匹配口径）：
+#: 见 :mod:`albuswall.service.rule_match`。本模块把它们原样再导出，旧调用点
+#: （``from albuswall.service.importer.rules import AssetAddress``）不必改。
 
 # ===========================================================================
 # 单条规则
@@ -232,6 +175,9 @@ class ImportRule:
     match: RuleMatchSpec = field(default_factory=RuleMatchSpec)
     #: 入库前要改写的资产字段（键已校验过是 ``AssetCreate`` 的列名）。
     fields: Mapping[str, Any] = field(default_factory=dict)
+    #: 入库前要改写的字段，但值**从路径取**：``{列名: token}``，token 见
+    #: :data:`FIELD_SOURCE_TOKENS`（键与 token 都在解析期校验过）。
+    field_sources: Mapping[str, str] = field(default_factory=dict)
     #: 入库后加入的相簿标题。
     albums: Tuple[str, ...] = ()
     #: 入库后打的标签路径（``parent/child``）。
@@ -259,10 +205,20 @@ class ImportRule:
     def describe_actions(self) -> str:
         """这条规则"命中后做什么"（界面列表右半格）；什么都没配时返回空串。
 
-        顺序固定：先字段改写（``set``），再相簿，最后标签 —— 与
-        :class:`~.service.ImportRuleSet` 的执行顺序一致，读的人不用猜。
+        顺序固定：先 ``set_from``（派生字段），再 ``set``（字面量字段），
+        再相簿，最后标签 —— 与 :class:`~.service.ImportRuleSet` 的执行顺序
+        一致，读的人不用猜。``set_from`` 的值写成 ``列名=token``
+        （如 ``taken_at=parent_date``），与 ``set`` 的 ``列名=值`` 形状相同，
+        靠段落标签 ``set_from`` 区分。
         """
         parts: list[str] = []
+        if self.field_sources:
+            parts.append(
+                "set_from " + ", ".join(
+                    f"{name}={token}"
+                    for name, token in self.field_sources.items()
+                )
+            )
         if self.fields:
             parts.append(
                 "set " + ", ".join(
@@ -275,6 +231,16 @@ class ImportRule:
         if self.tags:
             parts.append("tags " + ", ".join(self.tags))
         return " · ".join(parts)
+
+    # ------------------------------------------------------------------ 取值
+    def resolve_fields(self, address: AssetAddress) -> Dict[str, Any]:
+        """``field_sources`` 在这条资产上的取值（取不到的列不出现在结果里）。"""
+        resolved: Dict[str, Any] = {}
+        for name, token in self.field_sources.items():
+            value = resolve_field_source(token, address)
+            if value is not None:
+                resolved[name] = value
+        return resolved
 
     # ------------------------------------------------------------------ 解析
     @classmethod
@@ -292,6 +258,7 @@ class ImportRule:
             return None                     # 已记过日志
 
         fields = _parse_fields(raw.get("set"), index)
+        field_sources = _parse_field_sources(raw.get("set_from"), index)
         albums = _parse_str_list(raw.get("albums"), index, "albums")
         tags = _parse_str_list(raw.get("tags"), index, "tags")
 
@@ -299,6 +266,7 @@ class ImportRule:
             name=str(raw.get("name") or "").strip(),
             match=match,
             fields=fields,
+            field_sources=field_sources,
             albums=albums,
             tags=tags,
         )
@@ -332,19 +300,9 @@ def _parse_match(raw: Any, index: int) -> Optional[RuleMatchSpec]:
         names=_parse_str_list(raw.get("names"), index, "match.names"),
         suffixes=_parse_str_list(
             raw.get("suffixes"), index, "match.suffixes",
-            normalize=_normalize_suffix,
+            normalize=normalize_suffix,
         ),
     )
-
-
-def _normalize_suffix(text: str) -> str:
-    """``"jpg"`` / ``"*.jpg"`` / ``".JPG"`` → ``".jpg"``。"""
-    value = text.strip().lower()
-    if value.startswith("*"):
-        value = value[1:]
-    if value and not value.startswith("."):
-        value = "." + value
-    return value
 
 
 def _parse_str_list(
@@ -398,6 +356,51 @@ def _parse_fields(raw: Any, index: int) -> Dict[str, Any]:
     return fields
 
 
+def _parse_field_sources(raw: Any, index: int) -> Dict[str, str]:
+    """解析 ``set_from``：列名必须认识，**值必须**是 :data:`FIELD_SOURCE_TOKENS` 里的 token。
+
+    两处都比 ``set`` 严一点：
+
+    * 列名不认识 → 丢（与 ``set`` 同一条理由：不要拖到落库才炸）；
+    * token 不认识 → 丢这条**设置**（不是丢整条规则）。过去的值不是字符串
+      （``{"taken_at": ["parent_date"]}``）同样丢。
+
+    为什么 token 也校验：这里的值会**直接写进资产字段**。拼错一个 token 却
+    放行，结果就是 ``taken_at`` 被写成 ``"parent_dte"`` 这种字符串 —— 比丢掉
+    一条设置糟得多（那种脏数据在库里看不出来，只会让时间轴错位）。
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        _logger.warning(
+            "import_rules[%d].set_from is not an object (%s); ignored",
+            index, type(raw).__name__,
+        )
+        return {}
+
+    sources: Dict[str, str] = {}
+    for key, value in raw.items():
+        name = str(key)
+        if name not in AssetCreate.COLUMNS:
+            _logger.warning(
+                "import_rules[%d].set_from has unknown asset field %r; "
+                "ignored (known: %s)",
+                index, name, ", ".join(AssetCreate.COLUMNS),
+            )
+            continue
+        token = value if isinstance(value, str) else ""
+        token = token.strip()
+        if token not in FIELD_SOURCE_TOKENS:
+            _logger.warning(
+                "import_rules[%d].set_from[%r] has unknown value source %r; "
+                "ignored (known: %s)",
+                index, name, value, ", ".join(FIELD_SOURCE_TOKENS),
+            )
+            continue
+        sources[name] = token
+    return sources
+
+
 # ===========================================================================
 # 规则集：一次匹配，汇总全部命中规则的效果
 # ===========================================================================
@@ -448,7 +451,13 @@ class ImportRuleSet:
 
     # ------------------------------------------------------------------ 匹配
     def match(self, address: AssetAddress) -> RuleMatchOutcome:
-        """按顺序应用命中规则，返回汇总效果。"""
+        """按顺序应用命中规则，返回汇总效果。
+
+        ``set_from`` 是**在这一步**解析成具体值的（它要 ``address``）：解析出
+        来的字段与 ``set`` 的字面量落在同一个 ``fields`` 里往上层走 ——
+        下游（规则改写钩子）因此还是"照字典写字段"这一件事，不需要知道某个
+        值是派生的还是写死的。
+        """
         matched: List[str] = []
         fields: Dict[str, Any] = {}
         albums: List[str] = []
@@ -458,6 +467,8 @@ class ImportRuleSet:
             if not rule.match.matches(address):
                 continue
             matched.append(rule.label)
+            # 同一条规则内：派生值打底，字面量定稿（见模块文档）。
+            fields.update(rule.resolve_fields(address))
             fields.update(rule.fields)
             albums.extend(rule.albums)
             tags.extend(rule.tags)

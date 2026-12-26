@@ -34,6 +34,7 @@ from ..command import CommandRegistry
 from ..command.exceptions import BadRequest
 from albuswall.core import Container
 
+from ..progress import report
 from ._namespace import register_namespace
 from ._params import as_int, paging_params, pos
 
@@ -76,6 +77,8 @@ def _uuid_list(value: Any, *, field: str) -> list[UUID]:
 def setup(registry: CommandRegistry, container: Container) -> None:
     trash = container.require("trash_service")
     scheduler = container.require("trash_cleanup_scheduler")
+    # 作业登记处（可选：没有它 → empty-async 报一条清楚的错，其余命令照常）
+    jobs = container.get("job_service")
     # 恢复走资产写入口（见模块 docstring）；其余命令读 / 维护，直接调 trash。
     asset_ops = container.require("asset_ops_service")
 
@@ -127,7 +130,7 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(),
     )
     def trash_empty() -> dict[str, Any]:
-        return _jsonable(trash.empty_trash())
+        return _jsonable(trash.empty_trash(progress=report))
 
     @registry.command(
         "trash.cleanup",
@@ -136,16 +139,37 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         params=(),
     )
     def trash_cleanup() -> dict[str, Any]:
-        return _jsonable(trash.cleanup_expired())
+        return _jsonable(trash.cleanup_expired(progress=report))
 
     @registry.command(
         "trash.cleanup-async",
-        help_="把清理投递给 TaskService（不等待；已有在途时返回 false）",
+        help_="把保留期清理投给调度器那条链（不等待、不给句柄；要句柄用 empty-async）",
         hidden=True,
         params=(),
     )
     def trash_cleanup_async() -> dict[str, Any]:
         return {"submitted": scheduler.trigger_now() is not None}
+
+    @registry.command(
+        "trash.empty-async",
+        help_="把「清空回收站」交给后台作业（立刻返回 job_id，之后 job status / job wait 看它）",
+        params=(),
+    )
+    def trash_empty_async() -> dict[str, Any]:
+        """``trash.empty`` 的**作业入口**：清空一个几千条资产的回收站可能要几十秒，
+        提交完就能走，进度回头再问（``job status`` / ``job wait``）。
+
+        与 ``trash.cleanup-async`` 的差别：那个是**定时调度器**那条链（看有没有在途
+        的清理，不给你句柄），这个是作业登记处那条链（**给你 job_id**，能查进度）。
+        两者都只是把同一件活交给后台，谁在跑由各自的记录说了算。
+        """
+        if jobs is None:                     # pragma: no cover - 装配缺失
+            raise BadRequest("job_service is not wired in this instance")
+        snapshot = jobs.submit(
+            "trash.empty",
+            lambda progress: _jsonable(trash.empty_trash(progress=progress)),
+        )
+        return snapshot.to_dict()
 
     @registry.command(
         "trash.policy",

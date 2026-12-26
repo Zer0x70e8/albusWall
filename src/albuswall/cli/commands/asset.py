@@ -133,7 +133,7 @@ def setup(registry: CommandRegistry, container: Container) -> None:
     # ---------------- 读 ----------------
     @registry.command(
         "asset.list",
-        help_="按相册列出资产（album 可给虚拟相册 uuid）",
+        help_="按相册列出资产（album 可给虚拟相册 uuid；offset/limit 对虚拟相册同样生效）",
         params=(
             pos("album_uuid", help="相簿 uuid（All / Trash 也可）"),
             *paging_params(default=50),
@@ -156,6 +156,7 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         return _asset_rows(view.list_assets(
             album, offset=offset, limit=limit,
             visibility=_visibility(deleted, offline, hidden),
+            groups="flat",
         ))
 
     @registry.command(
@@ -198,7 +199,8 @@ def setup(registry: CommandRegistry, container: Container) -> None:
         album = as_uuid(album_uuid, field="album_uuid")
         return [
             str(u) for u in view.get_asset_uuids(
-                album, visibility=_visibility(deleted, offline, hidden))
+                album, visibility=_visibility(deleted, offline, hidden),
+                groups="flat")
         ]
 
     @registry.command(

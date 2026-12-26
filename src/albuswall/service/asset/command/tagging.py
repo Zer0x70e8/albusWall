@@ -13,9 +13,9 @@
 过滤标签，把 0 行翻译成结构化结果（``added`` / ``existing`` / ``skipped_uuids``），
 让撤销栈与 UI 都能如实记账。
 
-资产存在性走 ``ViewRepository.get_asset()`` 的默认口径（仓储层没有
-``exists`` 方法，而"可见性"本来就是 view 侧的口径）；标签存在性走
-``TagRepository.exists``（默认过滤软删）。
+资产存在性走 ``ViewRepository.get_asset()``；**隐藏不挡写**（与
+``AssetOpsService`` 同一纪律：写路径不该被可见性挡住，隐藏只是"别显示"）。
+标签存在性走 ``TagRepository.exists``（默认过滤软删）。
 
 信号
 ----
@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Sequence
 
 from albuswall.dto.tag.query import Tag
 from albuswall.dto.utils import UUIDLike
+from albuswall.dto.visibility import visibility_for
 from albuswall.repositories.utils.types import UuidKeyed
 from albuswall.service.errors import AssetNotFound, AssetOpsError
 from albuswall.service.shared import Described, emit_quietly
@@ -53,6 +54,10 @@ __all__ = [
 #: 因此 ``except AssetTagError`` 能同时捕获两者（与 AssetOpsService 共用一份
 #: 定义，见 ``service/errors.py``）。
 AssetTagError = AssetOpsError
+
+#: 打标签时判断"资产在不在"的口径：放行用户隐藏，其余（软删 / 源删）照旧算
+#: 不存在。隐藏资产在搜索里能被列出来、详情页也能打开，打标签不该再被拦下。
+_TAG_WRITE_VISIBILITY = visibility_for(hidden=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,12 +123,13 @@ class AssetTagService(Described):
     ) -> AddTagsResult:
         """给资产打标签。
 
-        前置：资产必须可见；不存在的标签被**静默跳过**并在结果里列出
-        （一次请求里混进几个坏标签不该让整批失败）。
+        前置：资产必须存在（隐藏不挡写）；不存在的标签被**静默跳过**并在结果里
+        列出（一次请求里混进几个坏标签不该让整批失败）。
 
         返回：实际新增 / 已存在 / 被跳过的数量与 uuid。
         """
-        if self._view.get_asset(asset_uuid) is None:
+        if self._view.get_asset(
+                asset_uuid, visibility=_TAG_WRITE_VISIBILITY) is None:
             raise AssetNotFound(str(asset_uuid))
 
         unique = list(dict.fromkeys(tag_uuids))
@@ -168,7 +174,8 @@ class AssetTagService(Described):
         非原子（add / remove 各自带事务），但整体**幂等**：中途失败后重试会
         收敛到目标状态。
         """
-        if self._view.get_asset(asset_uuid) is None:
+        if self._view.get_asset(
+                asset_uuid, visibility=_TAG_WRITE_VISIBILITY) is None:
             raise AssetNotFound(str(asset_uuid))
 
         # repo 返回 UUID；UI 传来的可能是 str。统一成 canonical str 再 diff。

@@ -39,7 +39,7 @@ import albuswall.cli.cli as cli
 import albuswall.infrastructure.ipc as ipc
 import albuswall.infrastructure.platform as platform
 from albuswall.core import ExitCode
-from albuswall.entrypoint import (
+from albuswall.entry.entrypoint import (
     dispatch_argv,
     force_mode,
     should_launch_main,
@@ -211,7 +211,7 @@ def test_unknown_command_is_forwarded_to_the_instance(alive, monkeypatch, capsys
     """非本地命令交给 phase 5：``cli.remote.execute`` 收到**解析结果本身**。"""
     seen = {}
 
-    def fake_execute(request):
+    def fake_execute(request, on_progress=None):
         seen["request"] = request
         return {"from": "instance", "args": request["args"]}
 
@@ -230,7 +230,7 @@ def test_output_options_are_stripped_before_the_instance(alive, monkeypatch, cap
     """``--json`` / ``--format`` 只属于客户端，不转发给实例。"""
     seen = {}
 
-    def fake_execute(request):
+    def fake_execute(request, on_progress=None):
         seen["request"] = request
         return {"ok": True}
 
@@ -272,7 +272,10 @@ def test_stalled_instance_only_warns(alive, monkeypatch, capsys):
         cli, "probe_instance",
         lambda **_: {**ALIVE, "pid": None, "stalled": True},
     )
-    monkeypatch.setattr(cli.remote, "execute", lambda request: {"stalled": True})
+    monkeypatch.setattr(
+        cli.remote, "execute",
+        lambda request, on_progress=None: {"stalled": True},
+    )
 
     assert cli.main(["ping"]) == ExitCode.OK
     assert "unresponsive" in capsys.readouterr().err

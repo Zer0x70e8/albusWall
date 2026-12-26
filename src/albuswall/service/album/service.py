@@ -44,7 +44,9 @@ from typing import TYPE_CHECKING, Optional
 
 from albuswall.dto.album.command import AlbumCreate, AlbumReorder, AlbumUpdate
 from albuswall.dto.album.query import Album
+from albuswall.dto.sentinel import UNSET
 from albuswall.dto.utils import UUIDLike, to_uuid
+from albuswall.log import getLogger
 from albuswall.service.errors import AlbumNotFound, NotAMutableAlbum
 from albuswall.service.shared import (
     Described,
@@ -58,6 +60,9 @@ if TYPE_CHECKING:  # 只为类型标注；运行时鸭子类型，避免装配�
     from albuswall.repositories.view import ViewRepository
 
 __all__ = ["AlbumService"]
+
+
+logger = getLogger(__name__)
 
 
 class AlbumService(Described):
@@ -94,7 +99,11 @@ class AlbumService(Described):
         """广播 :attr:`album_changed`（契约 ``cb(sender, *, album_uuid, kind)``）。
 
         订阅方异常不该打断写路径；兜底见 :func:`service.shared.emit_quietly`。
+
+        每个写动词在这里留一条 INFO（本服务此前没有任何日志）：相册被谁
+        改名 / 删除 / 换封面，事后能查。
         """
+        logger.info("album %s: uuid=%s", kind, album_uuid)
         emit_quietly(
             self.album_changed, self,
             album_uuid=str(album_uuid or ""), kind=kind,
@@ -135,10 +144,27 @@ class AlbumService(Described):
     def update(self, album_uuid: UUIDLike, patch: AlbumUpdate) -> bool:
         """PATCH 相簿；返回是否真的写了库（空 patch / 无变化 → False）。
 
+        守卫与 ``delete`` **不同**：内置虚拟相册（All / Trash / …）从 schema v2
+        起是 ``albums`` 的种子行，用户可以给它**改名 / 调排序 / 设封面**
+        （"不做限制"），所以这里只拒绝一件事 —— **动它的 ``album_type``**
+        （那是焊死的语义位，2..6，改了就不是原来的视图了）。
+
+        普通相册照旧走 :func:`~albuswall.service.shared.ensure_mutable_album`
+        （先回收站 → 再系统 → 最后存在性）。
+
         Raises:
             AlbumNotFound / NotAMutableAlbum: 守卫失败。
+            ValueError: ``album_type`` 不在用户可选的集合里（DTO 层）。
         """
-        self.ensure_mutable_album(album_uuid)
+        uuid = to_uuid(album_uuid)
+        builtin = (
+            self._view.is_trash_album(uuid) or self._view.is_system_album(uuid)
+        )
+        if builtin:
+            if patch.album_type is not UNSET:
+                raise NotAMutableAlbum(uuid, reason="system")
+        else:
+            ensure_mutable_album(self._view, uuid)
         written = self._albums.update(album_uuid, patch)
         if written:
             self._emit(album_uuid, "updated")

@@ -1,16 +1,18 @@
-# -*- coding: utf-8 -*-
-"""入口决策树：``--cli`` / ``--main`` / ``--headless`` 三个开关 + 自动判断。
+"""入口决策树：``--cli`` / ``--main`` / ``--headless`` / ``--main-loop`` + 自动判断。
 
 =====================  =====================================================
 裸调用 / 普通参数       自动判断（见 :func:`should_launch_main`）
 ``--cli``              强制客户端：不探活、不看终端，直接交给 ``cli.cli``
 ``--main``             强制主实例：**已有实例就报错退出**，绝不降级、不唤醒
 ``--headless``         强制主实例 + **不显示主窗口**（界面照常装配）
+``--main-loop NAME``   强制主实例 + **主循环就选 NAME**（``[plugin] main_loop``
+                       的命令行版，压过配置行）
 ``--cli --main``       自相矛盾 → 用法错误（退出码 64）
 ``--cli --headless``   自相矛盾 → 用法错误（退出码 64）
+``--cli --main-loop``  自相矛盾 → 用法错误（退出码 64）
 =====================  =====================================================
 
-三个开关是给「自动判断猜错」的场景用的：自动那套（有没有实例、是不是交互
+四个开关是给「自动判断猜错」的场景用的：自动那套（有没有实例、是不是交互
 终端、有没有桌面）只在**没给开关**时生效。开关本身不参与 CLI 的 argv
 （:func:`dispatch_argv` 会摘掉它们），所以 ``python -m albuswall --cli help``
 等价于 ``python -m albuswall help``。
@@ -29,15 +31,26 @@
 ``QApplication``，无显示服务器时请配 ``QT_QPA_PLATFORM=offscreen``；
 **完全不要 Qt** 的场景应该禁用 ``builtin_ui`` 插件（主循环回落 headless）。
 
+``--main-loop NAME`` 是同一族的第三个开关：**直接点名主循环用哪个选项**
+（``builtin`` / ``web`` / ``headless`` / 任何插件登记的选项名）。它是
+``[plugin] main_loop`` 那一行的命令行版，并且**压过配置行** —— 换界面或一次性跑
+无界面都不必改配置文件。它同样蕴含「主实例」（写它就说明这一进程是主实例）。
+读值见 :func:`main_loop_choice`，写进容器的落点见
+:mod:`albuswall.plugin.conf`（:data:`MAIN_LOOP_CHOICE_KEY`），选项名不认识时由
+选项注册表记 WARNING 并回落到默认选项。
+
 目录与配置文件
 ==============
 
-主实例的「配置在哪」由 :mod:`albuswall.startup` 的开关决定：``--config <file>``
+主实例的「配置在哪」由 :mod:`albuswall.entry.argv` 的开关决定：``--config <file>``
 （主配置文件）、``--config-name <name>``（配目录形式用）、``--path <name>=<dir>``
 （任意一个平台目录）。它们和 ``--main`` / ``--headless`` 一样由
 :func:`dispatch_argv` 摘掉，所以客户端永远看不到它们；与 ``--main`` /
 ``--headless`` 不同的是：没有那两个开关时它们**完全不生效**（``--path`` 可能是
 某条客户端命令的 kwargs）。拼错的路径在这里就报用法错误，不会先探活再失败。
+``--main-loop`` 也在同一批开关里（值一起摘掉，客户端看不到），但它不碰位置：
+词本身是不是一个已登记的选项名由选项注册表判定，点错了只会记 WARNING 并回落到
+默认选项，不会让进程起不来。
 
 环境版开关
 ==========
@@ -57,7 +70,13 @@ import sys
 from albuswall.core import ExitCode
 from albuswall.log import getLogger
 
-from .startup import Startup, StartupError, parse as parse_startup, present
+from .argv import (
+    MAIN_LOOP_FLAG,
+    Startup,
+    StartupError,
+    present,
+)
+from .argv import parse as parse_startup
 
 _logger = getLogger(__name__)
 
@@ -87,12 +106,16 @@ _FALSE_WORDS: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _FORCED_MODES: frozenset[str] = frozenset({MODE_CLI, MODE_MAIN})
 
 #: 入口开关（从 CLI 的 argv 里摘掉的就是它们）。
+#:
+#: ``--main-loop`` 不在这里：它带一个值，摘除（连同那个值）由
+#: :mod:`albuswall.entry.argv` 的解析器一起做，
+#: 见 :data:`albuswall.entry.argv.FLAGS`。
 MODE_FLAGS: frozenset[str] = frozenset(
     {MODE_CLI, MODE_MAIN, MODE_HEADLESS})
 
 #: 容器键：本次启动是否要求「装配界面但不显示窗口」。
 #:
-#: ``main._boot`` 在装配早期写进容器（布尔），界面侧（
+#: ``entry.main._boot`` 在装配早期写进容器（布尔），界面侧（
 #: ``albuswall.plugins.builtin_ui``）在 ``loop`` hook 里据此跳过 ``show_ui``。
 #: 只放事实，不参与任何决策：没有 Qt / 禁用 ``builtin_ui`` 时它只是一个没人
 #: 读的键。
@@ -117,28 +140,30 @@ def should_launch_main(argv: list[str] | None = None) -> bool:
     Raises
     ------
     SystemExit
-        * ``--cli`` 与 ``--main`` / ``--headless`` 同时给：用法错误，退出码
-          ``int(ExitCode.USAGE_ERROR)``；
-        * ``--main`` / ``--headless`` 但已有实例：报错退出，退出码
-          ``int(ExitCode.ERROR)``；
+        * ``--cli`` 与 ``--main`` / ``--headless`` / ``--main-loop`` 同时给：用法
+          错误，退出码 ``int(ExitCode.USAGE_ERROR)``；
+        * ``--main`` / ``--headless`` / ``--main-loop`` 但已有实例：报错退出，
+          退出码 ``int(ExitCode.ERROR)``；
         * 自动分支：已有实例且当前非交互、无桌面：提示/日志后退出（0）。
     """
     tokens = list(sys.argv[1:] if argv is None else argv)
 
-    # 启动覆盖项（--config / --config-name / --path）先校验：主实例的开关拼错
-    # 了应该当场报用法错误，而不是先去探活、再在装配到一半时才发现。
+    # 启动覆盖项（--config / --config-name / --path / --main-loop）先校验：主实例
+    # 的开关拼错了应该当场报用法错误，而不是先去探活、再在装配到一半时才发现。
     startup(tokens)
 
     forced = _forced_mode(tokens)
     headless = is_headless(tokens)
+    # ``--main-loop NAME``：主循环直接点名，蕴含「我是主实例」（同 ``--headless``）。
+    loop_choice = main_loop_choice(tokens)
     if forced == MODE_CLI:
         # 客户端没有配置目录可换：这些开关在这里只会变成没人认识的 kwargs。
         misfits = present(tokens)
         if misfits:
             _logger.error(
                 "conflicting entry flags: %s; these are main-instance options "
-                "(they point an instance at other config files and "
-                "directories), so they cannot be combined with %s",
+                "(they say where an instance reads its config and which main "
+                "loop it runs), so they cannot be combined with %s",
                 " ".join(misfits), MODE_CLI,
             )
             raise SystemExit(int(ExitCode.USAGE_ERROR))
@@ -151,9 +176,16 @@ def should_launch_main(argv: list[str] | None = None) -> bool:
         raise SystemExit(int(ExitCode.USAGE_ERROR))
     if forced == MODE_CLI:
         return False
-    if forced == MODE_MAIN or headless:
-        _require_no_running_instance(
-            MODE_HEADLESS if headless else MODE_MAIN)
+    if forced == MODE_MAIN or headless or loop_choice:
+        # 报错文案里点名「是哪一条开关要求起主实例的」：--headless / --main 优先，
+        # 只剩 --main-loop 时点它（用户写的大概就是那一个）。
+        if headless:
+            reason = MODE_HEADLESS
+        elif forced == MODE_MAIN:
+            reason = MODE_MAIN
+        else:
+            reason = MAIN_LOOP_FLAG
+        _require_no_running_instance(reason)
         return True
 
     rest = dispatch_argv(tokens)
@@ -161,7 +193,8 @@ def should_launch_main(argv: list[str] | None = None) -> bool:
         return False
 
     from albuswall.infrastructure.ipc import (
-        InstanceKind, classify_instance,
+        InstanceKind,
+        classify_instance,
     )
 
     kind = classify_instance()
@@ -174,7 +207,9 @@ def should_launch_main(argv: list[str] | None = None) -> bool:
         _logger.warning("IPC 端点在手但业务无响应，保守判定为已有实例。")
 
     from albuswall.infrastructure.platform import (
-        has_desktop, is_interactive, notify_already_running,
+        has_desktop,
+        is_interactive,
+        notify_already_running,
     )
 
     if is_interactive():
@@ -194,30 +229,53 @@ def dispatch_argv(argv: list[str]) -> list[str]:
 
     ``--cli`` / ``--main`` / ``--headless`` 是给 :func:`should_launch_main` 看
     的，不是命令：``python -m albuswall --cli help`` 的客户端拿到的是
-    ``["help"]``。主实例的 ``--config`` / ``--config-name`` / ``--path`` 同理
-    （见 :func:`startup`）——它们连同各自的值一起摘掉，客户端不会把开关当成
-    命令参数。
+    ``["help"]``。主实例的 ``--config`` / ``--config-name`` / ``--path`` /
+    ``--main-loop`` 同理（见 :func:`startup`）——它们连同各自的值一起摘掉，
+    客户端不会把开关当成命令参数。
     """
     return [token for token in startup(argv).rest if token not in MODE_FLAGS]
 
 
 def startup(argv: list[str] | None = None) -> Startup:
-    """主实例的位置覆盖项（:mod:`albuswall.startup`），坏参数即用法错误。
+    """主实例的启动覆盖项（:mod:`albuswall.entry.argv`），坏参数即用法错误。
 
-    ``--config`` / ``--config-name`` / ``--path`` 只在 ``--main`` /
-    ``--headless`` 出现时生效（见 :data:`albuswall.startup.MAIN_FLAGS`）；没有
-    那两个开关时它返回惰性结果，调用方拿到的 ``config_file`` 是 ``None``、
-    ``paths`` 是空的。
+    ``--config`` / ``--config-name`` / ``--path`` / ``--main-loop`` 只在
+    ``--main`` / ``--headless`` / ``--main-loop`` 出现时生效（见
+    :data:`albuswall.entry.argv.MAIN_FLAGS`）；没有那些开关时它返回惰性结果，调用方
+    拿到的 ``config_file`` 是 ``None``、``paths`` 是空的、``main_loop`` 是 ``None``。
 
     Raises:
-        SystemExit: 参数不合法（开关缺值、目录名不认识、指定的配置文件不存在），
-            退出码 ``int(ExitCode.USAGE_ERROR)``。
+        SystemExit: 参数不合法（开关缺值、目录名不认识、指定的配置文件不存在、
+            ``--main-loop`` 给了空词），退出码 ``int(ExitCode.USAGE_ERROR)``。
     """
     try:
         return parse_startup(argv)
     except StartupError as e:
         _logger.error("bad startup arguments: %s", e)
         raise SystemExit(int(ExitCode.USAGE_ERROR)) from e
+
+
+def main_loop_choice(argv: list[str] | None = None) -> str | None:
+    """``--main-loop NAME``：本次启动直接点名的主循环选项；没给 → ``None``。
+
+    与 ``[plugin] main_loop`` 是同一个决定的两种说法，**命令行压过配置行**
+    （优先级见 :func:`albuswall.plugin.conf.configured_main_loop`）。这里只把词读
+    出来：名字是不是一个已登记的选项由选项注册表判定 —— 点了个没登记的，它会记
+    一条 WARNING 并回落到默认选项，不会让进程起不来。
+
+    Args:
+        argv: 命令行参数（不含程序名）；``None`` → ``sys.argv[1:]``。
+
+    Returns
+    -------
+    str | None
+        选项名（``builtin`` / ``web`` / ``headless`` / 插件登记的任何名字）；
+        ``None`` → 命令行没表态，由配置决定。
+
+    Raises:
+        SystemExit: ``--main-loop`` 缺值 / 空词（用法错误，退出码 64）。
+    """
+    return startup(argv).main_loop
 
 
 def is_headless(argv: list[str] | None = None) -> bool:
@@ -248,7 +306,7 @@ def headless_from_env() -> bool:
        用户桌面上弹一个窗口。
 
     与 :func:`is_headless` 的分工：那个问的是**用户**在命令行上说了什么（
-    ``main._boot`` 据此写 :data:`HEADLESS_KEY`），这个问的是**运行环境**说了
+    ``entry.main._boot`` 据此写 :data:`HEADLESS_KEY`），这个问的是**运行环境**说了
     什么；界面侧（``albuswall.plugins.builtin_ui``）把两者都是「不 show」。
 
     Returns

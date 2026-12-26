@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- 页面本身不许被浏览器缩放（`user-scalable=no`）：详情页的放大是**画面**放大，
+     不是整张页面被撑大 —— 手势在 views/detail.js 的触摸那一段里接管。 -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>AlbusWall</title>
+<!--
+  AlbusWall Web UI —— 一份**壳**：界面内容全在 static/css 与 static/js 里。
+
+  设计语言照搬 Qt 界面（resources/themes/default/main_window.qss）：
+  Big Capsule + 磨砂深色玻璃 —— 可交互控件统一「胶囊 / 圆形」轮廓，圆角恒等于
+  高度的一半；浮层是模糊层上的一层暗玻璃，靠描边与提亮区分层次，不铺实色。
+
+  版式（三层，**顶栏与底栏都是浮动的**：绝对定位压在内容之上，内容靠留白挤出
+  可滚动的通道 —— 滚动 / 拖拽之后任何一格都能从浮条下面挪出来）：
+
+      .app
+      ├─ .home-bar        主页顶栏（浮动）：横布局 ——
+      │                   左侧竖排 div（相册图标 + 相册名）→ 相册按钮 → 弹簧 →
+      │                   搜索按钮 → 「更多」按钮（+ 覆盖右侧的浮动搜索栏）
+      ├─ .content         主页内容：虚拟滚动的等大方格网格（顶栏浮动，内容在它下面滚；
+      │                   画布高度按整本相册算，所以滚动条是真的）
+      ├─ .overlay-stack   子页（盖住整窗，各自带自己的浮动顶栏 / 底栏）：
+      │      ├─ #page-album     相册页：顶栏 = 竖布局（返回按钮 / 操作栏竖着叠：
+      │      │                  弹簧 + 新建相册），内容 = 相册选择视图
+      │      ├─ #page-detail    详情页：顶栏 = 返回按钮（+ 状态行）；内容 = 平铺资产；
+      │      │                  底栏 = 竖布局（标签栏 / 相邻资产导航栏 / 操作栏）
+      │      └─ #page-tags / #page-source / #page-settings   尚未重构的三个子页
+      └─ .toast           窗口内的轻量提示条（全应用唯一的操作反馈通道）
+
+  页面里**不写任何数据**：所有内容由 /api/* 现取（主进程就是后端服务）。
+-->
+<link rel="icon" href="/static/icons/albuswall.svg">
+<link rel="stylesheet" href="/static/css/theme.css">
+<link rel="stylesheet" href="/static/css/app.css">
+<link rel="stylesheet" href="/static/css/pages.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- ================================================== 主页顶栏（浮动） -->
+  <!-- 横布局：左侧那个 div 里竖着叠「相册图标 + 相册名」；div 外紧跟相册按钮；
+       中间弹簧；右侧搜索按钮与「更多」按钮（浮动搜索栏展开时盖住这两个）。 -->
+  <header class="home-bar" id="home-bar">
+    <div class="home-title">
+      <img class="home-title-icon" id="tb-icon" src="/static/icons/albuswall.svg" alt="">
+      <h1 class="home-title-text" id="tb-title">Photos</h1>
+      <p class="home-title-sub" id="tb-subtitle"></p>
+    </div>
+
+    <button class="tool-btn" id="btn-album" title="Albums (Alt+A)">
+      <img src="/static/icons/album_button.svg" alt="">
+    </button>
+
+    <span class="spacer"></span>
+
+    <div class="home-bar-actions">
+      <button class="tool-btn" id="btn-search" title="Search tags (/)">
+        <img src="/static/icons/search_button.svg" alt="">
+      </button>
+      <button class="tool-btn" id="btn-more" title="More">
+        <img src="/static/icons/more_button.svg" alt="">
+      </button>
+
+      <!-- 浮动搜索栏：展开后盖住上面两个按钮（与 Qt 的 FloatingSearchBar 同形态）。
+           两个模式（点最左那颗按钮切）：
+             simple  —— 在**当前视图**里搜（词接在相册口径后面，是个 update）
+             command —— 直接编辑当前视图的**规则**（整行表达式；改了就不再属于任何相册） -->
+      <div class="floating-search" id="search" hidden>
+        <button class="search-btn mode" id="search-mode" type="button"
+                title="Switch search mode (simple / rule)">A</button>
+        <input class="search-input" id="search-input" type="text"
+               placeholder="Search this view…" autocomplete="off" spellcheck="false">
+        <button class="search-btn untagged" id="search-untagged" type="button"
+                aria-pressed="false" title="Only untagged assets (untagged:true)">&#8709;</button>
+        <!-- 按分组：组摊成连续块（groups:expand / groups:flat）。它是修饰符，
+             与右边那四档排序正交 —— 折叠不改方向，只管"在组里的那部分资产"。 -->
+        <button class="search-btn groups" id="search-groups" type="button"
+                aria-pressed="false" title="Grouped assets as one block (groups:expand)">&#10697;</button>
+        <select class="search-order" id="search-order" title="Sort order">
+          <option value="taken_at_asc">Time &uarr;</option>
+          <option value="taken_at_desc">Time &darr;</option>
+          <option value="id_asc">ID &uarr;</option>
+          <option value="id_desc">ID &darr;</option>
+        </select>
+        <button class="search-btn" id="search-go" title="Search (Enter)">&#9906;</button>
+        <button class="search-btn close" id="search-clear" title="Close (Esc)">&#10005;</button>
+        <ul class="search-suggestions popup" id="search-suggestions" hidden></ul>
+      </div>
+    </div>
+  </header>
+
+  <!-- 开机横幅：外壳已经画出来了、可界面还没起来时说一句为什么（看门狗在文件末尾）。
+       JS 没跑起来时它就在这儿，所以它不是「JS 的一部分」—— 是壳自己的兜底。 -->
+  <div class="boot-banner" id="boot-banner" hidden></div>
+  <div class="boot-banner net-banner" id="net-banner" hidden>
+    <span id="net-banner-text"></span>
+    <button class="btn" type="button" id="net-retry">Retry</button>
+  </div>
+
+  <!-- ============================================================ 主页内容 -->
+  <!-- 虚拟滚动：画布（#grid-canvas）的高度 = 整本相册的行数 × 行高，滚动条因此
+       代表**整个相册**；只有视口里那几行（+ 上下各两行）真画 DOM。 -->
+  <main class="content" id="content" tabindex="0">
+    <div class="grid-canvas" id="grid-canvas">
+      <div class="grid" id="grid"></div>
+    </div>
+    <p class="content-empty" id="content-empty" hidden></p>
+  </main>
+
+  <!-- ============================================================ 子页 -->
+  <div class="overlay-stack" id="overlay" hidden>
+
+    <!-- ============================================================ 相册页 -->
+    <!-- 顶栏竖布局：返回（子页关闭）按钮，下面是操作栏（左侧弹簧 + 右侧新建相册）。
+         两个都是浮动的：相册网格从它们下面滚过去，靠滚动留白让出它们。 -->
+    <section class="overlay-page album-page" id="page-album" data-page="album">
+      <header class="album-top" id="album-top">
+        <button class="close-strip back-btn" data-close="album"
+                title="Back to home (Esc)" aria-label="Back to home">&#8592;</button>
+        <div class="album-actions">
+          <span class="spacer"></span>
+          <button class="btn" id="album-edit" title="Rename the selected album">Edit</button>
+          <button class="btn danger" id="album-delete" title="Delete the selected album" hidden>Delete</button>
+          <button class="btn primary" id="album-add" title="New album">+</button>
+        </div>
+      </header>
+      <div class="page-body">
+        <div class="page-scroll album-scroll">
+          <div class="album-grid" id="album-grid"></div>
+          <div class="library-views" id="library-views"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ 标签页 -->
+    <section class="overlay-page" id="page-tags" data-page="tags">
+      <button class="close-strip" data-close="tags" title="Close">&#10005;</button>
+      <div class="page-body">
+        <div class="page-scroll">
+          <div class="tags-actions">
+            <button class="btn primary" id="tags-add" title="New root tag">+</button>
+            <button class="btn" id="tags-reload" title="Reload the tag tree">Reload</button>
+          </div>
+          <div class="tags-island island">
+            <div class="tag-tree" id="tag-tree"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ 导入源页 -->
+    <section class="overlay-page" id="page-source" data-page="source">
+      <button class="close-strip" data-close="source" title="Close">&#10005;</button>
+      <div class="page-body">
+        <div class="source-page">
+          <aside class="source-list island">
+            <div class="source-list-head">
+              <button class="btn primary" id="source-add" title="New import source">+</button>
+            </div>
+            <ul class="source-items" id="source-items"></ul>
+          </aside>
+          <form class="source-form island" id="source-form">
+            <div class="form-groups" id="source-form-body"></div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit" id="source-apply">Apply</button>
+              <button class="btn" type="button" id="source-reset">Reset</button>
+              <button class="btn danger" type="button" id="source-delete">Delete</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ 详情页 -->
+    <!-- 顶栏浮动（返回按钮 + 状态行）；内容是大图（平铺整个子页）；底栏浮动且竖排：
+         标签栏 → 相邻资产导航栏 → 操作栏（收藏 / 信息 / 相册 / 回收）。 -->
+    <section class="overlay-page detail-page" id="page-detail" data-page="detail">
+      <header class="detail-top" id="detail-top">
+        <button class="close-strip back-btn" data-close="detail"
+                title="Back to home (Esc)" aria-label="Back to home">&#8592;</button>
+        <div class="detail-status">
+          <span class="status-index" id="detail-index"></span>
+          <span class="status-file" id="detail-file"></span>
+          <span class="status-zoom" id="detail-zoom"></span>
+          <span class="status-hint" id="detail-hint">Esc back · &#8592;/&#8594; navigate · F favourite · I info · D trash · +/&#8722; zoom · 0 fit</span>
+        </div>
+      </header>
+
+      <div class="page-body detail-body">
+        <div class="media-stage" id="media-stage"></div>
+
+        <div class="detail-hud" id="detail-hud">
+          <div class="tag-bar" id="tag-bar"></div>
+          <div class="detail-nav" id="detail-nav"></div>
+          <div class="detail-actions">
+            <button class="glass-btn favorite" id="detail-favorite" title="Favourite (F)">&#9829;</button>
+            <button class="glass-btn" id="detail-info" title="Information (I)">i</button>
+            <button class="glass-btn" id="detail-album" title="Albums (A)">Albums</button>
+            <button class="glass-btn danger" id="detail-trash" title="Trash (D)">Trash</button>
+          </div>
+        </div>
+
+        <div class="info-panel" id="info-panel" hidden>
+          <button class="close-strip" id="info-close" title="Close">&#10005;</button>
+          <div class="info-rows island" id="info-rows"></div>
+        </div>
+        <div class="album-picker popup" id="detail-album-picker" hidden></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ 设置页 -->
+    <section class="overlay-page" id="page-settings" data-page="settings">
+      <button class="close-strip" data-close="settings" title="Close">&#10005;</button>
+      <div class="page-body">
+        <div class="settings-island island">
+          <div class="settings-toolbar">
+            <input class="settings-search" id="settings-search" type="text"
+                   placeholder="Search settings…" autocomplete="off" spellcheck="false">
+            <button class="icon-btn" id="settings-reload" title="Reload from disk">&#8635;</button>
+            <button class="btn primary" id="settings-flush" title="Write pending changes to disk">Save</button>
+          </div>
+          <div class="settings-grid" id="settings-grid"></div>
+          <div class="settings-footer">
+            <span id="settings-status"></span>
+            <span class="spacer"></span>
+            <span class="footer-hint">Changes live in memory; Save writes them back to the config files.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ============================================================ 菜单 / 对话框 / 提示 -->
+  <div class="popup-menu popup" id="more-menu" hidden>
+    <button class="menu-item" data-menu="tags">Tags</button>
+    <button class="menu-item" data-menu="source">Import Source</button>
+    <button class="menu-item" data-menu="settings">Settings</button>
+    <button class="menu-item" data-menu="connect">Connect a device&#8230;</button>
+    <hr class="menu-sep">
+    <button class="menu-item" data-menu="fullscreen">Full screen (F11)</button>
+    <button class="menu-item" data-menu="quit">Quit</button>
+  </div>
+
+  <div class="dialog-backdrop" id="dialog-backdrop" hidden>
+    <form class="dialog" id="dialog">
+      <h2 class="dialog-title" id="dialog-title"></h2>
+      <input class="input dialog-input" id="dialog-input" type="text" autocomplete="off">
+      <!-- 多字段表单（askForm）动态往这里塞输入框；askText 时它是空的、隐藏 -->
+      <div class="dialog-fields" id="dialog-fields" hidden></div>
+      <p class="dialog-hint" id="dialog-hint" hidden></p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="dialog-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="dialog-ok">OK</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- ================================================== 对外连接：登录 / 配对 -->
+  <!-- 这一层只有 **外部设备** 才会看到（本机回环默认免令牌）。令牌是唯一凭据：
+       桌面端「更多 → Connect a device…」和启动日志里的 URL 都带着它。 -->
+  <div class="login-backdrop" id="login-backdrop" hidden>
+    <form class="login-card island" id="login-form">
+      <img class="login-logo" src="/static/icons/albuswall.svg" alt="">
+      <h2 class="login-title">Connect to AlbusWall</h2>
+      <p class="login-hint" id="login-hint">
+        This device has to prove it may open the library. Paste the access token:
+        the desktop app shows it under “More &#8594; Connect a device&#8230;”, and the
+        albusWall log prints it when the web UI starts.
+      </p>
+      <p class="login-hint login-client" id="login-client" hidden></p>
+      <input class="input login-token" id="login-token" type="text"
+             placeholder="access token (or paste the whole link)" autocomplete="off" spellcheck="false">
+      <button class="btn primary login-submit" type="submit">Connect</button>
+      <p class="login-error" id="login-error" hidden></p>
+    </form>
+  </div>
+
+  <div class="dialog-backdrop" id="connect-backdrop" hidden>
+    <div class="dialog connect-card">
+      <h2 class="dialog-title">Connect another device</h2>
+      <p class="connect-hint" id="connect-hint"></p>
+      <ul class="connect-urls" id="connect-urls"></ul>
+      <p class="connect-hint connect-firewall" id="connect-firewall" hidden>
+        If the other device says “no route to host” or just times out, the firewall
+        on this machine is blocking the port: allow TCP 8730 (better: only from your
+        LAN) and try again.
+      </p>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="connect-close">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</div>
+
+<!-- 开机看门狗（内联脚本，不依赖 ES module 图）：模块没跑到 / 后端很慢时，页面不该
+     只剩顶栏那个图标 —— 8 秒还没就绪就把原因写在屏幕上，前端报错也直接显示。 -->
+<script>
+(function () {
+    const show = (text) => {
+        const node = document.getElementById('boot-banner');
+        if (!node) return;
+        node.textContent = text;
+        node.hidden = false;
+    };
+    window.__albuswallErrors = [];
+    window.addEventListener('error', (event) => {
+        const detail = event.message || String(event.error || 'script error');
+        window.__albuswallErrors.push(detail);
+        show('the web UI hit an error: ' + detail);
+    });
+    window.addEventListener('unhandledrejection', (event) => {
+        const reason = event.reason;
+        const detail = String((reason && (reason.message || reason)) || reason);
+        window.__albuswallErrors.push(detail);
+        show('the web UI hit an error: ' + detail);
+    });
+    setTimeout(() => {
+        if (window.__albuswallReady) return;
+        show('still starting… — nothing has come back from the main process yet '
+            + '(a big album being read, or the backend is busy). This message clears itself '
+            + 'as soon as the first album arrives.');
+    }, 8000);
+})();
+</script>
+<script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

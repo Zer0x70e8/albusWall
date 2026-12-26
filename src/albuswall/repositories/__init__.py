@@ -8,6 +8,8 @@ from albuswall.utils.registry import build_getters, register_all
 from .album import AlbumRepository
 from .asset import AssetRepository
 from .candidate import CandidateRepository
+from .dedupe import DedupeRepository
+from .group import GroupRepository
 from .import_ import ImportRepository
 from .source import IngestSourceRepository
 from .tag import TagRepository
@@ -30,6 +32,8 @@ class Repositories(TypedDict):
     trash_repo: TrashRepository
     trash_state_repo: TrashStateRepository
     tag_repo: TagRepository
+    dedupe_repo: DedupeRepository
+    group_repo: GroupRepository
 
 
 # 只有「需要特殊参数」的仓库才写进来，其余走默认工厂（``db``）。

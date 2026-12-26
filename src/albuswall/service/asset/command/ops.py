@@ -126,10 +126,19 @@ class AssetOpsService(Described):
         self._tag_service = tag_service
 
     def _emit(self, asset_uuids: Iterable[UUIDLike], kind: str) -> None:
-        """广播 :attr:`assets_changed`；空集合不发（没有变化就没有事件）。"""
+        """广播 :attr:`assets_changed`；空集合不发（没有变化就没有事件）。
+
+        同时留一条 INFO：**这批 uuid 被做了什么**（收藏 / 隐藏 / 回收 / 恢复 /
+        相册搬家 / 彻底删除）。批量操作一次几百个 uuid，日志里只报数量 + 前几个
+        样例 —— 要全量就去查库，要定位「哪批操作」看这一行。
+        """
         uuids = tuple(str(u) for u in asset_uuids)
         if not uuids:
             return
+        _logger.info(
+            "assets %s: count=%d first=%s",
+            kind, len(uuids), ", ".join(uuids[:3]) or "-",
+        )
         emit_quietly(self.assets_changed, self, asset_uuids=uuids, kind=kind)
 
     def _describe_fields(self, *, verbose: bool):

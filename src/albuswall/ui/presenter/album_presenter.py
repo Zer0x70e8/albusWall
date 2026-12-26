@@ -19,15 +19,16 @@
 "库视图"是**虚拟相册里去掉 All 的那几个**（见
 ``common/constants/albums.py`` 的 ``LIBRARY_ALBUM_UUIDS``）：
 
-============  ===========  ==================================================
-scope         标题          内容
-============  ===========  ==================================================
-``deleted``   回收站        ``assets.is_deleted = 1``
-``offline``   未挂载        源此刻离线（拔盘 / 挂载失败 / 目录消失）
-``hidden``    被隐藏        用户主动隐藏（``assets.is_hidden = 1``）
-============  ===========  ==================================================
+============  =============  ================================================
+scope         标题           内容
+============  =============  ================================================
+``deleted``   回收站         ``assets.is_deleted = 1``
+``offline``   未挂载         源此刻离线（拔盘 / 挂载失败 / 目录消失）
+``hidden``    被隐藏         用户主动隐藏（挂着总根下的 ``hidden`` 标签）
+``duplicate`` 可能重复       挂着系统「重复」标签（去重服务打的）
+============  =============  ================================================
 
-底栏就放这三条，图标逐条给（:data:`LIBRARY_ICONS` 把 scope 映到**主题图标
+底栏就放这四条，图标逐条给（:data:`LIBRARY_ICONS` 把 scope 映到**主题图标
 逻辑名**，路径经 :meth:`Theme.icon` 解析后写进 ``ItemRole.Icon``），标题走
 ``i18n_keys`` 的 ``library.<scope>`` 纯 key 通道（源文是服务层给的英文）。
 主题里没有那三张图时 ``ItemRole.Icon`` 是空串，委托退回「什么都不画」
@@ -52,16 +53,16 @@ scope         标题          内容
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from PySide6.QtCore import QModelIndex, QItemSelectionModel, Signal
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
 
 from albuswall.common.enums import ThumbSpec
 from albuswall.dto.album.command import AlbumCreate
+from albuswall.log import getLogger
 from albuswall.ui.model import AlbumEntry, AlbumModel, AlbumRole
 from albuswall.ui.window.settings import window_state
 
@@ -78,7 +79,9 @@ if TYPE_CHECKING:
 
 __all__ = ["AlbumPresenter"]
 
-logger = logging.getLogger(__package__)
+# ``albuswall.log.getLogger``：带上带类型的 ``trace()``，不依赖
+# 「别人先补过丁」这种 import 顺序。
+logger = getLogger(__package__)
 
 #: 封面缩略图的解码边长（短边），paint 时不再放大。
 COVER_EDGE = 512
@@ -90,9 +93,10 @@ COVER_SPEC = ThumbSpec.MEDIUM
 #: 路径由 :meth:`AlbumPresenter.apply_theme` 从当前主题解析（用户主题覆盖
 #: 同名图时自动跟着换）。
 LIBRARY_ICONS: dict[str, str] = {
-    "deleted": "library_deleted",   # 回收站
-    "offline": "library_offline",   # 未挂载：源不在场 / 没挂上
-    "hidden": "library_hidden",     # 被隐藏：看得见但被用户收起来了
+    "deleted": "library_deleted",       # 回收站
+    "offline": "library_offline",       # 未挂载：源不在场 / 没挂上
+    "hidden": "library_hidden",         # 被隐藏：看得见但被用户收起来了
+    "duplicate": "library_duplicate",   # 可能重复：去重服务打了「重复」标签
 }
 
 #: 兼容旧名（回收站图标）—— 外部若还引着它不会断。值现在是**图标逻辑名**。

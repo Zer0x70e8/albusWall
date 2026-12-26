@@ -117,8 +117,14 @@ class SourceExecutor(Described):
             result = self.run()
         except Exception as exc:
             err = format_exc()
-            _logger.error("Scan failed for source %d: %s", self.source.id, exc)
-            _logger.trace("Traceback for source %d:\n%s", self.source.id, err)
+            # 以前是「一条 ERROR + 一条 TRACE 堆栈」：默认 WARNING 和 DEBUG 都只看
+            # 到一行没有 traceback 的 error，而 ``[log] level = DEBUG`` 也拿不到栈。
+            # 合成一条 exception：级别 ERROR，栈跟着走。
+            _logger.exception(
+                "Scan failed: source=%d seq=%s path=%s: %s",
+                self.source.id, getattr(self, "seq", None),
+                getattr(self.source, "source_path", None), exc,
+            )
             result = self._failed(err)
         finally:
             # 无论成功 / 失败 / 无新内容，均发出一次完成信号，
@@ -167,7 +173,8 @@ class SourceExecutor(Described):
                 "File globs for source %d: %s", self.source.id, globs,
             )
 
-        rel_paths = self._collect_candidate_paths(source_path, globs)
+        rel_paths = self._collect_candidate_paths(
+            source_path, globs, self.scan_max_depth())
         total_files = len(rel_paths)
         _logger.debug(
             "Source %d: matched %d file(s) under %s",
@@ -233,9 +240,41 @@ class SourceExecutor(Described):
             error=reason,
         )
 
+    def scan_max_depth(self) -> Optional[int]:
+        """``subfolder_recursion`` / ``subfolder_recursion_depth`` → 遍历深度上限。
+
+        三个取值，语义与 ``media_library_schema.sql`` 里那两列的注释一致：
+
+        * ``subfolder_recursion`` 关（默认）→ ``0``：只看源目录下的文件，不进子目录；
+        * 开 + 深度 ``None``（不限）→ ``None``：一直往里走；
+        * 开 + 深度 ``N`` → ``N``：往回 N 层（N=0 与"关"等价）。
+
+        为什么要有这个函数：这两列一直在库里、GUI 和 DTO 里，但扫描链路
+        从来没有读过它们 —— 无论写什么都全量递归，"关掉递归"的源照样把
+        整棵子树扫进来。深度是"往下几层"，而
+        :func:`~albuswall.utils.path.iter_files_depth_first` 的 ``max_depth``
+        以根目录为 0，所以两者正好对齐，不用加减。
+        """
+        if not self.source.subfolder_recursion:
+            return 0
+        depth = self.source.subfolder_recursion_depth
+        if depth is None:
+            return None
+        try:
+            return max(0, int(depth))
+        except (TypeError, ValueError):
+            # 读路径容错：脏数据（"3" / "abc"）不该让扫描失败。
+            _logger.warning(
+                "Source %d has an invalid subfolder_recursion_depth=%r; "
+                "falling back to unlimited",
+                self.source.id, depth,
+            )
+            return None
+
     @staticmethod
     def _collect_candidate_paths(
-            source_path: Path, globs: List[str]
+            source_path: Path, globs: List[str],
+            max_depth: Optional[int] = None,
     ) -> List[str]:
         """Stage 1 粗筛：收集匹配任一 glob 的文件路径（相对 source_path）。
 
@@ -251,6 +290,9 @@ class SourceExecutor(Described):
 
         :param globs: 已经过 ``normalize_file_globs`` 的 glob 列表；
             空列表 → 返回空（显式空规则 = 不导入）。
+        :param max_depth: 子目录递归深度上限（根目录 = 0，``None`` = 不限）。
+            来自源自己的 ``subfolder_recursion`` / ``subfolder_recursion_depth``
+            （见 :meth:`scan_max_depth`）。
         """
         if not globs:
             return []
@@ -261,7 +303,9 @@ class SourceExecutor(Described):
 
         root = source_path.resolve()
         result: List[str] = []
-        for file_path in iter_files_depth_first(source_path, include_dirs=False):
+        for file_path in iter_files_depth_first(
+                source_path, max_depth=max_depth, include_dirs=False,
+        ):
             abs_fp = file_path if file_path.is_absolute() else root / file_path
             try:
                 abs_fp = abs_fp.resolve()

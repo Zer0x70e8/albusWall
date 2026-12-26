@@ -59,6 +59,7 @@ from typing import Optional, Set
 from albuswall.__about__ import __version__
 from albuswall.log import getLogger
 from albuswall.resources import cache_schema, schema
+from albuswall.utils.regexp import regexp
 
 from .migrations import (
     Migration,
@@ -122,7 +123,20 @@ _NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%f','now')"
 # + 把这里的数字 +1，同时在 ``infrastructure/database/migrations`` 下放一个
 # ``v{旧}_to_v{新}.py`` 把旧库搬上来。旧库由 ``Connector`` 自动升级并打印警告，
 # 库比代码新则拒绝启动。
-SCHEMA_VERSION = 1
+#
+# v2：本轮**全部**结构变更，一步到位（v1 是眼下唯一落到过磁盘的版本，所以
+#     中间的 2/3/4 从未存在过，不拆脚本 —— 见 ``migrations/v1_to_v2.py``）：
+#     * ``ingest_source.dedupe_rules``（按源配置的去重规则）+
+#       ``idx_assets_dedupe_hash``（同源内按 hash / 尺寸分组的扫描索引）；
+#     * 「被隐藏」从 ``assets.is_hidden`` 那两列改成**总根下的系统标签**
+#       ``hidden``（+ 系统标签种子行与哨兵 uuid）；五个内置虚拟相册焊进
+#       ``albums``（种子行 + ``album_type`` 语义位 2..6）。见 docs/ALBUM_QUERY.md §5；
+#     * ``assets`` 加 ``stem`` / ``ext`` / ``duration`` 三个生成列、收藏放宽成
+#       0..5、``tag_aliases.display_name``。见 docs/SEARCH_SYNTAX.md §5 / §7；
+#     * **组** 两张表 ``groups`` + ``group_assets``（比相册更轻的通用容器，与
+#       albums 同级并列、彼此正交）+ 它们的索引与 ``trg_groups_modified_at``。
+#       组表**没有** title / description（用户只看资产平铺流，不展示组）。
+SCHEMA_VERSION = 2
 
 # 缓存库的版本号，与主库**各管各的**：缓存库是派生数据，不写迁移脚本，
 # 版本对不上就把整个文件删掉按当前 schema 重建（见 ``rebuild_on_mismatch``）。
@@ -327,13 +341,15 @@ class Connector:
         """
         conn = getattr(self._local, "connection", None)
         if conn is not None:
-            self.logger.trace("Reusing connection for thread %s",
-                              threading.current_thread().name)
+            # 复用**不打日志**：每线程一条连接，这条「Reusing …」会在每次查询前
+            # 刷一遍（一次启动上百行），而它不带任何可变的诊断信息 —— 谁在查、
+            # 查了什么、多久，都在调用方（``repositories.base``）那一行里。
             # noinspection bad-return
             return conn
 
-        self.logger.debug("Creating connection for thread %s",
-                          threading.current_thread().name)
+        # 建连才是事件：新开一个 DB 文件句柄，值得留痕（哪个线程、哪个库）。
+        self.logger.debug("Creating connection for thread %s (db=%s)",
+                          threading.current_thread().name, self.db_path)
         conn = self._create_connection()
         self._local.connection = conn
         return conn
@@ -373,6 +389,9 @@ class Connector:
 
         try:
             conn.row_factory = sqlite3.Row
+            # ``REGEXP`` 运算符的 Python 实现（查询语法的正则谓词要用）。
+            # 每条连接都要注册：函数是**连接级**的，不落库。
+            conn.create_function("regexp", 2, regexp, deterministic=True)
             conn.execute(PRAGMA_FOREIGN_KEYS_ON)
             # ``busy_timeout`` 必须在任何要拿写锁的语句之前设置，否则并发场景
             # 下会直接抛 "database is locked"（没有重试窗口）。
@@ -629,10 +648,16 @@ class Connector:
             # noinspection unresolved-references
             conn.close()
         except Exception as e:
-            self.logger.warning("Close error: %s", e)
+            # 主库与缓存库是两个 Connector、共用同一个 logger 名：不带 ``db``
+            # 的话「哪个库关不掉」根本分不出来。
+            self.logger.warning(
+                "Close error: thread=%s db=%s error=%s: %s",
+                threading.current_thread().name, self.db_path,
+                type(e).__name__, e,
+            )
         else:
-            self.logger.debug("Closed connection for thread %s",
-                              threading.current_thread().name)
+            self.logger.debug("Closed connection for thread %s (db=%s)",
+                              threading.current_thread().name, self.db_path)
 
     # -------------------------------------------------------------- keep-alive
     def keep_alive(self) -> None:

@@ -1,23 +1,18 @@
 #
-""""""
+"""兼容门面：基础设施的登记表**只有一份**，在包的 ``__init__.py`` 里。
 
-from albuswall.core import Container
+这里以前另抄了一张 ``_REG_MAP``（还多一个 ``ipc``）。两张表的实际后果是：往一处
+加基础设施（比如 ``job_service``），真启动的实例读的却是另一处 —— key 变成"没
+登记"，而 ``cli._service`` 只会打一条 warning 就把整个命令域跳过（表现是
+``albuswall job list`` → ``unknown method: 'job'``）。
 
-from .database import register_database
-from .task import register_task_service
-from .trigger import register_trigger_service
-from .reconcile import register_reconciler
-from .ipc import register_ipc
+所以这份文件现在只做转发：表与函数都指向 :mod:`albuswall.infrastructure` 里那
+唯一的实现。``register_ipc`` 不在那张表里 —— IPC 端点的装配归 ``cli.bootstrap``
+（见包的 docstring），要单独取就直接 import 它。
+"""
 
-_REG_MAP = {
-    "database": register_database,
-    "task": register_task_service,
-    "trigger": register_trigger_service,
-    "reconcile": register_reconciler,
-    "ipc": register_ipc,
-}
+from __future__ import annotations
 
+from . import _REG_MAP, registry_infrastructure
 
-def registry_infrastructure(container: Container):
-    for factory in _REG_MAP.values():
-        factory(container)
+__all__ = ["_REG_MAP", "registry_infrastructure"]

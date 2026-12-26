@@ -49,7 +49,7 @@ from .utils.sql_helpers import as_uuid_str, chunked, placeholders
 from .utils.visibility import visible_where
 from .utils.types import UuidKeyed
 
-logger = getLogger(__name__)  # albuswall.database.thumbnail
+logger = getLogger(__name__)  # albuswall.repositories.thumbnail
 
 
 class ThumbnailRepository(BaseRepository):

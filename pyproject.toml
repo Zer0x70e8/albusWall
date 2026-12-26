@@ -59,9 +59,19 @@ ui = [
     "pyside6>=6.11.0", # Default UI (Essentials + Addons: QtWidgets + QtMultimedia).
     "imageio-ffmpeg>=0.5.1", # Bundled ffmpeg binary: one frame per video for thumbnails.
 ]
+# Web 界面（`albuswall.web` + `plugins.builtin_web`）：主进程当后台服务用，FastAPI
+# 包一层 HTTP，uvicorn 就当主循环。装了它才有 `[plugin] main_loop = web` 这个候选；
+# 没装时插件安静失效、主循环回落 headless（和缺 PySide6 的 builtin_ui 同一套处理）。
+# 默认只监听回环地址，接口本身没有认证。
+web = [
+    "fastapi>=0.115.0", # The temporary HTTP surface over the running main process.
+    "uvicorn>=0.30.0", # The ASGI server that plays the "main loop" role.
+]
 all = [
     "pyside6>=6.11.0",
     "imageio-ffmpeg>=0.5.1",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
 ]
 
 # 开发期依赖：`uv sync` 默认装 dev 组，装好就能直接 `uv run pytest`。
@@ -88,7 +98,8 @@ Changelog = "https://github.com/Zer0x70e8/albusWall/commits/main"
 # ---------------------------------------------------------------- packaging --
 # 源码树是 src 布局：wheel 只打包 src/albuswall，包内的非 .py 资源
 # (resources/config、resources/sql、resources/themes、resources/i18n、
-# resources/icons) 由 hatchling 全量收集，无需额外配置。
+# resources/icons，以及 Web 界面的 web/static —— html / css / js / 图标)
+# 由 hatchling 全量收集，无需额外配置。
 [tool.hatch.build.targets.wheel]
 packages = ["src/albuswall"]
 

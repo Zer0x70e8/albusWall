@@ -40,7 +40,7 @@ from albuswall.service.errors import (
 )
 from albuswall.service.tag.errors import (
     TagCycle, TagError, TagHasChildren, TagMoveConflict, TagNameConflict,
-    TagNotFound, TagParentNotFound, TagRestoreConflict,
+    TagNotFound, TagParentNotFound, TagProtected, TagRestoreConflict,
 )
 from albuswall.service.source.errors import (
     SourceCreateFailed, SourceDeleteFailed, SourceDeviceInvalid,
@@ -230,6 +230,12 @@ class TagMoveConflictMapped(_MappedError):
     _fields = ("tag_uuid", "new_parent_uuid")
 
 
+class TagProtectedMapped(_MappedError):
+    """系统标签（hidden / __system__ / duplicate / keep）不许删、不许移动。"""
+
+    code = "tag_protected"
+
+
 class TagRestoreConflictMapped(_MappedError):
     """恢复标签时同层已存在同名标签。"""
     code = "tag_restore_conflict"
@@ -275,6 +281,7 @@ _TABLE: tuple[
     (TagHasChildren, TagHasChildrenMapped),
     (TagMoveConflict, TagMoveConflictMapped),
     (TagRestoreConflict, TagRestoreConflictMapped),
+    (TagProtected, TagProtectedMapped),
     (TagError, TagErrorMapped),
 )
 

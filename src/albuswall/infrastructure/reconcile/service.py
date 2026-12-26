@@ -256,7 +256,10 @@ class Reconciler:
         except BaseException as ex:  # CancelledError 等
             exc = ex
         if exc is not None:
-            self._log.error("reconciler %s task raised: %r", name, exc)
+            # 后台对账是最容易「悄悄不干活」的地方：只打 repr(exc) 等于把唯一
+            # 的现场（栈）丢掉。
+            self._log.error("reconciler %s task raised: %r", name, exc,
+                            exc_info=exc)
 
         with self._lock:
             if self._shutdown:

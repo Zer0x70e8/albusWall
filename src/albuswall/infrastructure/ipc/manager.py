@@ -13,14 +13,13 @@ from albuswall.configue import (
     configclass,
     get_value,
 )
-from albuswall.core import Container, Application
+from albuswall.core import Application, Container
+from albuswall.log import getLogger
 
 from ._client import IpcClient
-from ._service import EndpointService
-from ._probe import probe_instance
 from ._errors import InstanceAlreadyRunning
-
-from albuswall.log import getLogger
+from ._probe import probe_instance
+from ._service import EndpointService
 
 logger = getLogger(__package__)
 
@@ -103,9 +102,14 @@ class IpcManager:
             with c:
                 c.ping()
             logger.info("Woke up existing IPC instance.")
-        except Exception:
-            # 唤醒失败也不影响退出
-            logger.debug("Wake-up existing instance failed.")
+        except Exception as exc:
+            # 唤醒失败也不影响退出，但**不能安静**：用户敲了一条命令、结果什么都没
+            # 发生（新实例退出、老实例没收到），这一句是唯一的线索 —— 所以是
+            # WARNING 且带原因。
+            logger.warning(
+                "wake-up existing instance failed: endpoint=%s error=%s: %s",
+                self.endpoint, type(exc).__name__, exc,
+            )
         raise SystemExit(exit_code)
 
     # ---- 业务挂接 ----
@@ -189,7 +193,10 @@ def register_ipc(container: Container,
         try:
             manager.start()
         except InstanceAlreadyRunning:
-            logger.info("Another instance owns the endpoint; exiting.")
+            logger.info(
+                "Another instance owns the endpoint (%s); exiting.",
+                manager.endpoint,
+            )
             manager.wake_up_or_quit(0)  # 抛 SystemExit
 
     Application.on_init(_setup)

@@ -6,7 +6,7 @@
 
 界面装配（语言、主窗口、presenter、容器键）**不在这里**——那是 boot 层
 (:mod:`albuswall.ui.bootstrap`) 的事，由 ``albuswall.plugins.builtin_ui`` 在
-启动流程里调用一次（对位 ``main.py::_boot`` 的 phase 4）。
+启动流程里调用一次（对位 ``entry/main.py::_boot`` 的 phase 4）。
 
 被动的两条直接后果：
 
@@ -84,8 +84,10 @@ class Application(QApplication, MainLoop):
     * ``quit()``   —— 请求退出；``call_soon`` 线程安全地把回调排回 GUI 线程。
 
     窗口、语言、presenter 全由 boot 层装配（见 :mod:`albuswall.ui.bootstrap`），
-    所以本类可以单独用于「只想跑一个 Qt 事件循环」的宿主，也方便被
-    ``set_slot("main_loop", ...)`` 整个替换掉。
+    所以本类可以单独用于「只想跑一个 Qt 事件循环」的宿主：主循环那个容器键是
+    选项注册表的一项（``[plugin] main_loop`` 选谁），
+    ``albuswall.plugins.builtin_ui`` 把本类作为一个选项登记进去，
+    ``set_slot("main_loop", ...)`` 仍然可以整个替换掉它。
     """
 
     def __init__(self, argv: Sequence[str] | None = None) -> None:

@@ -7,7 +7,10 @@
       逻辑名 / 尾缀"三样，复合尾缀（``.tar.gz``）两种写法都能匹配；
     * 条件组之间 AND、组内 OR；父目录按**任一祖先**匹配（``"walls"`` 覆盖
       子目录）；``set`` 里认不出的列名在解析期就丢掉；
-    * 多条规则的 ``set`` 后者覆盖前者，``albums`` / ``tags`` 累加去重。
+    * 多条规则的 ``set`` 后者覆盖前者，``albums`` / ``tags`` 累加去重；
+    * ``set_from`` 的字段值**从路径取**（``{"taken_at": "parent_date"}`` =
+      文件夹日期当资产日期）：token / 列名在解析期校验，取不到的列不写，
+      同一条规则里 ``set`` 的字面量胜过 ``set_from`` 的派生值。
 
 **二、"启动时加载一次" 与 入库后动作**
     * ``ImportRuleSnapshot`` 无论被问多少次，loader 只被调 **1** 次；
@@ -268,6 +271,148 @@ def test_broken_rule_items_are_skipped_not_fatal():
 
     assert len(rules.rules) == 1
     assert rules.match(_address("walls/a.png")).tags == ("kept",)
+
+
+# --------------------------------------------------------------------------- #
+# 二·五、``set_from``：字段值从路径取（"按文件夹日期归档"）
+# --------------------------------------------------------------------------- #
+def _one(rule: dict) -> ImportRuleSet:
+    return ImportRuleSet.from_json([rule])
+
+
+def test_set_from_takes_the_taken_at_from_the_day_directory():
+    """``{"set_from": {"taken_at": "parent_date"}}`` —— 这就是"文件夹日期当资产日期"。"""
+    rules = _one({"set_from": {"taken_at": "parent_date"}})
+
+    outcome = rules.match(_address("2024-02-04/IMG_0001.JPG"))
+
+    assert outcome.fields == {"taken_at": "2024-02-04T00:00:00"}
+
+
+@pytest.mark.parametrize(("file_path", "expected"), [
+    # 最深的一段日期目录胜出（与自动兜底同一口径）
+    ("2019-01-01/2022-07-18/a.jpg", "2022-07-18T00:00:00"),
+    ("2024-02-04/iphone24.2.4/a.png", "2024-02-04T00:00:00"),
+    ("2024_2_4/a.jpg", "2024-02-04T00:00:00"),
+    ("2024.2.4/a.jpg", "2024-02-04T00:00:00"),
+])
+def test_set_from_uses_the_same_day_rules_as_the_fallback(file_path, expected):
+    rules = _one({"set_from": {"taken_at": "parent_date"}})
+
+    assert rules.match(_address(file_path)).fields["taken_at"] == expected
+
+
+@pytest.mark.parametrize("file_path", [
+    "plain/a.jpg",            # 没有日期目录
+    "a.jpg",                  # 源根下的文件，连目录段都没有
+    "2024-13-45/a.jpg",       # 不是真实日期
+    "1860-01-01/a.jpg",       # 年份超界
+    "2024-02/a.jpg",          # 只有年月：不猜日
+])
+def test_set_from_leaves_the_column_alone_without_a_day_directory(file_path):
+    """取不到日期 → **这一列不写**（不是写空串 / 写 None，那会清掉 Exif 时间）。"""
+    rules = _one({"set_from": {"taken_at": "parent_date"}})
+
+    assert rules.match(_address(file_path)).fields == {}
+
+
+def test_set_from_overrides_the_time_the_file_itself_reports():
+    """规则是**显式覆盖**：文件自带时间也照样改（自动兜底只在没有时间时才用）。"""
+    rules = _one({"set_from": {"taken_at": "parent_date"}})
+
+    resolved = rules.match(_address("2024-02-04/IMG_0001.JPG")).fields
+
+    assert resolved["taken_at"] == "2024-02-04T00:00:00"
+
+
+def test_set_from_resolves_other_fields_from_the_path_too():
+    rules = _one({"set_from": {
+        "city": "parent_name",
+        "exif_json": "suffix",
+        "original_name": "stem",
+    }})
+
+    outcome = rules.match(_address("Kyoto/2024-02-04/a.tar.gz"))
+
+    assert outcome.fields == {
+        "city": "2024-02-04",
+        "exif_json": ".gz",
+        "original_name": "a.tar",
+    }
+
+
+def test_set_from_writes_an_empty_parent_name_at_the_source_root():
+    """源根没有父目录名 → ``parent_name`` 是空串（这是真实值，照写）。"""
+    rules = _one({"set_from": {"city": "parent_name"}})
+
+    assert rules.match(_address("a.png")).fields == {"city": ""}
+
+
+def test_a_literal_set_wins_over_set_from_in_the_same_rule():
+    rules = _one({
+        "set_from": {"taken_at": "parent_date"},
+        "set": {"taken_at": "1999-01-01T00:00:00"},
+    })
+
+    assert rules.match(_address("2024-02-04/a.jpg")).fields == {
+        "taken_at": "1999-01-01T00:00:00",
+    }
+
+
+def test_set_from_obeys_match_like_any_other_action():
+    rules = _one({
+        "match": {"parent_dirs": ["2024-02-04"], "suffixes": [".jpg"]},
+        "set_from": {"taken_at": "parent_date"},
+    })
+
+    assert rules.match(_address("2024-02-04/a.jpg")).fields
+    assert rules.match(_address("2023-01-01/a.jpg")).fields == {}
+    assert rules.match(_address("2024-02-04/a.png")).fields == {}
+
+
+def test_an_unknown_set_from_token_is_dropped_at_parse_time():
+    """拼错的 token 不能溜进资产字段（那会把 taken_at 写成 ``parent_dte``）。"""
+    rules = _one({"set_from": {"taken_at": "parent_dte", "city": "parent_name"}})
+
+    assert rules.rules[0].field_sources == {"city": "parent_name"}
+    assert rules.match(_address("Kyoto/2024-02-04/a.jpg")).fields == {
+        "city": "2024-02-04",
+    }
+
+
+def test_an_unknown_set_from_column_is_dropped_at_parse_time():
+    rules = _one({"set_from": {"no_such_column": "parent_date",
+                               "city": "parent_name"}})
+
+    assert rules.rules[0].field_sources == {"city": "parent_name"}
+
+
+@pytest.mark.parametrize("raw", [42, "parent_date", ["parent_date"], None, {}])
+def test_a_broken_set_from_block_degrades_to_no_field_sources(raw):
+    rules = _one({"set_from": raw, "tags": ["kept"]})
+
+    assert rules.rules[0].field_sources == {}
+    assert rules.match(_address("2024-02-04/a.jpg")).tags == ("kept",)
+
+
+def test_set_from_is_described_with_its_token_not_its_value():
+    rules = _one({"set_from": {"taken_at": "parent_date"}})
+
+    assert rules.rules[0].describe_actions() == "set_from taken_at=parent_date"
+
+
+def test_rule_mutator_writes_the_path_date_onto_the_draft():
+    mutator = RuleBasedMutator(ImportRuleSnapshot(
+        lambda: {3: [{"set_from": {"taken_at": "parent_date"}}]}
+    ))
+    asset = _asset(file_path="2024-02-04/shot.png",
+                   original_name="shot.png", taken_at=None)
+    context = _context()
+
+    result = apply_asset_mutators((mutator,), asset, context)
+
+    assert result.taken_at == "2024-02-04T00:00:00"
+    assert context.plan.is_empty()
 
 
 # --------------------------------------------------------------------------- #
@@ -732,6 +877,7 @@ def test_source_changed_reloads_the_rules_snapshot():
     class _SourceService:
         def __init__(self) -> None:
             self.source_changed = Signal(name="source_changed")
+            self.source_created = Signal(name="source_created")
 
     class _ImportService:
         def __init__(self) -> None:
@@ -756,6 +902,46 @@ def test_source_changed_reloads_the_rules_snapshot():
     assert imports.reloads == 0
     sources.source_changed.emit(sources, source_id=3)
     assert imports.reloads == 1
+
+
+def test_source_created_also_reloads_the_rules_snapshot():
+    """新建源就要重载 —— 它在同一轮 ``emit`` 里就会排扫描任务。
+
+    不接这条的后果（真机踩过）：带规则的新源一建好就开始导入，快照里却还没有
+    这个源的规则，第一批 90 条资产的 ``taken_at`` 全成了 Exif 时间。
+    """
+    from albuswall.service import _wire_source_rules_reload
+    from albuswall.utils.signals import Signal
+
+    class _SourceService:
+        def __init__(self) -> None:
+            self.source_changed = Signal(name="source_changed")
+            self.source_created = Signal(name="source_created")
+
+    class _ImportService:
+        def __init__(self) -> None:
+            self.reloads = 0
+
+        def reload_import_rules(self) -> None:
+            self.reloads += 1
+
+    class _Container:
+        def __init__(self, services) -> None:
+            self._services = services
+
+        def get(self, key: str, default=None):
+            return self._services.get(key, default)
+
+    sources, imports = _SourceService(), _ImportService()
+    _wire_source_rules_reload(_Container({
+        "source_service": sources,
+        "import_service": imports,
+    }))
+
+    sources.source_created.emit(sources, source_id=4)
+    sources.source_changed.emit(sources, source_id=4)
+
+    assert imports.reloads == 2
 
 
 # --------------------------------------------------------------------------- #

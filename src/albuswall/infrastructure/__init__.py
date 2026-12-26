@@ -26,6 +26,7 @@ from albuswall.log import getLogger
 from .database import register_database
 from .ipc import register_ipc
 from .reconcile import register_reconciler
+from .job import JobService, JobSnapshot, JobState, register_job_service
 from .task import register_task_service
 from .trigger import register_trigger_service
 
@@ -33,6 +34,10 @@ __all__ = [
     "register_database",
     "register_ipc",
     "register_reconciler",
+    "JobService",
+    "JobSnapshot",
+    "JobState",
+    "register_job_service",
     "register_task_service",
     "register_trigger_service",
     "registry_infrastructure",
@@ -40,12 +45,19 @@ __all__ = [
 
 _logger = getLogger(__name__)
 
-#: 登记顺序 = 依赖顺序：``db`` → ``task_service`` → ``trigger_facade`` →
-#: ``reconciler``（对账器要 ``task_service``）。``register_*`` 自己只往容器里写
-#: 工厂（懒构造）并挂生命周期钩子，所以顺序只在「谁读谁的 key」上有意义。
+#: 登记顺序 = 依赖顺序：``db`` → ``task_service`` → ``job_service`` →
+#: ``trigger_facade`` → ``reconciler``（对账器要 ``task_service``）。
+#: ``register_*`` 自己只往容器里写工厂（懒构造）并挂生命周期钩子，所以顺序只在
+#: 「谁读谁的 key」上有意义。``job_service`` 的作业体投给 ``task_service``，所以
+#: 排在它后面（工厂是惰性的，真正取用时两者都已登记）。
+#:
+#: 注意：``infrastructure/bootstrap.py`` 里有**同一张表的第二份**（那条路是给
+#: 直接调 ``registry_infrastructure`` 的旧装配 / 测试用的）——加新基础设施时两处
+#: 都要加，否则真启动的实例上那个 key 就是"没登记"。
 _REG_MAP = {
     "database": register_database,
     "task": register_task_service,
+    "job": register_job_service,
     "trigger": register_trigger_service,
     "reconcile": register_reconciler,
 }
@@ -54,7 +66,7 @@ _REG_MAP = {
 def registry_infrastructure(container: Container) -> None:
     """把业务基础设施装进容器（不含 IPC 端点）。
 
-    ``main._boot`` 在服务层之前调用：服务层的仓库要 ``db``、导入/缩略图 worker
+    ``entry.main._boot`` 在服务层之前调用：服务层的仓库要 ``db``、导入/缩略图 worker
     要 ``task_service``、源触发器要 ``trigger_facade``、源回收站要
     ``reconciler``。全部是**懒构造**的工厂：登记本身不建连接、不起线程。
     """

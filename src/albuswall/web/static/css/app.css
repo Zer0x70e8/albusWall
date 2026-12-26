@@ -1,0 +1,613 @@
+/* ============================================================================
+ *  AlbusWall Web UI · 主窗口  (app.css)
+ * ============================================================================
+ *  对应 Qt 的 QSS §2（MAIN WINDOW），但版式改成了**浮动顶栏 / 浮动底栏**：
+ *
+ *    §1 窗口骨架（.app / 浮动顶栏 .home-bar / 内容层 / 子页栈）
+ *    §2 主页顶栏：横布局（竖排标题块 → 相册按钮 → 弹簧 → 搜索 / 更多）
+ *    §3 浮动搜索栏（L · 48px + 弹出建议列表）
+ *    §4 内容层（等大方格网格）+ 格子
+ *    §5 子页：整窗的压暗玻璃框 + 关闭横条 + 返回按钮
+ *
+ *  浮动的意思是：顶栏 / 底栏用绝对定位压在内容之上，**不是**把内容挤走。所以
+ *  内容的滚动区要自己留出通道（padding-top 让开顶栏、padding-bottom 让开底栏，
+ *  值由 JS 量出来写进 CSS 变量）—— 滚到两端时内容不被遮，滚到中间时从浮条下面
+ *  穿过去。这比「时刻不遮挡」省地方，也正是手机相册那种手感。
+ * ============================================================================ */
+
+/* ============================================================================
+ *  §1  窗口骨架
+ * ============================================================================ */
+.app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    position: relative;
+}
+
+/* ---- 主页顶栏（浮动）：绝对定位在 .app 顶上，内容在它下面滚 ------------- */
+.home-bar {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 18px 14px;
+    /* 磨砂 + 一道向下淡出的暗玻璃：内容从下面穿过去时还读得清标题 */
+    background: linear-gradient(
+        180deg,
+        rgba(18, 20, 25, 0.92) 0%,
+        rgba(18, 20, 25, 0.72) 62%,
+        rgba(18, 20, 25, 0.0) 100%
+    );
+    backdrop-filter: blur(18px) saturate(140%);
+}
+
+/* ---- 标题块：竖布局（相册图标 / 相册名 / 副标题 = 计数）------------------- */
+/*  「左对齐一个 div，div 内竖布局图标与标题」—— 图标在标题上面。 */
+.home-title {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    min-width: 0;
+    flex: 0 1 auto;
+}
+.home-title-icon {
+    width: 40px;
+    height: 40px;
+    flex: 0 0 auto;
+    margin-bottom: 4px;
+    border-radius: 12px;
+    object-fit: cover;
+    background: rgba(96, 96, 96, 0.35);
+    border: 1px solid var(--line-dim);
+}
+.home-title-text {
+    margin: 0;
+    max-width: 46vw;
+    font-size: 1.05em;
+    line-height: 1.2;
+    font-weight: 700;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.home-title-sub {
+    margin: 0;
+    max-width: 46vw;
+    font-size: 0.74em;
+    line-height: 1.3;
+    color: rgba(200, 200, 200, 0.80);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.home-title-sub:empty { display: none; }
+
+/* ---- 开机横幅：外壳起来了、界面还没起来时的那一句话 ---------------------- */
+/*  它压在顶栏下面居中，不和任何控件抢地方；就绪后自己隐藏（app.js 清掉）。 */
+.boot-banner {
+    position: absolute;
+    top: calc(var(--home-bar-h, 96px) + 8px);
+    left: 50%;
+    z-index: 40;
+    max-width: min(560px, 88vw);
+    padding: 10px 16px;
+    transform: translateX(-50%);
+    border: 1px solid var(--warn);
+    border-radius: 12px;
+    background: rgba(28, 28, 28, 0.94);
+    color: var(--warn);
+    font-size: 0.88em;
+    line-height: 1.5;
+    text-align: center;
+    box-shadow: var(--shadow-pop);
+    backdrop-filter: var(--blur);
+}
+.boot-banner[hidden] { display: none; }
+
+/* ---- 断线提示条（连接断了 / 超时了）：说清楚 + 一颗重试 ------------------ */
+.net-banner {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border-color: var(--danger-line);
+    color: rgba(255, 205, 205, 0.96);
+    text-align: left;
+}
+.net-banner[hidden] { display: none; }
+.net-banner .btn {
+    flex: 0 0 auto;
+    height: 26px;
+    padding: 0 14px;
+    border-radius: 13px;
+    font-size: 0.9em;
+}
+
+/* ---- 右侧按钮组：浮动搜索栏以它为定位基准（展开时盖住那两个按钮）------- */
+.home-bar-actions {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+}
+
+/* ---- 「更多」菜单：挂在按钮组右下角 --------------------------------------- */
+.popup-menu {
+    position: fixed;
+    z-index: 55;
+    min-width: 180px;
+}
+
+/* ============================================================================
+ *  §3  浮动搜索栏
+ * ============================================================================
+ *  与 Qt 的 FloatingSearchBar 同形态：展开时盖住顶栏右侧那两个按钮（位置 /
+ *  尺寸一样），右缘对齐按钮组。
+ * ============================================================================ */
+.floating-search {
+    position: absolute;
+    top: 0;
+    right: 0;
+    z-index: 5;
+    display: flex;
+    align-items: stretch;         /* 里面的控件撑满整条的高度（别再缩一圈） */
+    width: min(520px, 92vw);
+    height: var(--pill-l);
+    padding: 0 2px 0 0;
+    border: 1px solid var(--line);
+    border-radius: 24px;
+    background: linear-gradient(
+        180deg,
+        rgba(128, 128, 128, 0.80) 0%,
+        rgba(192, 192, 192, 0.50) 80%,
+        rgba(255, 255, 255, 0.10) 100%
+    );
+    backdrop-filter: var(--blur);
+    box-shadow: var(--shadow-pop);
+}
+.floating-search[hidden] { display: none; }
+.floating-search:hover { border-color: var(--line-strong); }
+
+input.search-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    /* 高度交给 flex（``align-items: stretch``）—— 写死 40px 会在 48px 的
+       pill 里留一圈空隙，看起来"没展开"。上下留 3px 让输入的文字不贴边。 */
+    height: auto;
+    min-height: 0;
+    padding: 3px 12px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 1em;
+}
+input.search-input:focus,
+input.search-input:hover {
+    border: none;
+    background: transparent;
+    color: var(--text-strong);
+    box-shadow: none;
+}
+
+.search-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    /* 高度跟着 pill 走（-2px 让圆角不被边框切平） */
+    height: calc(var(--pill-l) - 2px);
+    flex: 0 0 auto;
+    padding: 0;
+    border: none;
+    border-radius: 20px;
+    background: transparent;
+    color: rgba(240, 240, 240, 0.85);
+    font-size: 15px;
+    cursor: pointer;
+}
+/* 模式按钮：命令模式（编辑规则）时点亮，一眼看出现在在改什么 */
+.search-btn.mode { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; }
+.search-btn.mode.command { background: var(--accent-55); color: var(--text-strong); }
+
+/* 「只看无标签」开关：开的时候点亮（与模式按钮同一个高亮语言）。
+ * 字很窄，宽度收一点，别在窄屏上把输入框挤没。 */
+.search-btn.untagged { width: 32px; font-size: 14px; }
+.search-btn.untagged.on { background: var(--accent-55); color: var(--text-strong); }
+
+/* 「按分组」开关：点亮 = 组摊成连续块（groups:expand）。它与右边那四档排序
+ * 正交 —— 折叠不改方向，所以它挨着排序放，但不属于排序。 */
+.search-btn.groups { width: 32px; font-size: 14px; }
+.search-btn.groups.on { background: var(--accent-55); color: var(--text-strong); }
+
+/* 排序选择：跟搜索框同一条 pill，窄屏下不许把输入框挤爆 */
+.search-order {
+    flex: 0 0 auto;
+    max-width: 30%;
+    min-width: 0;
+    height: calc(var(--pill-l) - 12px);
+    margin-right: 2px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.28);
+    color: var(--text);
+    font-size: 0.82em;
+    cursor: pointer;
+}
+.search-order:hover { border-color: var(--line-strong); color: var(--text-strong); }
+
+/* 多字段对话框（新建相册：标题 + 描述） */
+.dialog-fields { display: flex; flex-direction: column; gap: 8px; }
+.dialog-hint {
+    margin: 2px 0 0;
+    color: var(--warn);
+    font-size: 0.86em;
+}
+.dialog-hint[hidden] { display: none; }
+.dialog-fields[hidden] { display: none; }
+.dialog-fields .input { width: 100%; }
+.search-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--text-strong); }
+.search-btn:active { background: rgba(255, 255, 255, 0.22); }
+.search-btn.close:hover { background: rgba(255, 96, 96, 0.35); }
+.search-btn.close:active { background: rgba(220, 68, 60, 0.55); }
+
+/* ---- 搜索建议列表（QSS §1.11：弹出列表）----------------------------------- */
+.search-suggestions {
+    position: absolute;
+    top: calc(var(--pill-l) + 6px);
+    left: 0;
+    right: 0;
+    z-index: 6;
+    max-height: 320px;
+    overflow-y: auto;
+    border-radius: 12px;
+    padding: 6px;
+}
+.search-suggestions[hidden] { display: none; }
+.search-suggestion {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+}
+.search-suggestion:hover,
+.search-suggestion.cursor { background: var(--accent-55); color: var(--text-strong); }
+.search-suggestion .count { color: var(--text-note); font-size: 0.86em; }
+.search-suggestion:hover .count { color: rgba(255, 255, 255, 0.8); }
+
+/* ============================================================================
+ *  §4  内容层（等大方格网格）
+ * ============================================================================
+ *  padding-top 就是「让开浮动顶栏」的那条通道：--home-bar-h 由 views/titlebar.js
+ *  量出（换字体 / 换语言 / 窄屏标题折行都会变），滚到顶时第一行完整露出，滚下去
+ *  就从顶栏下面穿过去。
+ * ============================================================================ */
+.content {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: calc(var(--home-bar-h, 96px) + 10px) 18px 40px;
+}
+/* 画布：高度由 views/content.js 按「整本相册的行数」写进来 —— 滚动条因此代表
+ * 整个相册（两万张也拖得到中间），而不是「已经加载了多少张」。 */
+.grid-canvas {
+    position: relative;
+    min-height: 0;
+}
+/* 网格自己绝对定位在画布上，`top` = 第一条可见行（虚拟窗口的偏移）；列数由 JS
+ * 按缩放写进 `grid-template-columns: repeat(N, <像素>)` —— 格子边长取整，行高
+ * 才和「边长 + gap」对得上（几千行也不漂）。 */
+.grid {
+    position: absolute;
+    left: 0;
+    right: 0;
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    justify-content: center;
+}
+.content-empty {
+    margin: 12vh auto 0;
+    max-width: 420px;
+    text-align: center;
+    color: var(--text-note);
+    font-size: 1em;
+    line-height: 1.7;
+}
+.content-empty[hidden] { display: none; }
+
+/* ---- 格子（QSS §2.8 + AssetThumbDelegate）--------------------------------- */
+.tile {
+    position: relative;
+    aspect-ratio: 1;
+    border-radius: 10px;
+    overflow: hidden;
+    background: rgba(32, 32, 32, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    cursor: pointer;
+    transition: transform 0.12s ease, border-color 0.12s ease, background-color 0.12s ease;
+}
+.tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+.tile:hover {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.14);
+}
+/* 这一格的数据还没回来（那一页在路上）：先占个位，网格不会跳一下 */
+.tile.loading { background: rgba(48, 48, 52, 0.55); animation: tile-wait 1.2s ease-in-out infinite; }
+@keyframes tile-wait {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 0.85; }
+}
+/* 光标格：贴着封面的圆角蓝色描边（QSS 里由 delegate 自绘，这里用 outline 同形） */
+.tile.cursor { outline: 2px solid var(--accent-85); outline-offset: -2px; }
+.tile.cursor:hover { outline: 2px solid rgba(64, 156, 255, 0.95); }
+
+.tile .fav-badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    display: none;
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.6));
+    pointer-events: none;
+}
+.tile.favorite .fav-badge { display: block; }
+
+.tile .tile-meta {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 16px 8px 6px;
+    background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.65));
+    color: rgba(240, 240, 240, 0.92);
+    font-size: 0.76em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+}
+.tile:hover .tile-meta { opacity: 1; }
+
+/* ============================================================================
+ *  §5  子页：整窗的压暗玻璃框 + 关闭横条 + 返回按钮
+ * ============================================================================
+ *  子页**盖住整窗**（含主页顶栏）：每一页自己带浮动顶栏 / 底栏，不再需要让开
+ *  主页那条顶栏 —— 于是「返回」是子页自己的事（后退按钮 / Esc）。
+ * ============================================================================ */
+.overlay-stack {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+}
+.overlay-stack[hidden] { display: none; }
+
+.overlay-page {
+    position: absolute;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    background: var(--overlay-bg);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 16px;
+    backdrop-filter: blur(30px);
+    overflow: hidden;
+}
+.overlay-page.active { display: flex; }
+
+/* ---- 关闭横条：整宽贴边、36px、胶囊；hover 泛红表示「收起这一页」--------- */
+/*  尚未重构的三个子页（标签 / 导入源 / 设置）仍用它。 */
+.close-strip {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: var(--close-h);
+    flex: 0 0 auto;
+    padding: 0 20px;
+    border: 2px solid rgba(130, 130, 130, 0.75);
+    border-radius: 18px;
+    background: var(--glass-55);
+    color: rgba(224, 224, 224, 0.95);
+    font-size: 0.86em;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.close-strip:hover {
+    background: var(--danger-72);
+    border-color: var(--danger-line);
+    color: var(--text-strong);
+}
+.close-strip:active {
+    background: var(--danger-92);
+    border-color: rgba(180, 48, 48, 0.95);
+}
+
+/* ---- 返回按钮（子页关闭按钮的浮动形态）：L 号玻璃圆，压在内容之上 --------
+ *  相册页 / 详情页的「回到主页」用它，所以它同时带着 .close-strip（同一条关
+ *  闭语义、同一条接线：`.close-strip[data-close]`）—— 这里只把整宽横条改回
+ *  一颗圆钮，并把 hover 的中性色接回来（回首页不是危险动作）。
+ * -------------------------------------------------------------------------- */
+.close-strip.back-btn {
+    width: var(--pill-l);
+    height: var(--pill-l);
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 24px;
+    background: var(--glass-55);
+    color: var(--text);
+    font-size: 1.1em;
+    backdrop-filter: var(--blur);
+}
+.close-strip.back-btn:hover {
+    background: var(--glass-hover);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.close-strip.back-btn:active {
+    background: var(--glass-pressed);
+    border-color: var(--line-dim);
+}
+
+/* ---- 内容区（四页共用 9px 边距 + 6px 间距，QSS OverlayPage）-------------- */
+.page-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 9px;
+    gap: 6px;
+}
+.page-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+/* ============================================================================
+ *  §6  对外连接（登录页 / 配对面板）
+ * ============================================================================
+ *  登录页只有**外部设备**（非回环地址）会看到：本机默认免令牌。形状沿用同一套
+ *  设计语言 —— 磨砂浮岛卡片 + 胶囊输入框 + 主操作渐变胶囊按钮。
+ *  配对面板由已登录的一端打开（「更多 → Connect a device…」），列出这台机器上
+ *  可用的几条入口 URL（远程的都带 ?token=）。
+ * ============================================================================ */
+
+.login-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(8, 8, 8, 0.62);
+    backdrop-filter: blur(10px);
+}
+.login-backdrop[hidden] { display: none; }
+
+.login-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    width: min(440px, 92vw);
+    padding: 24px 22px 20px;
+    border-radius: 16px;
+}
+.login-logo {
+    width: 56px;
+    height: 56px;
+    align-self: center;
+    border-radius: 16px;
+}
+.login-title {
+    margin: 0;
+    text-align: center;
+    font-size: 1.2em;
+    font-weight: 700;
+    color: var(--text-strong);
+}
+.login-hint {
+    margin: 0;
+    color: var(--text-2);
+    font-size: 0.86em;
+    line-height: 1.6;
+}
+.login-client {
+    color: rgba(255, 205, 120, 0.95);
+    font-family: var(--mono);
+    font-size: 0.78em;
+}
+.login-client[hidden] { display: none; }
+.login-token {
+    width: 100%;
+    font-family: var(--mono);
+    letter-spacing: 0.02em;
+}
+.login-submit { align-self: stretch; }
+.login-error {
+    margin: 0;
+    color: rgba(255, 180, 180, 0.95);
+    font-size: 0.84em;
+}
+.login-error[hidden] { display: none; }
+
+/* ---- 配对面板 -------------------------------------------------------------- */
+.connect-card {
+    width: min(560px, 92vw);
+    gap: 12px;
+}
+.connect-hint {
+    margin: 0;
+    color: var(--text-2);
+    font-size: 0.86em;
+    line-height: 1.6;
+}
+.connect-hint.warn { color: var(--warn); }
+.connect-urls {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 46vh;
+    overflow-y: auto;
+}
+.connect-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    border: 1px solid var(--line-dim);
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.22);
+}
+.connect-label {
+    flex: 0 0 auto;
+    min-width: 92px;
+    color: var(--text-2);
+    font-size: 0.8em;
+}
+.connect-url {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.82em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: all;
+}
+.connect-row .btn {
+    flex: 0 0 auto;
+    height: 26px;
+    padding: 0 12px;
+    border-radius: 13px;
+    font-size: 0.86em;
+}

@@ -121,7 +121,7 @@ class TagMatch:
 class TagAlias:
     """读模型：如实映射 ``tag_aliases`` 行（路径解析用的"软链接"）。
 
-    语义（见 ``media_library_schema.sql`` 第 7 节）：
+    语义（见 ``media_library_schema.sql`` 第 9 节）：
 
     * 别名有自己的路径段名（如 ``游戏A.link``），**只**用于路径解析；
     * 解析路径命中别名时，跳到 ``target_uuid`` 指向的规范标签；
@@ -137,6 +137,9 @@ class TagAlias:
     target_uuid: UUID
     created_at: str
     modified_at: str
+    #: 展示名（schema v2）：参与的搜索口径与 ``tags.display_name`` 相同 —— 名称
+    #: 模式匹配它，为空时回退到 ``name``。
+    display_name: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: Row) -> "TagAlias":
@@ -152,4 +155,7 @@ class TagAlias:
             target_uuid=to_uuid(row["target_uuid"]),
             created_at=row["created_at"],
             modified_at=row["modified_at"],
+            display_name=(
+                row["display_name"] if "display_name" in row.keys() else None
+            ),
         )

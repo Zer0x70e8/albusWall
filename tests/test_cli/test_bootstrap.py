@@ -44,6 +44,8 @@ from albuswall.configue.bootstrap import (
     setup_config,
 )
 from albuswall.core import Container, hooks_map
+from albuswall.core.application import CoreApplication
+from albuswall.core.plugins import PluginContext
 from albuswall.infrastructure.ipc import (
     IPC_SECTION,
     PROTOCOL_VERSION,
@@ -68,6 +70,11 @@ def clean_app_hooks() -> Iterator[None]:
     yield
     for name, hooks in saved.items():
         hooks_map[name][:] = hooks
+
+
+def _context(app: CoreApplication) -> PluginContext:
+    """给 ``plugins.cli`` 工厂一个上下文（它只用到 ``ctx.container`` / ``ctx.on``）。"""
+    return PluginContext(name="cli", container=app.container, app=app)
 
 
 def run_our_hooks(name: str, marks: dict[str, int], *args) -> None:
@@ -222,7 +229,7 @@ def test_unknown_method_keeps_the_endpoint_alive(running: IpcManager):
 # 读的是主配置文件里的两个声明项（``CliConf`` / ``IpcConf``）。本仓库的
 # ``tests/conftest.py`` 会在每个用例前后清空 ``DefaultNamespace``，而声明只在
 # import 时执行一次，所以用例里要先把声明**在用例内部**重做一遍，再走
-# ``registry_config`` + ``setup_config`` 读文件——顺序与 ``main._boot`` 一致
+# ``registry_config`` + ``setup_config`` 读文件——顺序与 ``entry.main._boot`` 一致
 # （声明先于加载）。
 # ---------------------------------------------------------------------------
 
@@ -329,7 +336,65 @@ def test_the_two_switches_can_be_overridden_explicitly(tmp_path, caplog):
 
 
 # ---------------------------------------------------------------------------
-# 插件装载：命令面由 ``plugins.cli`` 装，不在 ``main._boot`` 里
+# 包装 / 实现：configue 读出来的开关交给 _registry_cli 装
+# ---------------------------------------------------------------------------
+
+def test_the_implementation_takes_resolved_switches_and_reads_no_config(tmp_path):
+    """``_registry_cli`` 收的是**布尔定论**：没有门面也能跑，两个开关它照办。
+
+    装饰面（``registry_cli``）负责「问配置」，实现只负责「照着装」—— 于是
+    「``ipc`` 为假 → 什么都不登记」这条规则不依赖任何配置状态，喂两个布尔就能验。
+    """
+    from albuswall.cli.bootstrap import _registry_cli
+
+    marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
+    container = Container()
+    endpoint = str(tmp_path / "ipc.sock")
+
+    refused = _registry_cli(
+        container, namespace=DefaultNamespace,
+        endpoint=endpoint, authkey=AUTHKEY, enabled=True, ipc=False,
+    )
+    assert refused is None
+    assert container.get(CLI_MANAGER_KEY) is None
+    assert container.get(CLI_SERVICE_KEY) is None
+    assert all(len(hooks_map[name]) == marks[name] for name in _HOOK_NAMES)
+
+    # 同一个容器再来一次，这次 IPC 开、命令面关：端点登记、服务不登记
+    no_surface = _registry_cli(
+        container, namespace=DefaultNamespace,
+        endpoint=endpoint, authkey=AUTHKEY, enabled=False, ipc=True,
+    )
+    assert no_surface is None
+    assert container.require(CLI_MANAGER_KEY) is not None
+    assert container.get(CLI_SERVICE_KEY) is None
+
+
+def test_the_wrapper_hands_the_configured_switches_to_the_implementation(
+    tmp_path, monkeypatch,
+):
+    """``registry_cli`` 只做一件事：把配置读成布尔再交出去。"""
+    import albuswall.cli.bootstrap as bootstrap
+
+    seen = {}
+
+    def spy(container, **kwargs):
+        seen.update(kwargs)
+        return None
+
+    monkeypatch.setattr(bootstrap, "_registry_cli", spy)
+    container = Container()
+
+    bootstrap.registry_cli(container, endpoint=str(tmp_path / "ipc.sock"))
+
+    # 没有门面 → 默认库 → 两个开关都按启用（True = 布尔，不是配置对象）
+    assert seen["ipc"] is True
+    assert seen["enabled"] is True
+    assert seen["namespace"] is DefaultNamespace
+
+
+# ---------------------------------------------------------------------------
+# 插件装载：命令面由 ``plugins.cli`` 装，不在 ``entry.main._boot`` 里
 # ---------------------------------------------------------------------------
 
 class _FakeSurface:
@@ -363,9 +428,11 @@ def test_plugin_registers_the_loop_mount(monkeypatch):
         lambda c: mounted.append(c) or True,
     )
 
-    container = Container()
+    app = CoreApplication()
+    container = app.container
     marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
-    lifecycle = cli_plugin(container)          # setup 期（phase 2）
+    # 工厂收的是 PluginContext（与 ``BasePlugin.setup(ctx)`` 同一个对象）
+    lifecycle = cli_plugin(_context(app))      # setup 期（phase 2）
     assert lifecycle is not None
     start, stop = lifecycle
     # 装配期不登记 loop：那时还排在 main_loop_service.start() 之前
@@ -390,12 +457,12 @@ def test_plugin_stays_out_when_the_surface_is_disabled(monkeypatch):
     monkeypatch.setattr(bootstrap, "registry_cli", lambda c: None)
 
     marks = {name: len(hooks_map[name]) for name in _HOOK_NAMES}
-    assert cli_plugin(Container()) is None
+    assert cli_plugin(_context(CoreApplication())) is None
     assert all(len(hooks_map[name]) == marks[name] for name in _HOOK_NAMES)
 
 
 def test_main_boot_does_not_assemble_the_cli():
-    """``main._boot`` 不装配命令面——装载点是插件。
+    """``entry.main._boot`` 不装配命令面——装载点是插件。
 
     唯一允许的 cli 引用是 ``[cli]`` 段的**声明**（``cli/conf.py``）：配置器
     只填充已声明的行，声明必须早于 ``setup_config``，而插件要到 phase 2 才
@@ -404,7 +471,8 @@ def test_main_boot_does_not_assemble_the_cli():
     from pathlib import Path
 
     source = (
-        Path(__file__).resolve().parents[2] / "src" / "albuswall" / "main.py"
+        Path(__file__).resolve().parents[2]
+        / "src" / "albuswall" / "entry" / "main.py"
     ).read_text()
     # 文档里可以提名字，但不得出现在代码里（去掉注释与字符串后再判）
     code = "\n".join(

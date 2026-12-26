@@ -308,7 +308,8 @@ class ThumbnailService(Described):
         * 已在途（``_inflight`` 去重键命中）→ 跳过；
         * **所属源现在离线**（``visibility`` 未放行 ``SOURCE_OFFLINE``）→ 跳过
           （离线资产渲染必然失败，排了只是徒劳）；
-        * DB 里该资产的全部 spec 路径已齐 → 跳过（不需要再生成）；
+        * 全部 spec 的缩略图**都在盘上**（DB 有路径且文件确实存在）→ 跳过；
+          只查 DB 不够：清过缓存之后路径列还在，跳过了就再也不会重建；
         * 永久失败且仍在冷却期 → 跳过（避免死循环请求）。
         """
         if self._stopped:
@@ -357,8 +358,10 @@ class ThumbnailService(Described):
             ) is not None:
                 submitted += 1
         if submitted:
-            _logger.debug(
-                "thumbnail on-demand: requested=%d submitted=%d (cap=%d)",
+            # 批次级汇总：逐条 skip 已降到 DEBUG，所以「这一屏要了几张、交了几张、
+            # 顶到上限没有」必须在这一条里看得到。
+            _logger.info(
+                "thumbnail on-demand: requested=%d submitted=%d cap=%d",
                 len(wanted), submitted, cap,
             )
         return submitted
@@ -650,14 +653,21 @@ class ThumbnailService(Described):
         if task_input is None:
             # 到这里才区分：是「被过滤掉的已删资产」还是「根本不存在」
             if self._repo.get_paths(asset_uuid) is not None:
+                # 资产在库里，只是**不在这次请求的可见性口径内** —— 以前这里写
+                # "is deleted"，把「用户隐藏」也报成删除了（两个都走这条过滤），
+                # 排查时会被带偏。
                 _logger.info(
-                    "thumbnail skipped: asset %s is deleted", asset_uuid,
+                    "thumbnail skipped: asset %s is outside the request's "
+                    "scope (soft-deleted / source-deleted / user-hidden)",
+                    asset_uuid,
                 )
                 return ThumbnailResult(
                     ok=False, asset_uuid=UUID(asset_uuid),
-                    error="asset_deleted_filtered", retryable=False,
+                    error="asset_out_of_scope", retryable=False,
                 )
-            _logger.warning(
+            # 逐张的「库里没有这个 uuid」是批次噪音（一页回收站能刷 60 条），
+            # 降到 DEBUG；批次层面的实数在 ``submit_bulk`` 的汇总里。
+            _logger.debug(
                 "thumbnail skipped: asset %s not found", asset_uuid,
             )
             return ThumbnailResult(
@@ -684,7 +694,12 @@ class ThumbnailService(Described):
             file_path=task_input.file_path,
         )
         if not src.is_file():
-            _logger.warning("thumbnail skipped: source missing %s", src)
+            # 相邻每一行都用 ``asset=`` 作锚点，这一句以前只有路径：拿到日志也
+            # 不知道是哪个资产，更回不到 source。
+            _logger.warning(
+                "thumbnail skipped: source missing asset=%s source=%s path=%s",
+                asset_uuid, task_input.source_id, src,
+            )
             return ThumbnailResult(
                 ok=False, asset_uuid=UUID(asset_uuid),
                 error="source_missing", retryable=False,
@@ -732,8 +747,11 @@ class ThumbnailService(Described):
                     ok=False, asset_uuid=UUID(asset_uuid),
                     error=f"render:{type(exc).__name__}", retryable=False,
                 )
+            # 主流程失败**必须**带堆栈：上一档（永久失败）打的是 WARNING，
+            # 这一档（可重试、会反复来）是异常路径，所以 ERROR + exc_info。
             _logger.error(
-                "thumbnail render failed asset=%s: %s", asset_uuid, exc,
+                "thumbnail render failed asset=%s path=%s: %s: %s",
+                asset_uuid, src, type(exc).__name__, exc, exc_info=True,
             )
             return ThumbnailResult(
                 ok=False, asset_uuid=UUID(asset_uuid),
@@ -765,8 +783,11 @@ class ThumbnailService(Described):
             # 环境性失败（磁盘满、权限等），不写 fail 标记：
             # 环境恢复后应允许重试，不能跨进程永久阻断。
             _logger.error(
-                "thumbnail write failed asset=%s after %d retries: %s",
-                asset_uuid, self._write_max_retries, exc,
+                "thumbnail write failed asset=%s after %d retries "
+                "elapsed_ms=%d: %s: %s",
+                asset_uuid, self._write_max_retries,
+                int((time.monotonic() - started) * 1000),
+                type(exc).__name__, exc, exc_info=True,
             )
             return ThumbnailResult(
                 ok=False, asset_uuid=UUID(asset_uuid),
@@ -789,8 +810,9 @@ class ThumbnailService(Described):
         self._publish_ready(asset_uuid)
 
         duration_ms = int((time.monotonic() - started) * 1000)
-        _logger.trace(
-            "thumbnail done uuid=%s in %dms", task_input.uuid, duration_ms,
+        # 耗时是「打开相册为什么慢」的唯一答案，放在 TRACE 等于没有：DEBUG 起。
+        _logger.debug(
+            "thumbnail done uuid=%s elapsed_ms=%d", task_input.uuid, duration_ms,
         )
         return ThumbnailResult(
             ok=True, asset_uuid=UUID(asset_uuid), duration_ms=duration_ms,
@@ -893,11 +915,32 @@ def _paths_complete(
         paths: Optional[ThumbnailPaths],
         spec_map: Dict[ThumbSpec, str],
 ) -> bool:
-    """DB 里该资产的全部 spec 路径是否都齐了（不看磁盘）。
+    """该资产的缩略图**全部 spec 都在盘上** → 不必再排任务。
 
-    只作为"要不要排任务"的快速预判：路径齐了但文件被外部删掉的情况，
-    走正常任务也会被 ``_all_valid`` 捕获并重新生成，这里判错只是多排一次。
+    必须同时看 DB 与磁盘。早先这里只查 DB 的路径列非空（"不看磁盘"），理由是
+    "文件被外部删掉的话，正常任务里的 ``_all_valid`` 会捕获并重建" —— 那条
+    理由不成立：**任务根本排不上**（这里返回 True 就 ``continue`` 了），
+    ``_all_valid`` 永远走不到。于是"清过一次 ``~/.cache/thumbnails``"的库
+    从此再也生成不出缩略图：
+
+    * 库里 12,608 条资产的 ``thumb_*_path`` 列都还指着老路径，
+      ``request_bulk`` 判"已齐" → 跳过 → 不排任务；
+    * Web 每次 ``GET /api/assets/{uuid}/thumbnail`` 都 404，前端退避重试的
+      每一次还是 404（日志里那几千条 404 就是这个症状）。
+
+    代价是每个被点名的 uuid 多几次 ``stat``（specs 就 3 个）：按需路径一次
+    只问一张，``assets_viewed`` 一批 60 张 → 最多 180 次 stat，可以接受；
+    换来的是"文件没了就重建"这条不变量真的成立。
     """
     if paths is None:
         return False
-    return all(paths.resolve(spec) for spec in spec_map)
+    for spec in spec_map:
+        full = paths.resolve(spec)
+        if not full:
+            return False
+        try:
+            if not Path(full).is_file():
+                return False
+        except OSError:               # 权限 / 路径过长 → 当作没有，去重建
+            return False
+    return True

@@ -14,7 +14,7 @@
 -- 每一次升级记进 ``schema_migrations``）；库比代码新则抛 ``SchemaVersionError``
 -- 拒绝启动（不提供降级）。版本号本身落在 ``PRAGMA user_version`` 上，元数据
 -- （建库时间 / 最近一次 schema 变更 / 最近一次动它的程序版本）落在
--- ``schema_meta``，见文件末尾第 10 节。
+-- ``schema_meta``，见文件末尾第 12 节。
 --
 -- 全局约定：
 --   - 所有时间字段均为 TEXT，ISO-8601 格式（UTC），由 SQLite 默认值生成
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS ingest_source (
     subfolder_recursion_depth INTEGER,                           -- 递归深度；NULL 表示不限
     trigger_config          TEXT,                                -- JSON 对象，见下方结构示例
     import_rules            TEXT    NOT NULL DEFAULT '[]',       -- JSON 数组：导入规则（触发条件 + 入库前处理），见下方结构示例
+    dedupe_rules            TEXT    NOT NULL DEFAULT '[]',       -- JSON 数组：去重规则（触发条件 + 打什么标签 / 是否参与），见下方结构示例
     disabled                INTEGER NOT NULL DEFAULT 0,          -- 0/1 布尔：用户显式禁用（不参与调度）
     is_deleted              INTEGER NOT NULL DEFAULT 0,          -- 软删除标记，标记了代表需要删除数据，但不删除源文件
     deleted_at              TEXT,
@@ -150,6 +151,25 @@ INSERT OR IGNORE INTO ingest_source (
 -- 多个规则按数组顺序依次应用：命中的规则全部生效，set 后者覆盖前者，
 -- albums / tags 累加去重。语义实现见 service/importer/rules.py。
 
+-- dedupe_rules JSON 结构示例（数组；空数组 = 该源用默认口径去重）
+-- [
+--   {
+--     "name": "raw-no-dedupe",               // 可选：只用于日志 / 排错
+--     "match": {                             // 可选：缺省 = 命中该源的**所有**资产
+--       "parent_dirs": ["raw"],              // 与 import_rules 同一套条件（dirs / names / suffixes）
+--       "names": ["tmp-*"],
+--       "suffixes": [".png"]
+--     },
+--     "dedupe": false,                       // 可选：命中的资产**不参与**去重（默认 true）
+--     "tags": ["__system__/duplicate"],      // 可选：重复项打哪些标签（默认就是这一条）
+--     "keep_tags": ["__system__/keep"]       // 可选：优先保留者额外打哪些标签（默认这一条）
+--   }
+-- ]
+-- 多个规则按数组顺序依次应用：命中的规则**全部**生效，后命中的覆盖先命中的
+-- （dedupe / tags / keep_tags 各自整份覆盖）。语义实现见 service/dedupe/rules.py。
+-- 去重是**同源内**比较（按 source_id 分组，跨源比较留待以后），所以规则也是
+-- 以 source 为单位写的。
+
 -- -----------------------------------------------------------------------------
 -- 2. 资产主表
 --    file_path 语义见文件头「路径语义」小节
@@ -170,6 +190,18 @@ CREATE TABLE IF NOT EXISTS assets (
     thumb_large_path  TEXT,                            -- 相对 thumb_path
 
     original_name    TEXT    NOT NULL,                 -- 原始文件名（含扩展名）
+    -- 生成列（v2）：裁切 stem / 扩展名 —— 规则与 os.path.splitext 一致，
+    -- 唯一来源是 utils/filename.py（这段表达式由它生成，测试比对两边）。
+    stem             TEXT GENERATED ALWAYS AS (
+        CASE WHEN rtrim(original_name, replace(original_name, '.', '')) = '' THEN original_name WHEN replace(substr(rtrim(original_name, replace(original_name, '.', '')), 1, length(rtrim(original_name, replace(original_name, '.', ''))) - 1), '.', '') = '' THEN original_name ELSE substr(rtrim(original_name, replace(original_name, '.', '')), 1, length(rtrim(original_name, replace(original_name, '.', ''))) - 1) END
+    ) VIRTUAL,                                         -- 逻辑名（裁切 stem）
+    ext              TEXT GENERATED ALWAYS AS (
+        CASE WHEN rtrim(original_name, replace(original_name, '.', '')) = '' THEN '' WHEN replace(substr(rtrim(original_name, replace(original_name, '.', '')), 1, length(rtrim(original_name, replace(original_name, '.', ''))) - 1), '.', '') = '' THEN '' ELSE substr(original_name, length(rtrim(original_name, replace(original_name, '.', '')))) END
+    ) VIRTUAL,                                         -- 扩展名（带点，如 .png）
+    duration         REAL GENERATED ALWAYS AS (
+        CASE WHEN json_valid(exif_json)
+             THEN CAST(json_extract(exif_json, '$.duration') AS REAL) END
+    ) VIRTUAL,                                         -- 视频时长（秒，来自 exif_json.duration）
     mime_type        TEXT    NOT NULL,                 -- MIME 类型，如 image/jpeg
     file_hash        TEXT    NOT NULL,                 -- 内容哈希，用于去重
     file_size        INTEGER NOT NULL DEFAULT 0,       -- 字节数
@@ -179,15 +211,13 @@ CREATE TABLE IF NOT EXISTS assets (
     city             TEXT,                             -- 拍摄城市，来自 EXIF/地理信息；可空
     exif_json        TEXT,                             -- 完整 EXIF JSON 字符串
     is_favorite      INTEGER NOT NULL DEFAULT 0,       -- 0/1 布尔：收藏
-    is_hidden        INTEGER NOT NULL DEFAULT 0,       -- 0/1 布尔：用户主动隐藏（不删，只是默认看不见）
-    hidden_at        TEXT,                             -- 隐藏时间；is_hidden=0 时为 NULL
     is_deleted       INTEGER NOT NULL DEFAULT 0,       -- 0/1 布尔：软删除
     deleted_at       TEXT,                             -- 软删除时间；is_deleted=0 时为 NULL
     created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
     modified_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
 
-    CONSTRAINT chk_assets_favorite_bool CHECK (is_favorite IN (0,1)),
-    CONSTRAINT chk_assets_hidden_bool   CHECK (is_hidden   IN (0,1)),
+    -- v2：收藏放宽成 0..5（0/1 = 布尔语义，2..5 预留给打分；UI 目前只写 0/1）
+    CONSTRAINT chk_assets_favorite_range CHECK (is_favorite BETWEEN 0 AND 5),
     CONSTRAINT chk_assets_deleted_bool  CHECK (is_deleted  IN (0,1)),
     FOREIGN KEY (source_id) REFERENCES ingest_source(id) ON DELETE RESTRICT
 );
@@ -226,7 +256,59 @@ CREATE TABLE IF NOT EXISTS album_assets (
 );
 
 -- -----------------------------------------------------------------------------
--- 5. 垃圾箱清理状态表（单例，id 恒为 1）
+-- 5. 组表（v2）
+--    语义：一个比相册**更轻**的通用容器，与 albums 同级并列、彼此正交。
+--      - 不记录用途 / 类型：去重集、差分集等都只是它的**使用方**。
+--        "这个组归谁管" 由**使用方自己的 uuid 约定**表达（派生组用 uuid5 按稳定
+--        键算，用户建的组用 uuid4），不落库；因此没有 kind 列。
+--      - 与相册正交：同一资产可以同时在某个相册里和某个组里；组**不进**相册
+--        列表、不生成虚拟相册种子行；只在显式要求展开的集合里出现
+--        （``AssetSet.groups = "expand"``，默认 flat = 不参与读路径）。
+--      - **没有** title / description：用户只看资产平铺流（组以块标记体现），
+--        不展示组、不进搜索；组的"名字"就是它的代表资产。
+--      - 软删约定同 tags：is_deleted=1 表示逻辑删除，deleted_at 记录删除时间。
+--      - 组软删**不**级联删成员：恢复组 = is_deleted 置 0、deleted_at 置 NULL，
+--        成员原样回来（成员资产若已被垃圾箱物理清理，成员行会被级联带走）。
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS groups (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid        TEXT    NOT NULL UNIQUE,               -- 对外身份；派生组按使用方约定算 uuid5
+    is_deleted  INTEGER NOT NULL DEFAULT 0,            -- 0/1 布尔：软删除
+    deleted_at  TEXT,                                  -- 软删时间；is_deleted=0 时为 NULL
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+    modified_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+    CONSTRAINT chk_groups_deleted_bool CHECK (is_deleted IN (0,1))
+);
+
+-- -----------------------------------------------------------------------------
+-- 6. 组-资产关联表（多对多，v2）
+--    语义：
+--      - 成员关系**不软删**：移出组即物理删除该行；组软删时成员行保留，
+--        恢复组后成员原样回来
+--      - is_primary：组内**代表** —— 排序锚点（块在展开流里的位置由代表资产的
+--        排序键决定）+ 封面 + 默认元数据源；一组**至多**一个代表（0 个代表合法，
+--        见下方部分唯一索引），且一个资产**至多**当一组的代表（否则两个块的
+--        排序键撞车、块交错，见 uq_group_assets_primary_asset）
+--      - sort_order：组内显示顺序的真源；应用层插入时在事务内取 MAX+1，重排时
+--        整组重写；与 asset_id 组成稳定退化顺序。一期"代表排最前"由应用层保证
+--        （建组时代表的 sort_order 最小），schema 里没有这个约束
+--      - 反查"资产属于哪些组"时**必须** JOIN groups 并过滤 is_deleted = 0
+--        （组软删不删成员行，不过滤会把已删的组一起带出来）
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS group_assets (
+    group_id   INTEGER NOT NULL,                   -- 所属组
+    asset_id   INTEGER NOT NULL,                   -- 成员资产；类型差别走资产列或标签
+    is_primary INTEGER NOT NULL DEFAULT 0,         -- 0/1 布尔：组内代表
+    sort_order INTEGER NOT NULL DEFAULT 0,         -- 组内顺序；并列时按 asset_id 退化
+    added_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+    PRIMARY KEY (group_id, asset_id),
+    CONSTRAINT chk_group_assets_primary CHECK (is_primary IN (0,1)),
+    FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
+    FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+);
+
+-- -----------------------------------------------------------------------------
+-- 7. 垃圾箱清理状态表（单例，id 恒为 1）
 --    语义：全库唯一的清理水位线，用于缓解系统时钟被篡改的破坏。
 --      - last_observed_at       ：见过的最大挂钟时间，只增不减；
 --                                 时钟回拨时以它作为"现在"的兜底
@@ -248,7 +330,7 @@ INSERT OR IGNORE INTO trash_state (id, last_observed_at)
 VALUES (1, strftime('%Y-%m-%dT%H:%M:%f','now'));
 
 -- -----------------------------------------------------------------------------
--- 6. 标签表（规范标签树）
+-- 8. 标签表（规范标签树）
 --    语义：
 --      - 每个标签拥有稳定的 uuid，资产绑定的是 uuid，而不是路径
 --      - parent_id 为 NULL 表示根节点；树形结构由 parent_id 维护
@@ -275,7 +357,7 @@ CREATE TABLE IF NOT EXISTS tags (
 );
 
 -- -----------------------------------------------------------------------------
--- 7. 标签别名 / 软链接表
+-- 9. 标签别名 / 软链接表
 --    语义：
 --      - 别名拥有自己的路径段名（如 "游戏A.link"），仅用于路径解析
 --      - 解析路径命中别名时，跳到 target_tag_uuid 指向的规范标签
@@ -292,6 +374,7 @@ CREATE TABLE IF NOT EXISTS tag_aliases (
     parent_tag_id   INTEGER REFERENCES tags(id) ON DELETE CASCADE,  -- 挂载的父标签；NULL 表示根
     name            TEXT    NOT NULL,                  -- 路径段名，如 "游戏A.link"
     norm_name       TEXT    NOT NULL,                  -- 归一化名，用于同层唯一
+    display_name    TEXT,                              -- 展示名（v2），可空；规则同 tags.display_name
     target_tag_uuid TEXT    NOT NULL,                  -- 指向的规范标签 uuid
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
     modified_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
@@ -299,7 +382,7 @@ CREATE TABLE IF NOT EXISTS tag_aliases (
 );
 
 -- -----------------------------------------------------------------------------
--- 8. 资产-标签关联表（多对多）
+-- 10. 资产-标签关联表（多对多）
 --    语义：
 --      - 资产绑定的 tag_uuid 必须指向 tags.uuid（规范标签），不能写别名
 --      - 一个资产可绑定多个标签；一个标签可被多个资产绑定
@@ -316,12 +399,12 @@ CREATE TABLE IF NOT EXISTS asset_tags (
 );
 
 -- -----------------------------------------------------------------------------
--- 9. 资产候选缓存表**不在这里**：它是派生数据（处理完即可清理），住独立的
+-- 11. 资产候选缓存表**不在这里**：它是派生数据（处理完即可清理），住独立的
 --    缓存库 ``cache_schema.sql``，删掉只丢进度。主库只放用户数据。
 -- -----------------------------------------------------------------------------
 
 -- -----------------------------------------------------------------------------
--- 10. schema 元数据表
+-- 12. schema 元数据表
 --     版本号本身落在 ``PRAGMA user_version``（和建表/迁移同事务、原子）；
 --     这两张表是给人和排查用的"账面记录"，由
 --     ``connector.record_schema_metadata`` 在**建库**或**真的迁移过**之后写，
@@ -382,6 +465,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_source_file_path_active
 -- 按导入源查询资产
 CREATE INDEX IF NOT EXISTS idx_assets_source_id ON assets(source_id);
 
+-- 去重分组扫描：同源内按 (file_hash, file_size) 分组找候选
+-- （见 service/dedupe：同源比较 + 尺寸兜底，避免只凭哈希判重）
+CREATE INDEX IF NOT EXISTS idx_assets_dedupe_hash
+    ON assets(source_id, file_hash, file_size) WHERE is_deleted = 0;
+
 -- 收藏过滤（partial：只索引收藏项，体积更小）
 CREATE INDEX IF NOT EXISTS idx_assets_favorite
     ON assets(is_favorite) WHERE is_favorite = 1;
@@ -390,10 +478,10 @@ CREATE INDEX IF NOT EXISTS idx_assets_favorite
 CREATE INDEX IF NOT EXISTS idx_assets_deleted
     ON assets(is_deleted) WHERE is_deleted = 1;
 
--- 用户主动隐藏过滤（partial：只索引被隐藏的项，体积更小）。
--- 注意：默认可见查询（is_deleted = 0 AND is_hidden = 0）仍然走
--- idx_assets_active_taken_id —— 它只要求 is_deleted = 0，是更弱的条件，
--- SQLite 可以继续用它，is_hidden 只是一次列检查。
+-- 「被隐藏」不再是 assets 的一列，而是总根下的系统标签（``hidden``，
+-- 哨兵 uuid 见 common/constants/tags.py）。所以这里没有 hidden 的 partial
+-- index：反向查"哪些资产被隐藏"走 idx_asset_tags_tag（tag_uuid → asset_id），
+-- 正查（默认可见性）走 asset_tags 的主键 (asset_id, tag_uuid)。
 
 -- 缩略图待生成任务扫描：按 modified_at 排序，只命中缺缩略图的活跃资产
 CREATE INDEX IF NOT EXISTS idx_assets_thumb_pending
@@ -404,10 +492,26 @@ CREATE INDEX IF NOT EXISTS idx_assets_thumb_pending
         OR thumb_medium_path IS NULL
         OR thumb_large_path  IS NULL);
 
+-- v2：文件名 / stem / ext 的前缀与精确匹配（`file:` `stem:` `ext:`）。
+-- 用 COLLATE NOCASE 是为了让 `LIKE '前缀%'` 能走索引（查询默认不区分大小写）；
+-- contains / 通配仍会扫表（量级可接受；要更快再上 FTS5 trigram）。
+CREATE INDEX IF NOT EXISTS idx_assets_name_nocase
+    ON assets(original_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_assets_stem_nocase
+    ON assets(stem COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_assets_ext_nocase
+    ON assets(ext COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_assets_duration ON assets(duration);
+
 -- 相簿封面反查（删除资产时置 NULL 用）
 CREATE INDEX IF NOT EXISTS idx_albums_cover_asset_id ON albums(cover_asset_id);
 
 -- 相簿 UUID 快速查找：uuid 已有 UNIQUE 约束，SQLite 会自动建索引，无需显式创建
+
+-- 按 album_type 分类读相册（内置 / 查询型）。普通相册（album_type = 0）是绝大多数，
+-- 不进索引；判据是 album_type != 0（docs/ALBUM_QUERY.md §2.1）。
+CREATE INDEX IF NOT EXISTS idx_albums_type
+    ON albums(album_type, sort_order, id) WHERE album_type != 0;
 
 -- 专辑内资产反查（按资产找相簿）
 CREATE INDEX IF NOT EXISTS idx_album_assets_asset ON album_assets(asset_id);
@@ -416,6 +520,33 @@ CREATE INDEX IF NOT EXISTS idx_album_assets_asset ON album_assets(asset_id);
 CREATE INDEX IF NOT EXISTS idx_album_assets_added ON album_assets(album_id, added_at);
 CREATE INDEX IF NOT EXISTS idx_album_assets_sort  ON album_assets(album_id, sort_order, asset_id);
 CREATE INDEX IF NOT EXISTS idx_album_assets_taken ON album_assets(album_id, asset_taken_at);
+
+-- 组（v2）—— 与相簿完全并列的一套索引，不共用任何相簿侧的查询
+--   按资产反查它属于哪些组（成员表 → 组）；读路径**必须**再 JOIN groups
+--   过滤 is_deleted = 0（组软删不删成员行）
+CREATE INDEX IF NOT EXISTS idx_group_assets_asset ON group_assets(asset_id);
+
+--   组内按顺序读取；sort_order 相同时按 asset_id 稳定退化
+CREATE INDEX IF NOT EXISTS idx_group_assets_order
+    ON group_assets(group_id, sort_order, asset_id);
+
+--   一组至多一个代表：通用约束（不是去重专用）。注意它只约束"至多"，
+--   "0 个代表"是合法状态，读路径要容忍。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_group_assets_primary
+    ON group_assets(group_id) WHERE is_primary = 1;
+
+--   一个资产至多当**一组**的代表。展开流里块的位置由代表的排序键决定，两个块
+--   共享代表 = 排序键相同 = 块交错（实测复现过）。与上一条互为对偶：
+--   一条管"组内至多一个代表"，这一条管"资产至多代表一个组"。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_group_assets_primary_asset
+    ON group_assets(asset_id) WHERE is_primary = 1;
+
+--   有效组列表（partial：布尔不当索引前导列）
+CREATE INDEX IF NOT EXISTS idx_groups_active ON groups(id) WHERE is_deleted = 0;
+
+--   回收站按删除时间倒序（对齐 idx_tags_deleted / idx_ingest_source_deleted）
+CREATE INDEX IF NOT EXISTS idx_groups_deleted
+    ON groups(deleted_at DESC, id DESC) WHERE is_deleted = 1;
 
 -- ingest_source 常用查询
 CREATE INDEX IF NOT EXISTS idx_ingest_source_title       ON ingest_source(title);
@@ -491,6 +622,15 @@ BEGIN
     WHERE id = NEW.id;
 END;
 
+-- v2：组表（同形触发器；group_assets 没有 modified_at，不需要触发器）
+CREATE TRIGGER IF NOT EXISTS trg_groups_modified_at
+AFTER UPDATE ON groups FOR EACH ROW
+WHEN NEW.modified_at = OLD.modified_at
+BEGIN
+    UPDATE groups SET modified_at = strftime('%Y-%m-%dT%H:%M:%f','now')
+    WHERE id = NEW.id;
+END;
+
 --
 CREATE TRIGGER IF NOT EXISTS trg_tags_modified_at
 AFTER UPDATE ON tags FOR EACH ROW
@@ -507,3 +647,46 @@ BEGIN
     UPDATE tag_aliases SET modified_at = strftime('%Y-%m-%dT%H:%M:%f','now')
     WHERE id = NEW.id;
 END;
+
+
+-- -----------------------------------------------------------------------------
+-- 13. 种子数据：焊死在库里的系统行（与 MANUAL_SOURCE_ID = 0 同一形态）
+--     重放幂等：INSERT OR IGNORE 靠 uuid 的 UNIQUE 拿住，建表脚本每次重放都是空操作。
+-- -----------------------------------------------------------------------------
+
+-- 13.1 「被用户隐藏」标签 —— 在**总根**下（parent_id IS NULL），不在 __system__ 里。
+--      哨兵 uuid 见 common/constants/tags.py（HIDDEN_TAG_UUID）。
+--      行不存在时"没人被隐藏"：隐藏闭包是空集，默认可见性因此恒真。
+INSERT OR IGNORE INTO tags (uuid, parent_id, name, norm_name, display_name, sort_order)
+VALUES ('00000000-0000-0000-0000-0000000000a1', NULL, 'hidden', 'hidden', '隐藏', 0);
+
+-- 13.2 系统标签的根（__system__）与它的两个子标签。
+INSERT OR IGNORE INTO tags (uuid, parent_id, name, norm_name, display_name, sort_order)
+VALUES ('00000000-0000-0000-0000-0000000000a2', NULL, '__system__', '__system__', '系统', 0);
+
+INSERT OR IGNORE INTO tags (uuid, parent_id, name, norm_name, display_name, sort_order)
+SELECT '00000000-0000-0000-0000-0000000000a3', p.id, 'duplicate', 'duplicate', '重复', 0
+  FROM tags AS p WHERE p.uuid = '00000000-0000-0000-0000-0000000000a2';
+
+INSERT OR IGNORE INTO tags (uuid, parent_id, name, norm_name, display_name, sort_order)
+SELECT '00000000-0000-0000-0000-0000000000a4', p.id, 'keep', 'keep', '保留', 0
+  FROM tags AS p WHERE p.uuid = '00000000-0000-0000-0000-0000000000a2';
+
+-- 13.3 五个内置虚拟相册的**展示面**（uuid = 哨兵，album_type = 2..6）。
+--      **规则不在这里**：`_VIRTUAL` 常量表（service/view/service.py）是唯一规则来源；
+--      这些行只承载"用户能改的那几样"（title / description / sort_order / cover）。
+--      sort_order 取负值，保证它们永远排在用户相册前面（`ORDER BY sort_order, id`），
+--      新建库与迁移上来的库因此给出同一个顺序。
+INSERT OR IGNORE INTO albums (uuid, title, description, album_type, sort_order)
+VALUES ('00000000-0000-0000-0000-000000000001', 'All', 'All active albums', 2, -5);
+INSERT OR IGNORE INTO albums (uuid, title, description, album_type, sort_order)
+VALUES ('00000000-0000-0000-0000-000000000002', 'Trash', 'Deleted albums', 3, -4);
+INSERT OR IGNORE INTO albums (uuid, title, description, album_type, sort_order)
+VALUES ('00000000-0000-0000-0000-000000000003', 'Offline',
+        'Assets whose source is not mounted right now', 4, -3);
+INSERT OR IGNORE INTO albums (uuid, title, description, album_type, sort_order)
+VALUES ('00000000-0000-0000-0000-000000000004', 'Hidden',
+        'Assets you hid yourself', 5, -2);
+INSERT OR IGNORE INTO albums (uuid, title, description, album_type, sort_order)
+VALUES ('00000000-0000-0000-0000-000000000005', 'Duplicates',
+        'Assets the dedupe service marked as possibly duplicated', 6, -1);

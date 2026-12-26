@@ -33,7 +33,8 @@ __log_config_file_name__ = "log_config.ini"
 #:
 #: 只有 ``resources/config/`` 里模板的内容变了才 +1：它回答的是「用户配置目录里的
 #: 那份默认配置是从哪一版资源播种的」，``infrastructure.seed`` 把它写进标识文件。
-__config_resource_version__ = "3"
+#: 4 版：模板加了 ``[plugin]`` 段（``main_loop`` —— 主循环用哪个选项）。
+__config_resource_version__ = "4"
 
 try:
     __version__ = version("albuswall")

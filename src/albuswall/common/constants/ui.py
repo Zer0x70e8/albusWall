@@ -66,10 +66,11 @@ ICON_KEYS: tuple[str, ...] = (
     "search_button",
     "more_button",
     "favorite_icon",
-    # 相册页底栏（库视图）的行首图标：回收站 / 未挂载 / 被隐藏。
+    # 相册页底栏（库视图）的行首图标：回收站 / 未挂载 / 被隐藏 / 可能重复。
     "library_deleted",
     "library_offline",
     "library_hidden",
+    "library_duplicate",
     # 没有预览时的占位图（视频 / 音频 / 文档 / 解不开的图片格式）：不是按钮，
     # 而是"这里本来该有一张图"的说明。默认是一张哭脸的媒体文件。
     "unsupported_media_icon",

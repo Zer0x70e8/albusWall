@@ -52,7 +52,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import partial
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Any, Callable, List, Optional, Sequence, Union
 from uuid import UUID
 
 # 注意：``dto.trash`` 也有一个 ``RestoreConflict``（id 面：asset_id +
@@ -68,6 +68,7 @@ from albuswall.log import getLogger
 from albuswall.service.shared import (
     Described,
     emit_quietly,
+    notify_progress,
     to_restore_conflict_reason,
 )
 from albuswall.utils.signals import SignalDescriptor
@@ -279,6 +280,9 @@ class TrashService(Described):
             try:
                 parsed = to_uuid(value)
             except (ValueError, AttributeError, TypeError):
+                # 以前静默 continue：调用方只看到 not_found，永远不知道「因为
+                # 你传的不是 uuid」。这类输入错误必须留一条。
+                _logger.warning("restore: ignore invalid asset uuid %r", value)
                 continue
             if parsed in seen:
                 continue
@@ -336,8 +340,12 @@ class TrashService(Described):
     # ────────────────────────────────────────────────────────────────
     # 定时清理（调度器周期调用，例如每小时一次）
     # ────────────────────────────────────────────────────────────────
-    def cleanup_expired(self) -> CleanupReport:
+    def cleanup_expired(self, *, progress: Any = None) -> CleanupReport:
         """按保留期物理清除过期垃圾箱资产。
+
+        Args:
+            progress: 进度出口（``progress(label=…, current=…, total=…, …)``）。
+                ``None`` = 不报进度。每清完一批报一条（总量取开跑时的计数快照）。
 
         返回本轮完整结果：删除列表 + 时钟诊断 + 更新后的水位状态。
         """
@@ -358,6 +366,7 @@ class TrashService(Described):
                     self._trash.find_expired,
                     cutoff_iso
                 ),
+                progress=progress, label="清理过期项",
             )
             # PurgeReport 的集合字段是 tuple（不可变）；CleanupReport 是
             # 既有 list 面接口，这里显式转换，不改既有 DTO 字段类型。
@@ -390,9 +399,17 @@ class TrashService(Described):
                 format_iso(new_watermark),
             )
         if thumb_failures:
+            # 逐条说清「哪个资产、哪个文件、为什么删不掉」—— 以前这里只有一个
+            # 计数，而 ``ThumbFailure`` 里本来就有主体，白丢了。
+            for failure in thumb_failures:
+                _logger.warning(
+                    "trash thumb delete failed: asset_id=%s path=%s error=%s",
+                    getattr(failure, "asset_id", "-"),
+                    getattr(failure, "path", "-"),
+                    getattr(failure, "error", "-"),
+                )
             _logger.warning(
-                "Trash cleanup: %d thumb deletion failure(s)",
-                len(thumb_failures),
+                "Trash cleanup: %d thumb deletion failure(s)", len(thumb_failures),
             )
 
         self._notify_purged(purged)
@@ -407,17 +424,20 @@ class TrashService(Described):
     # ────────────────────────────────────────────────────────────────
     # 用户手动清空垃圾箱
     # ────────────────────────────────────────────────────────────────
-    def empty_trash(self) -> PurgeReport:
+    def empty_trash(self, *, progress: Any = None) -> PurgeReport:
         """用户点击"清空垃圾箱"时调用。
 
         与 ``cleanup_expired`` 的差别：
         * 不判断保留期，不理会水位线——这是显式的用户意图。
         * 每批独立短事务，避免清空大库时长时间锁库。
         * 返回物理删除列表；缩略图删除失败信息一并返回但不阻塞流程。
+
+        ``progress`` 同 :meth:`cleanup_expired`：每清完一批报一条。
         """
         _logger.info("Emptying trash (user-initiated)")
         report = self._purge_loop(
             fetch_page=lambda n: self._trash.find_any_deleted(n),
+            progress=progress, label="清空回收站",
         )
         _logger.info(
             "Trash emptied: purged=%d thumb_failures=%d",
@@ -462,6 +482,9 @@ class TrashService(Described):
     def _purge_loop(
             self,
             fetch_page: Callable[[int], List[PurgeCandidate]],
+            *,
+            progress: Any = None,
+            label: str = "",
     ) -> PurgeReport:
         """分页循环：取一批 → 物理删除 → 删缩略图。返回七字段的
         ``PurgeReport``（``empty_trash`` 与 ``cleanup_expired`` 共用）。
@@ -528,6 +551,11 @@ class TrashService(Described):
                         failures.append(ThumbFailure(
                             asset_id=cand.id, error=err,
                         ))
+
+                notify_progress(
+                    progress, label=label, current=len(purged_all),
+                    total=requested,
+                )
 
                 # 乐观推进：本批不足配额 → 已到底
                 if len(batch) < PURGE_BATCH_SIZE:

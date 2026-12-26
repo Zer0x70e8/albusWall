@@ -24,17 +24,16 @@ import queue
 import threading
 import time
 from concurrent.futures import (
-    ThreadPoolExecutor,
-    ProcessPoolExecutor,
     Future,
     InvalidStateError,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
 )
 from traceback import format_exc
 from typing import Any, Callable, Optional, TypedDict
 
 import psutil
 
-from albuswall.log import getLogger, Logger
 from albuswall.common.enums import BackpressureReason, ExecutorType
 from albuswall.common.exceptions import (
     BackpressureError,
@@ -47,10 +46,11 @@ from albuswall.dto.task import (
     TaskServiceStats,
     TaskSpec,
 )
+from albuswall.log import Logger, getLogger
 
-from .protocol import PermitKind
 from ._semaphore import DynamicSemaphore
 from ._task import _Task
+from .protocol import PermitKind
 
 _logger: Logger = getLogger(__package__)
 
@@ -70,6 +70,22 @@ class _Stats(TypedDict):
 
 
 # noinspection PyShadowingNames,SpellCheckingInspection
+def _fn_name(task: _Task) -> str:
+    """任务函数的名字（日志里认人用）。
+
+    ``functools.partial`` / 可调用对象没有 ``__name__``，退回 ``type(fn).__name__``
+    —— 无论哪种都不许打出 ``<function at 0x…>`` 那种只有地址的字符串。
+    """
+    fn = task.fn
+    name = getattr(fn, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    inner = getattr(fn, "func", None)          # functools.partial
+    if inner is not None:
+        return f"{getattr(inner, '__name__', 'partial')}(partial)"
+    return type(fn).__name__
+
+
 class TaskService:
     """
     Unified task service: 所有任务进入同一个优先队列，受全局并发限制约束。
@@ -593,7 +609,10 @@ class TaskService:
                 task.fn, *task.args, **task.kwargs,  # type: ignore[arg-type]
             )
         except Exception as exc:
-            _logger.error("Failed to submit thread task seq=%d: %s", seq, exc)
+            _logger.exception(
+                "Failed to submit thread task: seq=%d fn=%s correlation_id=%s",
+                seq, _fn_name(task), task.correlation_id,
+            )
             # set_exception 理论上可能抛 InvalidStateError；permit 必须在 finally 释放
             try:
                 if not task.future.done():
@@ -609,7 +628,11 @@ class TaskService:
             except Exception as exc:
                 if not task.future.done():
                     task.future.set_exception(exc)
-                _logger.error("Thread task seq=%d execution error: %s", seq, exc)
+                _logger.error(
+                    "Thread task failed: seq=%d fn=%s correlation_id=%s",
+                    seq, _fn_name(task), task.correlation_id,
+                    exc_info=exc,
+                )
             finally:
                 self._global_sem.release()
 
@@ -622,7 +645,10 @@ class TaskService:
                 task.fn, *task.args, **task.kwargs,  # type: ignore[arg-type]
             )
         except Exception as exc:
-            _logger.error("Failed to submit process task seq=%d: %s", seq, exc)
+            _logger.exception(
+                "Failed to submit process task: seq=%d fn=%s correlation_id=%s",
+                seq, _fn_name(task), task.correlation_id,
+            )
             # 两个 permit 都必须在 finally 释放，避免 set_exception 抛异常时泄漏
             try:
                 if not task.future.done():
@@ -639,7 +665,11 @@ class TaskService:
             except Exception as exc:
                 if not task.future.done():
                     task.future.set_exception(exc)
-                _logger.error("Process task seq=%d execution error: %s", seq, exc)
+                _logger.error(
+                    "Process task failed: seq=%d fn=%s correlation_id=%s",
+                    seq, _fn_name(task), task.correlation_id,
+                    exc_info=exc,
+                )
             finally:
                 self._global_sem.release()
                 self._process_sem.release()

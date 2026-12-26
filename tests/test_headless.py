@@ -2,7 +2,7 @@
 
 """``--headless`` 有两半，这里各测一层，且两层都不需要真的起 Qt：
 
-* :mod:`albuswall.entrypoint` —— 标志本身：认得出、从命令行里摘得掉、走主实例、
+* :mod:`albuswall.entry.entrypoint` —— 标志本身：认得出、从命令行里摘得掉、走主实例、
   与 ``--cli`` 冲突时报用法错误；
 * :mod:`albuswall.plugins.builtin_ui` —— 界面侧的门：``loop`` hook 在 headless
   时**不**调 ``show_ui``，而 ``init`` 阶段的装配照旧（presenter / 服务 /
@@ -25,14 +25,14 @@ from __future__ import annotations
 
 import sys
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 
 import pytest
 
 from albuswall.core import ExitCode
 from albuswall.core.container import Container
-from albuswall.entrypoint import (
+from albuswall.entry.entrypoint import (
     HEADLESS_ENV,
     HEADLESS_KEY,
     MODE_CLI,
@@ -47,8 +47,8 @@ from albuswall.entrypoint import (
 
 pytestmark = [pytest.mark.bootstrap, pytest.mark.full]
 
-#: 插件装 hook 的三个表（``loop`` 的显示门就是这里测的东西）。
-HOOK_NAMES = ("select_loop", "init", "loop")
+#: 插件装 hook 的两个表（``loop`` 的显示门就是这里测的东西）。
+HOOK_NAMES = ("init", "loop")
 
 
 @pytest.fixture(autouse=True)
@@ -182,18 +182,28 @@ def ui_stubs() -> Iterator[list[str]]:
 
 @pytest.fixture
 def plugin(ui_stubs: list[str]) -> Iterator[SimpleNamespace]:
-    """装一次 ``builtin_ui``，交出它的 ``init`` / ``loop`` hook 与容器。"""
-    from albuswall.core.registry import hooks_map
+    """装一次 ``builtin_ui``，交出它的 ``init`` / ``loop`` hook、容器与上下文。
 
+    上下文来自一个真的 :class:`~albuswall.core.application.CoreApplication`：插件
+    现在**只经 ``PluginContext``**（``ctx.provide_option`` 登记候选、``ctx.on``
+    挂 hook、``ctx.set`` 放常量值），所以工厂收的是 ctx，不是容器。
+    """
+    from albuswall.core.application import CoreApplication
+    from albuswall.core.plugins import PluginContext
+    from albuswall.core.registry import hooks_map
     from albuswall.plugins.builtin_ui import builtin_ui
 
     saved = {name: list(hooks_map[name]) for name in HOOK_NAMES}
-    container = Container()
+    app = CoreApplication()
+    container = app.container
     container.set("ui_app", object())           # 界面装配的入场券
+    ctx = PluginContext(name="builtin_ui", container=container, app=app)
     try:
-        builtin_ui(container)
+        builtin_ui(ctx)
         yield SimpleNamespace(
             container=container,
+            app=app,
+            ctx=ctx,
             calls=ui_stubs,
             init=hooks_map["init"][0],
             loop=hooks_map["loop"][0],
@@ -257,3 +267,112 @@ def test_container_flag_wins_over_the_process_argv(
     container = Container()
     container.set(HEADLESS_KEY, False)
     assert module.window_hidden(container) is False
+
+
+# ---------------------------------------------------------------------------
+# 插件：登记的是主循环的**选项**，不是「往容器里注册」
+# ---------------------------------------------------------------------------
+def test_the_plugin_offers_an_option_instead_of_touching_the_container(
+        plugin: SimpleNamespace) -> None:
+    """``builtin_ui`` 只往选项注册表放一个 ``builtin`` 候选。
+
+    谁被选中由宿主按 ``[plugin] main_loop`` 决定：这里既没有把主循环写进容器，
+    也没有把 core 的 ``headless`` 挤掉（老的 provide_slot 是靠 priority 挤的）。
+    """
+    options = plugin.app.options
+
+    assert options.names("main_loop") == ("headless", "builtin")
+    assert options.default_of("main_loop") == "headless"
+    assert options.resolved("main_loop") is None          # 宿主还没选
+    assert "main_loop" not in plugin.container            # 容器也还没被写
+
+
+def test_the_option_source_is_the_plugin_name(plugin: SimpleNamespace) -> None:
+    """来源由 ``ctx.provide_option`` 自己记（``plugin:builtin_ui``）：插件不写字符串。"""
+    from albuswall.plugins import builtin_ui as module
+
+    assert not hasattr(module, "SOURCE")            # 手写的那个常量已经消失
+    # 来源正是插件名 —— 按它就能把这条候选撤掉（setup 失败路径就是这么做的）
+    assert plugin.app.options.revoke_source("plugin:builtin_ui") == 1
+    assert plugin.app.options.names("main_loop") == ("headless",)
+
+
+def test_the_hooks_are_ledgered_at_the_head(ui_stubs: list[str]) -> None:
+    """``init`` / ``loop`` 插到表头，并且记在回滚账本上（不再直接改 ``hooks_map``）。"""
+    from albuswall.core.application import CoreApplication
+    from albuswall.core.plugins import PluginContext
+    from albuswall.core.registry import hooks_map
+    from albuswall.plugins.builtin_ui import builtin_ui
+
+    saved = {name: list(hooks_map[name]) for name in HOOK_NAMES}
+    app = CoreApplication()
+    ctx = PluginContext(name="builtin_ui", container=app.container, app=app)
+    try:
+        builtin_ui(ctx)
+
+        # 插队：新登记的这一条排在表头（表里原有的都退到它后面）
+        assert hooks_map["init"][0] not in saved["init"]
+        assert hooks_map["loop"][0] not in saved["loop"]
+        added = {name: hooks_map[name][0] for name in HOOK_NAMES}
+
+        ctx._rollback()                            # setup 失败时管理器走的就是这一步
+
+        assert hooks_map["init"] == saved["init"]  # 连原来的顺序都回来了
+        assert hooks_map["loop"] == saved["loop"]
+        assert all(added[name] not in hooks_map[name] for name in HOOK_NAMES)
+    finally:
+        for name, hooks in saved.items():
+            hooks_map[name][:] = hooks
+
+
+@pytest.fixture
+def ui_implementation() -> Iterator[Callable[[str], None]]:
+    """声明 ``[ui] ui`` 这一行，并交出一个「把它写成某个值」的开关。"""
+    from albuswall.configue import (
+        ConfigItem,
+        DefaultNamespace,
+        register_file,
+        register_item,
+        set_value,
+    )
+    from albuswall.configue.bootstrap import UI_FILE
+
+    register_file(DefaultNamespace, UI_FILE)
+    register_item(
+        DefaultNamespace,
+        ConfigItem(path=("ui", "ui"), file=UI_FILE, annotation=str,
+                   default="builtin"),
+    )
+
+    def write(value: str) -> None:
+        set_value(DefaultNamespace, UI_FILE, ("ui", "ui"), value)
+
+    yield write
+
+
+def test_ui_switch_off_keeps_qt_out_of_the_process(
+        ui_implementation: Callable[[str], None],
+        ui_stubs: list[str]) -> None:
+    """``[ui] ui`` 不是 ``builtin`` → 插件整个 stand down：不 import Qt、不登记选项。
+
+    这是``[ui] ui`` 与 ``[plugin] main_loop`` 的分工：前者管「Qt 进不进进程」
+    （插件自己读），后者管「主循环用哪个选项」（宿主读）。
+    """
+    from albuswall.core.application import CoreApplication
+    from albuswall.core.plugins import PluginContext
+    from albuswall.core.registry import hooks_map
+    from albuswall.plugins.builtin_ui import builtin_ui
+
+    ui_implementation("headless")
+    saved = {name: list(hooks_map[name]) for name in HOOK_NAMES}
+    app = CoreApplication()
+    ctx = PluginContext(name="builtin_ui", container=app.container, app=app)
+    try:
+        builtin_ui(ctx)
+        assert app.options.names("main_loop") == ("headless",)
+        assert app.container.get("ui_app") is None
+        assert hooks_map["init"] == saved["init"]
+        assert hooks_map["loop"] == saved["loop"]
+    finally:
+        for name, hooks in saved.items():
+            hooks_map[name][:] = hooks

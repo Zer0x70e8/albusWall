@@ -44,6 +44,7 @@ from albuswall.configue.bootstrap import (
     VIEWER_KEY_DEFAULTS,
     VIEWER_SECTION,
 )
+from albuswall.dto.item import ItemRow
 from albuswall.dto.visibility import VISIBLE, AssetVisibility
 from albuswall.log import getLogger
 from albuswall.ui.model import NavigationModel
@@ -57,6 +58,7 @@ from ..keymap import (
     key_binding_of,
     key_bindings_of,
 )
+from albuswall.utils.timing import Stopwatch
 from albuswall.utils.video import has_ffmpeg
 
 from ..widgets import MediaViewer, get_loader
@@ -356,6 +358,12 @@ class ViewerPresenter(Presenter):
         self._prev_uuid: str | None = None
         self._next_uuid: str | None = None
         self._nav_uuids: list[str] = []
+        #: 导航条每一格的唯一标识（与 ``_nav_uuids`` 平行同序）：组展开后同一张
+        #: 资产能占两格，标识因此要带组与块内行号（见 ``ItemRow.row_key``）。
+        self._nav_keys: list[str] = []
+        #: 导航条序列缓存对应的相册 + 缓存内容（见 :meth:`_nav_sequence`）。
+        self._nav_album: Any = None
+        self._nav_cached: tuple[list[str], list[str]] | None = None
         self._load_token: str | None = None
         #: 详情页自己的键位（``[viewer]`` → ``QShortcut``），见
         #: :meth:`reload_shortcuts`。
@@ -370,6 +378,10 @@ class ViewerPresenter(Presenter):
         # 这里解析后交给它；换主题 / 改配置时在 `_load_full_image` 里再同步。
         self._apply_placeholder_style()
         d.set_navigation_model(self._nav_model)
+        # 导航条的缩略图**按需**加载：模型只在视图真的要把那一格画出来时才问
+        # （见 ``_nav_lazy_pixmap``）。打开详情页不再遍历整个相册 —— 一万格的
+        # 相册也就请求屏幕上那十几格，而不是一万次查询 + 一万个生成任务。
+        self._nav_model.set_lazy_provider(self._nav_lazy_pixmap)
         d.close_requested.connect(self._on_close_requested)
         playback_failed = getattr(d, "playback_failed", None)
         if playback_failed is not None:
@@ -438,9 +450,16 @@ class ViewerPresenter(Presenter):
             self.subscribe(
                 self.service(service), name,
                 self._on_backend_sources_changed, queued=True)
+        # 去重重算会改写派生组 → 展开流里的块（位置 / 成员 / 大小）跟着变
+        self.subscribe(
+            self.service("dedupe_service"), "duplicates_changed",
+            self._on_backend_groups_changed, queued=True)
 
     def _on_backend_assets_changed(self, **kwargs: Any) -> None:
         """资产写操作落库：命中当前展示项就追平数据面。"""
+        # 任何一次资产写都可能改"当前相册里有哪些资产 / 按什么顺序" → 导航条
+        # 序列作废（下次翻页重查）；命中当前展示项才需要真的重读数据面。
+        self.invalidate_navigation()
         asset_uuids = {str(u) for u in (kwargs.get("asset_uuids") or ())}
         current = self.current_asset_uuid
         if current is None or str(current) not in asset_uuids:
@@ -449,6 +468,10 @@ class ViewerPresenter(Presenter):
             "viewer presenter: current asset %s changed (%s) -> refresh",
             current, kwargs.get("kind"))
         self.refresh()
+
+    def _on_backend_groups_changed(self, **_kwargs: Any) -> None:
+        """去重跑完一轮（块的成员 / 排位可能变了）：导航条序列作废，下次重查。"""
+        self.invalidate_navigation()
 
     def _on_backend_sources_changed(self, **kwargs: Any) -> None:
         """源变了：当前展示项还在不在？
@@ -552,8 +575,18 @@ class ViewerPresenter(Presenter):
     def current_asset_uuid(self) -> str | None:
         return None if self._ctx is None else self._ctx.current_asset_uuid
 
+    #: 打开 / 翻页超过这个耗时（毫秒）就按 WARNING 记一条 —— 安静模式的日志
+    #: 也能看见"慢在哪一段"，不必先把日志开到 TRACE。
+    SLOW_OPEN_MS: float = 400.0
+
     def open(self, ctx: ViewerContext) -> bool:
-        """进入详情页并展示 ``ctx`` 指定的资产，返回是否同步命中图片缓存。"""
+        """进入详情页并展示 ``ctx`` 指定的资产，返回是否同步命中图片缓存。
+
+        整条路径**分段计时**（:class:`~albuswall.utils.timing.Stopwatch`）：
+        慢的那一次会在 ``WARNING`` 里带出最贵的阶段。这里是"打开详情页/翻页"
+        唯一的路口，所以四个热点（邻居定位 / 导航条 / 大图 / 预取）都在一处看得见。
+        """
+        sw = Stopwatch("viewer.open")
         self._ctx = ctx
         visibility = self._resolve_visibility(ctx)
         asset_uuid = str(ctx.current_asset_uuid)
@@ -561,28 +594,42 @@ class ViewerPresenter(Presenter):
             "flow: viewer.open album=%s asset=%s (visibility=%s)",
             ctx.album_uuid, asset_uuid, visibility.describe())
         # 打开 / 翻页都走这里：先广播「当前资产」，让标签栏等跟随切换
-        self.asset_changed.emit(asset_uuid)
+        with sw.phase("broadcast"):
+            self.asset_changed.emit(asset_uuid)
 
-        prev_uuid, next_uuid = self._resolve_neighbours(
-            ctx.album_uuid, asset_uuid)
+        with sw.phase("neighbours"):
+            prev_uuid, next_uuid = self._resolve_neighbours(
+                ctx.album_uuid, asset_uuid)
         self._prev_uuid, self._next_uuid = prev_uuid, next_uuid
 
-        asset = self._load_asset(asset_uuid, visibility)
-        full_path = self._load_full_path(asset_uuid, visibility)
+        with sw.phase("asset"):
+            asset = self._load_asset(asset_uuid, visibility)
+            full_path = self._load_full_path(asset_uuid, visibility)
 
-        self._push_metadata(asset)
-        self._push_states(asset)
-        self._detail.show_information(False)
-        self._push_navigation(ctx.album_uuid, asset_uuid)
-        self._push_album_names()
+        with sw.phase("metadata"):
+            self._push_metadata(asset)
+            self._push_states(asset)
+            self._detail.show_information(False)
+        with sw.phase("nav"):
+            self._push_navigation(ctx.album_uuid, asset_uuid)
+        with sw.phase("album_names"):
+            self._push_album_names()
 
-        loaded_sync = self._load_full_image(
-            full_path, plan=self._plan_for_asset(asset))
-        self._prefetch_neighbours(prev_uuid, next_uuid, visibility)
+        with sw.phase("image"):
+            loaded_sync = self._load_full_image(
+                full_path, plan=self._plan_for_asset(asset))
+        with sw.phase("prefetch"):
+            self._prefetch_neighbours(prev_uuid, next_uuid, visibility)
+        sw.log(
+            logger, slow_ms=self.SLOW_OPEN_MS,
+            asset=asset_uuid[:8], image="cached" if loaded_sync else "async",
+            nav_rows=len(self._nav_uuids))
         return loaded_sync
 
     def refresh(self, *, reload_image: bool = False) -> None:
         """不切换资产，把当前资产的数据面从服务层重新拉一遍。"""
+        # 数据面可能变了（导入 / 软删 / 去重重算）：导航条序列必须重查
+        self.invalidate_navigation()
         if self._ctx is None:
             return
         visibility = self._resolve_visibility(self._ctx)
@@ -680,6 +727,7 @@ class ViewerPresenter(Presenter):
     def close(self) -> None:
         """退出详情页：撤掉在途加载并清空视图。"""
         self._cancel_current_load()
+        self.invalidate_navigation()
         self._ctx = None
         self._prev_uuid = None
         self._next_uuid = None
@@ -1005,39 +1053,96 @@ class ViewerPresenter(Presenter):
         模型条目、把已解码的缩略图全丢掉。只有顺序真的变了（换相册 / 增删
         资产）才整表重推并重新灌缩略图，其余情况只同步「当前是哪张」——
         连续翻页时导航条不会闪一下再慢慢补齐。
+
+        组展开后**同一张资产可能占两格**（它在两个组块里各出现一次），所以导航
+        条的标识不是 uuid 而是 :attr:`ItemRow.row_key`（带组与块内行号）——
+        ``NavigationModel`` 的标识 → 行号字典要求标识唯一，用 uuid 会让第二格
+        永远指到第一格上。``_nav_uuids`` 仍然存 uuid 序列（翻页按 uuid 走）。
         """
         if self._view_service is None:
             return
         try:
-            uuids = [
-                str(u)
-                for u in self._view_service.get_asset_uuids(album_uuid)
-            ]
+            keys, uuids = self._nav_sequence(album_uuid)
         except Exception:  # noqa: BLE001
             logger.exception("viewer presenter: navigation list failed")
             return
-        previous, self._nav_uuids = self._nav_uuids, uuids
-        if uuids != previous:
+        previous_uuids, previous_keys = self._nav_uuids, self._nav_keys
+        self._nav_uuids, self._nav_keys = uuids, keys
+        current = self._nav_current_key(current_uuid)
+        if uuids != previous_uuids or keys != previous_keys:
             self._detail.set_navigation_items(
-                [(u, None) for u in uuids], current=current_uuid)
-            self._load_nav_thumbs()
+                [(key, None) for key in keys], current=current)
+            # 缩略图不在这里铺：视图画出哪一格，哪一格才由
+            # ``_nav_lazy_pixmap`` 去要（整表重推只换列表，不换加载量）。
             return
         # 顺序没变：只挪当前项，缩略图原样留着
-        self._detail.set_navigation_current(current_uuid)
+        self._detail.set_navigation_current(current)
 
-    def _load_nav_thumbs(self) -> None:
-        """把导航条缩略图灌进模型（有路径就解码，没有就请求生成）。"""
-        if self._thumb_service is None:
-            return
-        for asset_uuid in self._nav_uuids:
-            if self._nav_model.pixmap_at(
-                    self._nav_model.row_of(asset_uuid)) is not None:
-                continue
-            path = self._nav_path(asset_uuid)
-            if path is None:
-                continue
-            self._loader.load_thumb(
-                path, NAV_EDGE, f"nav:{asset_uuid}")
+    def _nav_sequence(self, album_uuid: Any) -> tuple[list[str], list[str]]:
+        """导航条的一对序列：``(行标识, 资产 uuid)``，**同一个相册只查一次**。
+
+        优先用 ``list_items``（带块元数据的行身份）；服务没有它（旧装配 /
+        测试替身）就退回 ``get_asset_uuids``，标识退化成 uuid —— flat 集合下
+        两者本来就等价。
+
+        为什么缓存：这是**整本相册**的全量拉取（20k 资产 + 组展开要 ~180ms），
+        而翻页只想知道"当前是哪张" —— 过去每按一次方向键都重拉一遍，等于把
+        翻页的代价钉死在整库扫描上。相册换了、或者数据面变了
+        （:meth:`invalidate_navigation`）才重查。
+        """
+        if self._nav_album == album_uuid and self._nav_cached is not None:
+            return self._nav_cached
+        items_of = getattr(self._view_service, "list_items", None)
+        if callable(items_of):
+            rows = items_of(album_uuid)
+            result = ([row.row_key for row in rows],
+                      [str(row.uuid) for row in rows])
+        else:
+            uuids = [
+                str(u) for u in self._view_service.get_asset_uuids(album_uuid)]
+            result = (list(uuids), uuids)
+        self._nav_album, self._nav_cached = album_uuid, result
+        return result
+
+    def invalidate_navigation(self) -> None:
+        """数据面可能变了（导入 / 软删 / 去重重算 / 换相册）→ 下次重查导航条。"""
+        self._nav_album = None
+        self._nav_cached = None
+
+    def _nav_current_key(self, current_uuid: str) -> str:
+        """当前资产在导航条里的标识（重复时取第一格）。"""
+        target = str(current_uuid)
+        for key, uuid in zip(self._nav_keys, self._nav_uuids):
+            if uuid == target:
+                return key
+        return target
+
+    def _nav_lazy_pixmap(self, nav_id: str) -> QPixmap | None:
+        """导航条某一格要上屏了 → 去要它的缩略图（非阻塞）。
+
+        这是 ``NavigationModel.lazy_provider`` 的落点，也是**唯一的**导航缩略图
+        入口：模型对每一行只问一次，所以「打开详情页」的代价跟**屏幕宽度**
+        成正比，而不是跟**相册大小**成正比。
+
+        三条分支：
+
+        * 缩略图文件已经在解码缓存里 → 直接给方图（不排任务）；
+        * 文件在、只是还没解码 → 排一次异步解码，这次先返回 ``None``；
+        * 文件还没生成 → 按需请求生成（服务内部有在途去重与失败冷却），
+          生成完成后 ``_on_thumbnail_ready`` 会让这一格重问一次。
+        """
+        if self._thumb_service is None or self._loader is None:
+            return None
+        # 导航条的标识是行键（``<uuid>#<组>#<行号>`` / ``<uuid>``），缩略图按资产
+        # 取 —— 同一张资产的两个格共用同一份缩略图，这是对的。
+        path = self._nav_path(ItemRow.uuid_of_key(nav_id))
+        if path is None:
+            return None
+        cached = self._loader.cache.get_thumb(path, NAV_EDGE)
+        if cached is not None and not cached.isNull():
+            return square_pixmap(cached, edge=NAV_EDGE)
+        self._loader.load_thumb(path, NAV_EDGE, f"nav:{nav_id}")
+        return None
 
     def _nav_path(self, asset_uuid: str) -> str | None:
         if self._thumb_service is None:
@@ -1147,6 +1252,11 @@ class ViewerPresenter(Presenter):
         失败之后视图一片空白，用户与日志都分不出"还没有图"和"这类东西没有图"。
         """
         self._cancel_current_load()
+        # 已经没人要的预取（上一张的"上/下一张"）一起作废：它们各是一次全分辨率
+        # 解码，快速连翻时会攒满线程池 —— 风扇就是这么转起来的。
+        cancel_prefetch = getattr(self._loader, "cancel_prefetch", None)
+        if callable(cancel_prefetch):
+            cancel_prefetch()
         token = uuid4().hex
         self._load_token = token
         source = self._preview_source(plan)
@@ -1239,29 +1349,40 @@ class ViewerPresenter(Presenter):
             return
         self._detail.set_image(pixmap)
 
-    def _on_load_failed(self, token: str, _path: str) -> None:
+    def _on_load_failed(self, token: str, path: str) -> None:
         if token != self._load_token:
             return
+        # 界面侧看到的是「详情页空白」；理由（哪张图、哪个 token）必须留在日志里。
+        logger.warning("viewer: image load failed path=%s token=%s", path, token)
         self._detail.clear_image()
 
     def _on_thumb_loaded(self, token: str, pixmap: QPixmap) -> None:
         if not token.startswith("nav:"):
             return
         asset_uuid = token[len("nav:"):]
-        if asset_uuid in self._nav_uuids:
+        # 只在导航条里有这一格时才回填；查行号走模型的索引（O(1)），
+        # 不要拿 ``asset_uuid in self._nav_uuids`` —— 那是整表线性扫描，而
+        # 这个槽每解码完一格就被调一次（大相册上就是 O(n²)）。
+        if self._nav_model.row_of(asset_uuid) >= 0:
             # 导航条一格是正方形：缩略图文件不是方的，先居中裁方再回填，
             # 否则 QListView 的 IconMode 会保持宽高比、留下空白边。
             self._nav_model.set_pixmap_for(
                 asset_uuid, square_pixmap(pixmap, edge=NAV_EDGE))
 
     def _on_thumbnail_ready(self, *, asset_uuid: str) -> None:
-        """缩略图生成完成：导航条上那一格补一次解码。"""
+        """缩略图生成完成：让**看得见的那一格**重下一次加载。
+
+        不清 ``_asked`` 直接解码的话，一万张缩略图生成完就会白解一万次（线程
+        池、像素内存、``dataChanged`` 全部白花）。这里只把"问过了"的账本清掉
+        并通知那一行变了：视图重绘到它时才会再问一次 provider —— 不可见的格子
+        没人问，也就什么都不做。
+        """
         asset_uuid = str(asset_uuid)
-        if asset_uuid not in self._nav_uuids or self._loader is None:
+        row = self._nav_model.row_of(asset_uuid)
+        if row < 0:
             return
-        path = self._nav_path(asset_uuid)
-        if path:
-            self._loader.load_thumb(path, NAV_EDGE, f"nav:{asset_uuid}")
+        self._nav_model.retry_lazy(row)
+        self._nav_model.touch_row(row)
 
     # ------------------------------------------------------------------ #
     # 槽：视图意图

@@ -1,7 +1,7 @@
 #! /usr/bin/python3
 """albuswall 的客户端入口。
 
-与 ``main.py`` 同构：装配顺序按 ``phase N`` 编号写出来，入口函数只按顺序调用，
+与 ``entry/main.py`` 同构：装配顺序按 ``phase N`` 编号写出来，入口函数只按顺序调用，
 不在 import 时发生任何事。``__main__`` 段把结果交给 ``SystemExit``。
 
 命令面已经接通：本地命令在本进程执行（``cli.local``），其余命令经
@@ -22,9 +22,14 @@
     phase 4  探活       ``ipc.probe_instance``：没实例就抛 :class:`NoInstance`
                         （``core.AppError`` 的派生，带 code / exit_code）
     phase 5  远端执行   交给 ``cli.remote.execute``：``config list`` →
-                        ``config.list`` → 实例执行 → 拿回 result
+                        ``config.list`` → 实例执行 → 拿回 result。长命令走
+                        **多段回传**：中间帧经 ``on_progress`` 进来，
+                        :class:`_ProgressView` 把进度画在 stderr 一行上
+                        （只在 stderr 是终端时画，收尾擦掉）
     phase 6  输出       ``cli.render.render``：默认给人看（对齐的
-                        ``key: value`` / 表格），``--json`` 给脚本看（JSON 缩进）
+                        ``key: value`` / 表格），``--json`` 给脚本看（自动美化
+                        的 JSON，结果里嵌的 JSON 文本也解出来美化），
+                        ``--compact`` 则是不缩进的那一版
 
 输出友好化（旧 ``service/command/handlers/_render.py`` 那套）全在
 ``cli.render``：CJK 对齐、``✓`` / ``-`` 布尔标记、``--json`` / ``--format``
@@ -45,7 +50,9 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
+import time
 from typing import Any
 
 from albuswall.core import AppError, ExitCode
@@ -55,7 +62,13 @@ from albuswall.log import getLogger, setup_cli_logging
 from . import local, remote
 from .argv import ArgvError, params, parse_argv
 from .errors import NoInstance
-from .render import DEFAULT_FORMAT, output_options, render
+from .render import (
+    DEFAULT_FORMAT,
+    display_width,
+    output_options,
+    progress_line,
+    render,
+)
 
 #: 走 ``__package__`` 而不是 ``__name__``：``python -m albuswall.cli.cli`` 下
 #: ``__name__`` 是 ``"__main__"``，而 ``__package__`` 仍是 ``"albuswall.cli"``，
@@ -137,10 +150,77 @@ def _probe() -> dict[str, Any]:
 def _emit(result: Any, fmt: str = DEFAULT_FORMAT) -> None:
     """输出执行结果：格式与对齐交给 :func:`cli.render.render`。
 
-    ``fmt`` 是 ``"table"``（默认，给人看）或 ``"json"``（给脚本看），由
-    :func:`cli.render.output_options` 从命令行解析出来。
+    ``fmt`` 是 ``"table"``（默认，给人看）、``"json"``（美化过的 JSON，给脚本看）
+    或 ``"compact"``（不缩进的 JSON），由 :func:`cli.render.output_options` 从
+    命令行解析出来。
     """
     _logger.info("%s", render(result, fmt))
+
+
+# ---------------------------------------------------------------------------
+# phase 5 的旁支：进度条（多段回传的可视化，只在 stderr 是终端时画）
+# ---------------------------------------------------------------------------
+
+class _ProgressView:
+    """把中间帧画成 **stderr 上的一行**（``\\r`` 原地刷新，收尾清掉）。
+
+    三条规矩，都是为了不破坏"stdout 是结果"这条契约：
+
+    * 画在 **stderr**：``--json`` 的 stdout 插进管道 / 重定向到文件时不会被进度
+      帧污染（用户要看进度就是看终端，看结果才接管道）；
+    * **只在终端画**（``stderr.isatty()``）：非终端（管道 / 日志 / CI）一个字节
+      都不写 —— 没人会去解析"进度"，留一堆刷屏的 ``\\r`` 只会坏事；
+    * 收尾**擦掉**：命令跑完把这一行清空，最终结果才是最后留在屏幕上的东西。
+    """
+
+    def __init__(
+            self,
+            stream: Any = None,
+            *,
+            fallback_label: str = "",
+            enabled: bool | None = None,
+    ) -> None:
+        self._stream = sys.stderr if stream is None else stream
+        self._label = fallback_label
+        if enabled is None:
+            isatty = getattr(self._stream, "isatty", None)
+            enabled = bool(isatty()) if callable(isatty) else False
+        self._enabled = bool(enabled)
+        self._drawn_width = 0
+
+    @property
+    def enabled(self) -> bool:
+        """这个视图会不会真的写东西（非终端 → False）。"""
+        return self._enabled
+
+    def _columns(self) -> int:
+        try:
+            columns = shutil.get_terminal_size((80, 24)).columns
+        except Exception:                 # noqa: BLE001 - 拿不到就按 80 列
+            columns = 80
+        return max(20, columns - 1)       # 留一列防行尾自动换行
+
+    def show(self, payload: Any) -> None:
+        """收一条进度帧（``cli.remote.execute`` 的 ``on_progress`` 回调）。"""
+        if not self._enabled:
+            return
+        line = progress_line(
+            payload if isinstance(payload, dict) else {},
+            width=self._columns(), fallback_label=self._label,
+        )
+        width = display_width(line)
+        padding = " " * max(0, self._drawn_width - width)
+        self._stream.write("\r" + line + padding)
+        self._stream.flush()
+        self._drawn_width = max(width, self._drawn_width)
+
+    def clear(self) -> None:
+        """擦掉进度行（跑完 / 失败都要调：最后留在屏幕上的只能有结果或错误）。"""
+        if not self._enabled or not self._drawn_width:
+            return
+        self._stream.write("\r" + " " * self._drawn_width + "\r")
+        self._stream.flush()
+        self._drawn_width = 0
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +246,14 @@ def _run(argv: list[str]) -> ExitCode:
     # phase 4: 探活（失败就抛 NoInstance）——本地命令已在上面收尾，不需要实例
     _probe()
 
-    # phase 5: 远端执行（cli.remote：当前占位，接回命令面时只换它的 forward）
-    result = remote.execute(request)
+    # phase 5: 远端执行（cli.remote）+ 旁支：把服务端回来的进度帧画成
+    # stderr 上的进度条（终端才画；非终端自动静默 —— 见 _ProgressView）。
+    view = _ProgressView(fallback_label=str(request.get("cmd") or ""))
+    try:
+        result = remote.execute(request, on_progress=view.show)
+    finally:
+        # 成功 / 失败都要擦掉进度行：屏幕上最后留下的只能是结果或错误。
+        view.clear()
 
     # phase 6: 输出
     _emit(result, fmt)
@@ -195,14 +281,27 @@ def main(argv: list[str] | None = None) -> ExitCode:
         # 空调用 = 帮助：``python -m albuswall --cli`` 摘掉开关后就是空 argv，
         # 此时让用户拿到命令表，而不是去连一个可能不在的实例。
         tokens = ["help"]
-    _logger.debug("client requested: argv=%r", tokens)
+    # INFO 而不是 DEBUG：客户端 logger 在 phase 2 被设成 INFO（见
+    # ``log.cli.setup_cli_logging``），DEBUG 这一条**永远打不出来**。
+    # 而「用户到底敲了什么」是排查任何客户端问题的第一句话。
+    _logger.info("client requested: argv=%s", " ".join(tokens))
+    started = time.monotonic()
     try:
         return _run(tokens)
     except ArgvError as e:
-        _logger.error("bad arguments: %s", e)
+        # 客户端日志的格式是 ``%(message)s``（观感同 print）：一条错误就得说全
+        # 「哪条命令、错在哪、退出码」—— 以前只有一句裸文本。
+        _logger.error(
+            "command failed: argv=%s -> bad arguments: %s (exit=%d)",
+            " ".join(tokens), e, int(ExitCode.USAGE_ERROR),
+        )
         raise SystemExit(int(ExitCode.USAGE_ERROR)) from e
     except AppError as e:
-        _logger.error("%s", e)
+        _logger.error(
+            "command failed: argv=%s -> %s [code=%s exit=%s] in %.1f ms",
+            " ".join(tokens), e, getattr(e, "code", "-"),
+            getattr(e, "exit_code", "-"), (time.monotonic() - started) * 1000,
+        )
         raise SystemExit(int(e.exit_code)) from e
 
 

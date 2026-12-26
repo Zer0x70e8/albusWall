@@ -1,0 +1,605 @@
+/* ============================================================================
+ *  AlbusWall Web UI · Design system  (theme.css)
+ * ============================================================================
+ *  照搬 Qt 主题（resources/themes/default/main_window.qss）的取色表与尺寸阶梯。
+ *  这份文件只放**通用件**：
+ *
+ *    §0 设计令牌（颜色 / 尺寸 / 圆角）—— 唯一的取色表，别在别处再发明新灰阶
+ *    §1 基础（reset / 字体 / 背景 / 滚动条 / 焦点环）
+ *    §2 按钮家族（胶囊 / 玻璃圆钮 / 图标钮 / 文字钮）
+ *    §3 输入家族（输入框 / 复选框 / 单选框 / 下拉）
+ *    §4 表面（卡片 / 浮岛 / 弹出层 / 菜单 / 对话框 / chip / toast）
+ *
+ *  设计语言：Big Capsule（大胶囊）+ 磨砂深色玻璃 —— 可交互控件统一「胶囊 /
+ *  圆形」轮廓，圆角恒等于高度的一半；层次靠描边与提亮区分，不铺实色。
+ *
+ *  ── 颜色（与 QSS §0 的注释逐条对应）──────────────────────────────────────
+ *    文字       主 240@.92   强 #FFFFFF   次 200@.90   弱 178@.92   注 150@.92
+ *    玻璃底     22%  96,96,96,0.22        55%  96,96,96,0.55
+ *    深底       24,24,24,.55（卡片）      28,28,28,.97（菜单/对话框）
+ *    描边       亮 255,255,255,.18       暗 80,80,80,.70
+ *    强调       rgba(0,122,255,x)        危险 rgba(255,96,96,x)
+ *
+ *  ── 尺寸阶梯（Pill Scale）────────────────────────────────────────────────
+ *    XS   24px   圆角 12   ── 窗口动作按钮（macOS 红黄绿）
+ *    S    32px   圆角 16   ── 页面内按钮 / 折叠分组 / 双钮胶囊
+ *    M    26px   圆角 13   ── 表单内输入框与小按钮
+ *    L    48px   圆角 24   ── 标题栏工具按钮 / 浮动搜索栏 / 详情页玻璃圆钮
+ *    组件私有：关闭横条 36 / 设置搜索框 30
+ *    滚动条：宽 10，把手 8，圆角 4
+ * ============================================================================ */
+
+/* ============================================================================
+ *  §0  设计令牌
+ * ============================================================================ */
+:root {
+    color-scheme: dark;
+
+    --font: -apple-system, "Segoe UI", "Noto Sans CJK SC", "PingFang SC",
+            "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, "DejaVu Sans Mono", "SF Mono", Consolas, monospace;
+
+    /* ---- 文字阶梯 ---- */
+    --text: rgba(240, 240, 240, 0.92);
+    --text-strong: #FFFFFF;
+    --text-2: rgba(200, 200, 200, 0.90);
+    --text-3: rgba(178, 178, 178, 0.92);
+    --text-note: rgba(150, 150, 150, 0.92);
+    --text-disabled: rgba(160, 160, 160, 0.55);
+
+    /* ---- 玻璃 / 深底 ---- */
+    --glass-22: rgba(96, 96, 96, 0.22);
+    --glass-55: rgba(96, 96, 96, 0.55);
+    --glass-hover: rgba(128, 128, 128, 0.75);
+    --glass-pressed: rgba(72, 72, 72, 0.90);
+    --card: rgba(24, 24, 24, 0.55);
+    --island: rgba(28, 28, 28, 0.52);
+    --popup-bg: rgba(40, 40, 40, 0.97);
+    --dialog-bg: rgba(28, 28, 28, 0.97);
+    --overlay-bg: rgba(18, 18, 18, 0.38);
+
+    /* ---- 描边 ---- */
+    --line: rgba(255, 255, 255, 0.18);
+    --line-strong: rgba(255, 255, 255, 0.30);
+    --line-dim: rgba(255, 255, 255, 0.12);
+    --line-dark: rgba(80, 80, 80, 0.70);
+
+    /* ---- 语义色 ---- */
+    --accent: rgb(0, 122, 255);
+    --accent-55: rgba(0, 122, 255, 0.55);
+    --accent-65: rgba(0, 122, 255, 0.65);
+    --accent-75: rgba(0, 122, 255, 0.75);
+    --accent-85: rgba(0, 122, 255, 0.85);
+    --danger: rgb(255, 96, 96);
+    --danger-72: rgba(255, 96, 96, 0.72);
+    --danger-92: rgba(200, 64, 64, 0.92);
+    --danger-line: rgba(255, 120, 120, 0.90);
+    --favorite: rgba(255, 64, 129, 0.85);
+    --favorite-line: rgba(255, 120, 168, 0.95);
+    --warn: rgba(255, 205, 120, 0.95);
+
+    /* ---- 尺寸阶梯 ---- */
+    --pill-xs: 24px;
+    --pill-s: 32px;
+    --pill-m: 26px;
+    --pill-l: 48px;
+    --close-h: 36px;
+    --setting-search: 30px;
+
+    --shadow-pop: 0 16px 48px rgba(0, 0, 0, 0.55);
+    --blur: blur(22px) saturate(140%);
+}
+
+/* ============================================================================
+ *  §1  基础
+ * ============================================================================ */
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+}
+
+body {
+    font: 14px/1.5 var(--font);
+    color: var(--text);
+    background:
+        radial-gradient(1100px 760px at 12% 6%, #2a3648 0%, transparent 62%),
+        radial-gradient(900px 700px at 88% 94%, #3a2e46 0%, transparent 60%),
+        linear-gradient(160deg, #16181d 0%, #1e2128 48%, #14161a 100%);
+    background-attachment: fixed;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+}
+
+/* 与 Qt 的 QAbstractItemView 一致：列表 / 视图不画系统底色与边框。 */
+ul, ol { margin: 0; padding: 0; list-style: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+img { display: block; }
+
+::selection {
+    background: rgba(0, 122, 255, 0.55);
+    color: #FFFFFF;
+}
+
+.spacer { flex: 1 1 auto; }
+
+/* ---- 滚动条（QSS §1.2：细窄半透明，全应用统一）---------------------------- */
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.35);
+    border-radius: 4px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.60); background-clip: padding-box; }
+*::-webkit-scrollbar-thumb:active { background: rgba(0, 122, 255, 0.75); background-clip: padding-box; }
+*::-webkit-scrollbar-corner { background: transparent; }
+* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.35) transparent; }
+
+/* ---- 焦点环（QSS：outline none + 2px Apple Blue 描边）--------------------- */
+:focus { outline: none; }
+:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--accent-65);
+}
+
+/* ============================================================================
+ *  §2  按钮家族
+ * ============================================================================ */
+
+/* ---- 2.1 基线：S 号玻璃胶囊（32px / 圆角 16） ---------------------------- */
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: var(--pill-s);
+    padding: 0 16px;
+    border: 1px solid var(--line);
+    border-radius: 16px;              /* 32 / 2 */
+    background: var(--glass-55);
+    color: var(--text);
+    font-size: 1em;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.btn:hover {
+    background: var(--glass-hover);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.btn:active {
+    background: var(--glass-pressed);
+    border-color: var(--line-dim);
+}
+:is(.btn):focus-visible { box-shadow: 0 0 0 2px var(--accent-65); }
+.btn:disabled,
+.btn[disabled] {
+    background: rgba(60, 60, 60, 0.35);
+    border-color: rgba(255, 255, 255, 0.10);
+    color: var(--text-disabled);
+    cursor: default;
+}
+
+/* ---- 2.2 主操作：渐变玻璃胶囊（QSS §1.5.1 的 qlineargradient 渐层）------- */
+.btn.primary {
+    background: linear-gradient(
+        180deg,
+        rgba(96, 96, 96, 0.80) 0%,
+        rgba(128, 128, 128, 0.50) 80%,
+        rgba(196, 196, 196, 0.10) 100%
+    );
+    color: rgba(200, 200, 200, 0.85);
+}
+.btn.primary:hover {
+    background: linear-gradient(
+        180deg,
+        rgba(96, 96, 96, 0.85) 0%,
+        rgba(192, 192, 192, 0.55) 80%,
+        rgba(255, 255, 255, 0.14) 100%
+    );
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.btn.primary:active { background: var(--glass-pressed); border-color: var(--line-dim); }
+
+/* ---- 2.3 危险：悬停泛红（关闭横条 / 删除按钮同一套语义）------------------- */
+.btn.danger:hover {
+    background: var(--danger-72);
+    border-color: var(--danger-line);
+    color: var(--text-strong);
+}
+.btn.danger:active {
+    background: var(--danger-92);
+    border-color: rgba(180, 48, 48, 0.95);
+}
+
+/* ---- 2.4 图标钮：裸小按钮（搜索框清空 / 设置重读）------------------------- */
+.icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 14px;
+    background: rgba(96, 96, 96, 0.35);
+    color: rgba(230, 230, 230, 0.90);
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.icon-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: var(--text-strong);
+}
+.icon-btn:active {
+    background: var(--accent-55);
+    border-color: rgba(0, 122, 255, 0.80);
+}
+
+/* ---- 2.5 标题栏工具钮：L 号玻璃圆（48px / 圆角 24）----------------------- */
+.tool-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--pill-l);
+    height: var(--pill-l);
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 24px;
+    background: var(--glass-55);
+    color: var(--text);
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.tool-btn img,
+.tool-btn svg { width: 28px; height: 28px; }
+.tool-btn:hover {
+    background: var(--glass-hover);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.tool-btn:active { background: var(--glass-pressed); border-color: var(--line-dim); }
+.tool-btn.active {
+    background: var(--accent-75);
+    border-color: rgba(64, 156, 255, 0.90);
+    color: var(--text-strong);
+}
+
+/* ---- 2.6 详情页玻璃圆钮（L 号，语义着色见 QSS §4.2）---------------------- */
+.glass-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--pill-l);
+    height: var(--pill-l);
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 24px;
+    background: rgba(96, 96, 96, 0.55);
+    color: var(--text);
+    font-size: 0.86em;
+    cursor: pointer;
+    backdrop-filter: var(--blur);
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.glass-btn:hover {
+    background: var(--glass-hover);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+}
+.glass-btn:active { background: var(--glass-pressed); border-color: var(--line-dim); }
+.glass-btn:disabled { opacity: 0.35; cursor: default; }
+.glass-btn.danger:hover {
+    background: var(--danger-72);
+    border-color: var(--danger-line);
+    color: var(--text-strong);
+}
+.glass-btn.danger:active { background: var(--danger-92); }
+/* 收藏：选中即实心粉红（QSS #DetailFavouriteButton:checked） */
+.glass-btn.favorite.on {
+    background: var(--favorite);
+    border-color: var(--favorite-line);
+    color: var(--text-strong);
+}
+.glass-btn.favorite.on:hover { background: rgba(255, 96, 152, 0.92); }
+/* 信息 / 等：选中态走 Apple Blue */
+.glass-btn.on {
+    background: var(--accent-75);
+    border-color: rgba(64, 156, 255, 0.90);
+    color: var(--text-strong);
+}
+
+/* ============================================================================
+ *  §3  输入家族
+ * ============================================================================ */
+
+/* ---- 3.1 深色胶囊输入框（M 号 26px / 圆角 13）----------------------------
+ *  用 :where() 把「元素 + 属性」那一段的优先级压成 0：这是**兜底**样式，任何带类名
+ *  的输入框（.search-input / .settings-search / .switch）都该能整个覆盖它 ——
+ *  与 QSS 里「通用基线 + 具体家族覆盖」的写法同一个意图。
+ * -------------------------------------------------------------------------- */
+:where(.input, input[type="text"], input[type="number"], input[type="search"], select, textarea) {
+    min-height: var(--pill-m);
+    padding: 0 14px;
+    border: 1px solid var(--line-dark);
+    border-radius: 13px;
+    background: rgba(20, 20, 20, 0.75);
+    color: var(--text);
+    font-size: 1em;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+textarea {
+    padding: 8px 14px;
+    min-height: 96px;
+    line-height: 1.5;
+    border-radius: 13px;
+    resize: vertical;
+    font-family: var(--mono);
+    font-size: 0.86em;
+}
+:where(.input, input[type="text"], input[type="number"], input[type="search"], select, textarea):hover { border-color: rgba(160, 160, 160, 0.85); }
+:where(.input, input[type="text"], input[type="number"], input[type="search"], select, textarea):focus {
+    border-color: rgba(0, 122, 255, 0.85);
+    background: rgba(30, 30, 30, 0.78);
+    box-shadow: none;
+}
+:where(input, textarea)::placeholder { color: rgba(150, 150, 150, 0.85); }
+
+select {
+    appearance: none;
+    padding-right: 28px;
+    background-image:
+        linear-gradient(45deg, transparent 50%, rgba(200, 200, 200, 0.8) 50%),
+        linear-gradient(135deg, rgba(200, 200, 200, 0.8) 50%, transparent 50%);
+    background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    cursor: pointer;
+}
+select option,
+select optgroup {
+    background: rgba(40, 40, 40, 0.98);
+    color: var(--text);
+}
+
+/* ---- 3.2 复选框 / 单选框：胶囊指示器（QSS §1.7）-------------------------- */
+:where(input[type="checkbox"]:not(.switch), input[type="radio"]) {
+    appearance: none;
+    width: 18px;
+    height: 18px;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    background: rgba(20, 20, 20, 0.70);
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+    flex: 0 0 auto;
+}
+:where(input[type="checkbox"]:not(.switch)) { border-radius: 5px; position: relative; }
+:where(input[type="radio"]) { border-radius: 9px; position: relative; }
+:where(input[type="checkbox"]:not(.switch), input[type="radio"]):hover { border-color: rgba(0, 122, 255, 0.75); }
+:where(input[type="checkbox"]:not(.switch), input[type="radio"]):checked {
+    background: var(--accent-75);
+    border-color: rgba(64, 156, 255, 0.90);
+}
+:where(input[type="checkbox"]:not(.switch)):checked::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: center / 12px no-repeat
+        url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'><path d='M4 12.5 9.5 18 20 6.5'/></svg>");
+}
+:where(input[type="radio"]):checked::after {
+    content: "";
+    position: absolute;
+    inset: 4px;
+    border-radius: 50%;
+    background: #FFFFFF;
+}
+/* ---- 3.3 开关（布尔设置的勾选框形态：与 Qt 的两态「勾选」一致）----------- */
+input.switch {
+    position: relative;
+    appearance: none;
+    width: 44px;
+    height: 24px;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    background: rgba(20, 20, 20, 0.70);
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+    flex: 0 0 auto;
+}
+input.switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(200, 200, 200, 0.85);
+    transition: transform 0.14s ease, background-color 0.14s ease;
+}
+input.switch:checked {
+    background: var(--accent-75);
+    border-color: rgba(64, 156, 255, 0.90);
+}
+input.switch:checked::after {
+    transform: translateX(20px);
+    background: #FFFFFF;
+}
+
+/* ============================================================================
+ *  §4  表面
+ * ============================================================================ */
+
+/* ---- 4.1 卡片（键值区 / 缩略图条 / 标签列表，QSS §1.9）------------------- */
+.card {
+    background: var(--card);
+    border: 1px solid var(--line-dark);
+    border-radius: 12px;
+}
+
+/* ---- 4.2 浮岛卡片（相册 / 采集源 / 设置三页的表单与列表，QSS §1.13）------ */
+.island {
+    background: linear-gradient(
+        180deg,
+        rgba(110, 110, 110, 0.34) 0%,
+        rgba(78, 78, 78, 0.30) 60%,
+        rgba(60, 60, 60, 0.26) 100%
+    );
+    border: 1px solid var(--line-dark);
+    border-radius: 16px;
+    backdrop-filter: var(--blur);
+}
+
+/* ---- 4.3 弹出层（菜单 / 对话框 / 列表，QSS §1.1）------------------------- */
+.popup {
+    background: var(--popup-bg);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 10px;
+    padding: 6px;
+    color: var(--text);
+    box-shadow: var(--shadow-pop);
+    backdrop-filter: var(--blur);
+}
+
+.menu-item {
+    display: block;
+    width: 100%;
+    padding: 6px 24px 6px 12px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+}
+.menu-item:hover,
+.menu-item:focus-visible { background: var(--accent-55); color: var(--text-strong); }
+.menu-sep {
+    height: 1px;
+    margin: 4px 8px;
+    border: none;
+    background: rgba(255, 255, 255, 0.10);
+}
+
+.dialog-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(8, 8, 8, 0.55);
+    backdrop-filter: blur(4px);
+}
+/* ⚠️ 这一行不能少：浏览器默认的 `[hidden] { display: none }` 是**用户代理样式**，
+   作者样式里的 `display: flex` 一定压过它 —— 少了这行，`el.hidden = true` 写进去了
+   但视觉上纹丝不动（「点了 Close 没反应」），而且从页面一打开这层就盖在相册上。 */
+.dialog-backdrop[hidden] { display: none; }
+.dialog {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: min(420px, 80vw);
+    padding: 20px;
+    background: var(--dialog-bg);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 12px;
+    box-shadow: var(--shadow-pop);
+}
+.dialog-title { margin: 0; font-size: 1em; font-weight: 600; }
+.dialog-input { width: 100%; }
+.dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+/* ---- 4.4 Chip（胶囊标签列表，QSS §1.10）--------------------------------- */
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: var(--pill-s);
+    padding: 0 6px 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    background: rgba(96, 96, 96, 0.45);
+    color: var(--text);
+    font-size: 0.86em;
+    white-space: nowrap;
+}
+.chip:hover { background: var(--glass-hover); border-color: var(--line-strong); color: var(--text-strong); }
+/* 删除钮按手指来（22px 命中区）：手机上这是取消标签的唯一入口 */
+.chip .chip-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.06);
+    color: rgba(210, 210, 210, 0.90);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+.chip .chip-x:hover { background: rgba(255, 96, 96, 0.55); color: var(--text-strong); }
+
+/* ---- 4.5 Toast（QSS §2.7：深玻璃胶囊，唯一反馈通道）--------------------- */
+.toast {
+    position: fixed;
+    left: 50%;
+    bottom: 28px;
+    z-index: 70;
+    max-width: min(720px, calc(100vw - 64px));
+    padding: 6px 16px;
+    transform: translateX(-50%);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 12px;
+    background: rgba(28, 28, 28, 0.94);
+    color: rgba(245, 245, 245, 0.96);
+    box-shadow: var(--shadow-pop);
+    backdrop-filter: var(--blur);
+    font-size: 0.92em;
+    animation: toast-in 0.16s ease-out;
+}
+.toast.bad { border-color: var(--danger-line); color: rgba(255, 210, 210, 0.98); }
+@keyframes toast-in {
+    from { opacity: 0; transform: translate(-50%, 8px); }
+    to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+/* ---- 4.6 占位（没有缩略图 / 不支持的媒体）------------------------------- */
+.placeholder {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    height: 100%;
+    color: var(--text-note);
+    font-size: 0.78em;
+    text-align: center;
+    padding: 8px;
+}
+.placeholder img { width: 40px; height: 40px; opacity: 0.55; }

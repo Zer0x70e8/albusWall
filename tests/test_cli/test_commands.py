@@ -267,15 +267,16 @@ def test_execute_forwards_through_ipc(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def call(self, method, params, timeout=None):
-            calls.append((method, params))
-            return {"from": "instance", "method": method}
+        def call_raw(self, req, timeout=None, on_progress=None):
+            calls.append((req["method"], req["params"], req.get("stream")))
+            return {"from": "instance", "method": req["method"]}
 
     monkeypatch.setattr(forward, "IpcClient", FakeClient)
     request = parse_command_line("config list --x=1")
 
     assert forward.execute(request) == {"from": "instance", "method": "config"}
-    assert calls == [("config", {"args": ["list"], "kwargs": {"x": 1}})]
+    # 第三个元素是 ``stream``：新客户端一律要求多段回传（老实例忽略它）
+    assert calls == [("config", {"args": ["list"], "kwargs": {"x": 1}}, True)]
 
 
 def test_execute_translates_a_remote_error(monkeypatch):
@@ -294,7 +295,7 @@ def test_execute_translates_a_remote_error(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def call(self, method, params, timeout=None):
+        def call_raw(self, req, timeout=None, on_progress=None):
             raise IpcRemoteError(
                 "unknown setting", code="config_setting_unknown", exit_code=64,
             )

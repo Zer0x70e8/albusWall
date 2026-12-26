@@ -389,7 +389,7 @@ class ImportService(Described):
                 futures[fut] = cand
             except Exception:  # noqa: BLE001
                 _logger.exception("Failed to submit candidate %s", cand.uuid)
-                self._safe_mark_failed(cand.id, "submit_failed")
+                self._safe_mark_failed(cand.id, "submit_failed", cand.uuid)
                 totals["failed"] += 1
 
         if not futures:
@@ -434,7 +434,7 @@ class ImportService(Described):
                 _logger.error(
                     "Candidate %s timed out (>%.0fs)", cand.uuid, timeout)
                 fut.cancel()  # 尽力而为；进程池任务未必能真正中断
-                self._safe_mark_failed(cand.id, "timeout")
+                self._safe_mark_failed(cand.id, "timeout", cand.uuid)
                 totals["timeout"] += 1
 
     def _handle_result(
@@ -461,14 +461,14 @@ class ImportService(Described):
             # 保留兜底：wait 循环之外的路径（未来若有别的调用方）也会走这里。
             _logger.error("Candidate %s timed out", cand.uuid)
             fut.cancel()
-            self._safe_mark_failed(cand.id, "timeout")
+            self._safe_mark_failed(cand.id, "timeout", cand.uuid)
             totals["timeout"] += 1
             return
         except Exception:  # noqa: BLE001
             _logger.exception(
                 "Candidate %s raised an exception (worker_exception)", cand.uuid
             )
-            self._safe_mark_failed(cand.id, "worker_exception")
+            self._safe_mark_failed(cand.id, "worker_exception", cand.uuid)
             totals["failed"] += 1
             return
 
@@ -480,7 +480,7 @@ class ImportService(Described):
                 cand.uuid,
                 result,
             )
-            self._safe_mark_failed(cand.id, "bad_result")
+            self._safe_mark_failed(cand.id, "bad_result", cand.uuid)
             totals["failed"] += 1
             return
 
@@ -490,7 +490,7 @@ class ImportService(Described):
             return
 
         if result.status == "fail":
-            self._safe_mark_failed(cand.id, result.reason or "process_error")
+            self._safe_mark_failed(cand.id, result.reason or "process_error", cand.uuid)
             totals["failed"] += 1
             return
 
@@ -498,7 +498,7 @@ class ImportService(Described):
         if result.dto is None:
             # 契约要求 ok 必带 dto；防御性降级为失败，避免 finalize 里抛 TypeError。
             _logger.error("Candidate %s returned ok but without a dto", cand.uuid)
-            self._safe_mark_failed(cand.id, "no_payload")
+            self._safe_mark_failed(cand.id, "no_payload", cand.uuid)
             totals["failed"] += 1
             return
 
@@ -551,9 +551,14 @@ class ImportService(Described):
             return
 
         # FAILED：真失败（NOT NULL / CHECK / 临时 DB 错误）。
-        self._safe_mark_failed(cand.id, "insert_failed")
+        self._safe_mark_failed(cand.id, "insert_failed", cand.uuid)
         totals["failed"] += 1
-        _logger.error("Failed to insert asset: candidate %s", cand.uuid)
+        # 光有 uuid 不够：路径与源才是「这张图为什么进不来」的入口，
+        # 而真正的原因（异常）在仓储层那条 exception 里，这里把两者拼上。
+        _logger.error(
+            "insert asset failed: candidate=%s source=%s path=%s status=%s",
+            cand.uuid, cand.source_id, cand.path, result.status,
+        )
 
     def _mutate_asset(
             self,
@@ -661,20 +666,25 @@ class ImportService(Described):
                 kind, cand.uuid, detail,
             )
 
-    def _safe_mark_failed(self, candidate_id, reason: str) -> None:
+    def _safe_mark_failed(
+            self, candidate_id, reason: str, cand_uuid: str | None = None,
+    ) -> None:
         """把候选置为 FAILED；失败只记日志，不再向上抛。
 
         走 repo 的 ``mark_candidate_failed``（状态机已放行 ``PENDING → FAILED``
         与 ``PROCESSING → FAILED``；当前链路不 claim，候选是 PENDING，缺这条
         转移会让失败候选永远停在 pending、被下一轮反复捞出重试）。
 
-        ``reason`` 只落日志——本任务不新增 DB 列。
+        ``reason`` 只落日志——本任务不新增 DB 列。``cand_uuid`` 是给日志用的：
+        同一行里既有 DB 主键也有 uuid，不然「哪个候选」还得回库查一次。
         """
         try:
             self._candidates.mark_candidate_failed(candidate_id)
+            # 全链路其它行用 ``candidate.uuid``，这里以前只有整型 id —— 两套键
+            # 拼不起来，于是「哪个候选失败了」得回数据库查一次。
             _logger.warning(
-                "candidate %s failed (status=failed, reason=%s)",
-                candidate_id, reason,
+                "candidate failed: id=%s uuid=%s reason=%s",
+                candidate_id, cand_uuid or "-", reason,
             )
         except Exception:  # noqa: BLE001
             _logger.exception(

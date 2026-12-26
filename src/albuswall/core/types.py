@@ -32,7 +32,7 @@ Hooks = Union[SimpleHook, ErrorHook, LoopHook]
 HookNames = Literal[
     "boot", "init",
     "loop", "exit", "on_error", "on_fatal",
-    "select_config", "select_plugins", "select_loop",
+    "select_config", "select_plugins",
 ]
 
 
@@ -45,4 +45,3 @@ class HooksMap(TypedDict):
     on_fatal: list[ErrorHook]
     select_config: list
     select_plugins: list
-    select_loop: list

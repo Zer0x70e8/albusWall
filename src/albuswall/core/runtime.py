@@ -5,19 +5,18 @@ from __future__ import annotations
 
 import logging
 import threading
-import traceback
-from traceback import format_exception
 from typing import TYPE_CHECKING, Callable
 
 import albuswall
 from albuswall.utils.hooks import run_exception_hooks
 
-from .exit_codes import ExitCode
 from .application import Application, CoreApplication
+from .exit_codes import ExitCode
 from .registry import hooks_map
 
 if TYPE_CHECKING:
     from albuswall.log.handlers import MemoryCacheHandler
+
     from .main_loop import MainLoop
 
 logger = logging.getLogger(albuswall.__name__)
@@ -71,8 +70,13 @@ class Runtime:
                 hooks_map["on_error"], exc_type, exc_value, exc_traceback,
             )
             if not handled:
-                for line in format_exception(exc_type, exc_value, exc_traceback):
-                    logger.critical(line.rstrip())
+                # 一条记录 + exc_info，而不是把回溯拆成 N 条 critical：拆开之后
+                # MultilineFormatter 会给每一物理行都加一遍日志头，栈被撕成碎片。
+                logger.critical(
+                    "Unhandled exception in thread %r",
+                    getattr(args.thread, "name", "?"),
+                    exc_info=(exc_type, exc_value, exc_traceback),
+                )
         self._request_quit(ExitCode.ERROR)
 
     # ---------------- quit dispatch ----------------
@@ -139,18 +143,18 @@ class Runtime:
             self._close_handlers()
             logger.info("KeyboardInterrupt received, exiting.")
             return ExitCode.INTERRUPTED
-        except NotImplementedError:
+        except NotImplementedError as exc:
             self._close_handlers()
-            logger.error(traceback.format_exc())
-            logger.warning("Not supported by the current platform.")
+            logger.exception("main loop is not supported on this platform: %s", exc)
             return ExitCode.NOT_IMPLEMENTED
         except OSError:
             self._close_handlers()
             logger.exception("OS error")
             return ExitCode.OS_ERROR
-        except BaseException:
+        except BaseException as exc:
             self._close_handlers()
-            logger.critical(traceback.format_exc())
+            logger.critical("main loop crashed: %s: %s",
+                            type(exc).__name__, exc, exc_info=exc)
             return ExitCode.ERROR
 
     @staticmethod

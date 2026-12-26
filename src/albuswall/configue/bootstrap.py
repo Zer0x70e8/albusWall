@@ -14,17 +14,22 @@ Two layers live here:
   and the two base dirs;
 * :func:`state_namespace` owns the state namespace.
 
-**wiring** — what ``main.py`` calls, in two phases
+**wiring** — what ``entry/main.py`` calls, in two phases
 
 * :func:`registry_config` — phase 1: decide the environment (which directories,
   which file names), run the declarations, create the ``cache`` namespace, seed the
   two directories with the shipped defaults (never overwriting a file) and put the
   resulting :class:`ConfigSpec` in the container; the identity comes from
-  :data:`APP_NAME` / :data:`APP_AUTHOR`, i.e. ``albuswall.__about__``;
+  :data:`APP_NAME` / :data:`APP_AUTHOR`, i.e. ``albuswall.__about__``. Where this
+  run reads its config from comes from the container: ``"argv"`` holds the parsed
+  entry flags (``entry.bootstrap.setup_argv`` put it there) and supplies
+  ``config_file`` / ``path_overrides`` when the caller does not pass them;
 * :func:`setup_config` — phase 2: build the :class:`~.configue.Configue` facade over
   three namespaces (``default`` = main config, ``cache`` = cache metadata, ``state``
   = runtime state), load every explicitly registered file and put the facade in the
-  container under ``config`` / ``configue``.
+  container under ``config`` / ``configue``. It also closes the facade's own
+  lifecycle: the ``on_exit`` **flush** hook and the ``config`` slot resolution, so a
+  boot only has to call the two phases, not re-wire them.
 
 The container is used as a **duck-typed mapping** (``set`` / ``get`` /
 ``require``), so this package imports no application module at import time: a
@@ -75,6 +80,7 @@ from .types import _MISSING, _NOT_GIVEN, MAIN_FILE, ConfigFile, NodeKey
 
 if TYPE_CHECKING:                        # static view only; never executed
     from albuswall.core import Container
+    from albuswall.entry.argv import Startup
 
 __all__ = [
     "APP_AUTHOR",
@@ -103,6 +109,7 @@ __all__ = [
     "VIEWER_KEY_DEFAULTS",
     "VIEWER_SECTION",
     "declare_config",
+    "namespace_of",
     "registry_config",
     "setup_config",
     "state_namespace",
@@ -172,6 +179,7 @@ SHIPPED_ITEMS: tuple[tuple[NodeKey, str], ...] = (
     (("files", "library_deleted"), "library_deleted.svg"),
     (("files", "library_offline"), "library_offline.svg"),
     (("files", "library_hidden"), "library_hidden.svg"),
+    (("files", "library_duplicate"), "library_duplicate.svg"),
     # 没有预览时的占位图（视频 / 音频 / 文档 / 解不开的图片格式）。
     (("files", "unsupported_media_icon"), "unsupported_media_icon.svg"),
 )
@@ -870,6 +878,21 @@ class ConfigSpec:
     cache_dir: Path
 
 
+def _argv_of(container: Container) -> Startup | None:
+    """容器里的 ``"argv"``（入口那一层的解析结果）；没有 → ``None``。
+
+    :func:`registry_config` 的 ``config_file`` / ``path_overrides`` 缺省时从这里
+    读：「这次启动读哪份配置」是 ``entry.bootstrap.setup_argv`` 解析 argv 之后
+    写进容器的事实，配置层不重新解析命令行、也不认识它的语法 —— 它只认那个对象
+    上的两个字段（duck-typed）。容器可能是个只有 ``set`` 的最小假件（单测），
+    所以按「有没有 ``get``」来问，而不是假设类型。
+    """
+    getter = getattr(container, "get", None)
+    if getter is None:
+        return None
+    return getter("argv")
+
+
 def registry_config(
     container: Container,
     *,
@@ -921,8 +944,8 @@ def registry_config(
         namespace: main namespace; ``None`` → :data:`DefaultNamespace`.
         config_file_name: main config file key (``__about__``'s name by default).
         config_file: the main config file's **location** — a file path, relative
-            to the cwd or absolute. ``None`` → the key stays base-bound, i.e. read
-            from ``<config_dir>/<config_file_name>``. When given, the path's
+            to the cwd or absolute. ``None`` → the container's ``"argv"``, else the
+            key stays base-bound, i.e. read from ``<config_dir>/<config_file_name>``. When given, the path's
             directory also becomes the config directory (unless ``config_dir`` says
             otherwise), so the files next to it (``ui.ini``, ``log_config.ini`` via
             ``${path:config}``, the theme root) are resolved there too — the whole
@@ -939,7 +962,7 @@ def registry_config(
         path_overrides: per-directory overrides, ``{name: directory}`` over
             :data:`PATH_BUILDERS`' names (``config`` / ``data`` / ``cache`` /
             ``state`` / ``log`` / ``runtime`` / ``temp`` / ``preference``);
-            ``None`` → the platform directories. ``{"config": <dir>}`` is the same
+            ``None`` → the container's ``"argv"``, else the platform directories. ``{"config": <dir>}`` is the same
             statement as ``config_dir``.
 
     Returns:
@@ -947,6 +970,16 @@ def registry_config(
     """
     app_name = APP_NAME if app is None else app
     app_author = APP_AUTHOR if author is None else author
+
+    # 位置的两个来源：显式参数压过容器里那份 argv 解析结果（后者由
+    # ``entry.bootstrap.setup_argv`` 写进容器）。都没给 = 平台默认 + 不在文件里
+    # 钉位置。
+    where = _argv_of(container)
+    if where is not None:
+        if config_file is None:
+            config_file = where.config_file
+        if path_overrides is None:
+            path_overrides = where.paths or None
 
     overrides: dict[str, Path] = {
         name: Path(value).expanduser() for name, value in (path_overrides or {}).items()
@@ -1028,10 +1061,24 @@ def setup_config(container: Container) -> Configue:
        package re-reads the files in the plugin phase — would otherwise find the old
        lines still on disk and put them back;
     5. the facade goes into the container under ``config`` and ``configue`` — what
-       the ``config`` slot and every consumer read.
+       the ``config`` slot and every consumer read;
+    6. the facade's **lifecycle** closes here too, so the boot does not re-wire it:
+
+       * ``on_exit`` → :meth:`~.configue.Configue.flush`: write back only the rows
+         a caller changed (nobody changed anything → not one byte moves, ``load``
+         wrote a clean file);
+       * the ``config`` slot is resolved (:meth:`CoreApplication.resolve_slot
+         <albuswall.core.application.CoreApplication.resolve_slot>`): the facade is
+         already in the container, this runs the ``select_config`` hooks that can
+         still replace it.
+
+       Both need the **host** object, which lives in the container under ``"app"``
+       (``CoreApplication`` puts itself there). No ``app`` — a bare container in a
+       unit test — and they are simply not registered: the facade is still built,
+       loaded and handed over.
 
     Args:
-        container: duck-typed mapping (``set`` / ``require``).
+        container: duck-typed mapping (``set`` / ``require`` / ``get``).
 
     Returns:
         The :class:`~.configue.Configue` facade, also stored in the container.
@@ -1052,7 +1099,82 @@ def setup_config(container: Container) -> Configue:
 
     container.set(CONFIG_KEY, facade)
     container.set(CONFIGUE_KEY, facade)
+    _close_facade(container, facade)
     return facade
+
+
+def _close_facade(container: Container, facade: Configue) -> None:
+    """把门面的收尾挂上宿主：``on_exit`` 写回 + 解析 ``config`` 槽位。
+
+    两个动作的宿主对象就在容器的 ``"app"`` 项里（``CoreApplication`` 在构造时
+    写进去）：
+
+    * ``on_exit`` 是 ``Application`` 门面的 classmethod（挂钩子的唯一公开口，
+      写的是同一张进程级表），在**函数里**延迟 import —— 本包在 import 期不认
+      应用层的任何模块（见模块 docstring 的那条自足性承诺），而这一句要的正是
+      那个门面；
+    * ``resolve_slot("config")`` 用容器里那个宿主自己的方法，跑
+      ``select_config`` 钩子（宿主可以在这里换掉门面，所以必须在门面已经进容器
+      之后）。
+
+    容器里没有宿主（单测直接调 :func:`setup_config` 的那种）就两样都不挂：门面
+    照样造好、load 好、交给容器。
+    """
+    getter = getattr(container, "get", None)
+    app = getter("app") if getter is not None else None
+    if app is None:
+        return
+    from albuswall.core import Application
+
+    Application.on_exit(facade.flush)
+    app.resolve_slot("config")
+
+
+def namespace_of(
+    container: object,
+    *,
+    name: str = DEFAULT_NAMESPACE_NAME,
+) -> Namespace | None:
+    """容器里那个 ``Configue`` 门面的某个命名空间（默认 ``default``）；没有门面 → ``None``。
+
+    **这是「容器 → 命名空间」唯一的一份实现**：装配路径上读配置的每一处
+    （``cli.bootstrap`` 的两个开关、``plugin.conf`` 的 ``[plugin] main_loop``、
+    ``ui.bootstrap`` 的界面声明、以及任何插件）都走它，免得「门面没建好 / 没有
+    门面 / 命名空间不在里面」这三种边界各写一遍、各有一份不同的兜底。
+
+    门面取 :data:`CONFIGUE_KEY`（``setup_config`` 写进去的那个键）。两种「拿不到」
+    都返回 ``None``，由调用方决定什么意思：读开关的一方退回
+    :data:`~albuswall.configue.registry.DefaultNamespace`（配置项无值 → 按启用 /
+    默认处理），要「必须有个门面」的一方自己 ``require``。
+
+    Args:
+        container: duck-typed mapping（``get`` 就够；没有 ``get`` → ``None``）。
+        name: 命名空间名；默认 ``default``（主配置文件那个）。
+
+    Returns:
+        那个 :class:`~.models.Namespace`，或者 ``None``。
+    """
+    getter = getattr(container, "get", None)
+    facade = getter(CONFIGUE_KEY) if getter is not None else None
+    if facade is None:
+        return None
+
+    # 真门面（``Configue``）走 ``get_namespace``；只暴露 ``namespaces`` 的替身
+    # （单测里那两个假件）走映射 —— 两种都是「门面」这一层的合法形状。
+    get_namespace = getattr(facade, "get_namespace", None)
+    if callable(get_namespace):
+        try:
+            namespace: Namespace = get_namespace(name)
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "namespace_of: facade has no %r namespace", name, exc_info=True)
+            return None
+        return namespace
+    namespaces = getattr(facade, "namespaces", None)
+    if not isinstance(namespaces, Mapping):
+        return None
+    found = namespaces.get(name)
+    return found if isinstance(found, Namespace) else None
 
 
 def _flush_moved_rows(facade: Configue) -> None:

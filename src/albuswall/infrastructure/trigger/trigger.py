@@ -111,7 +111,9 @@ class TriggerFacadeService(Generic[K]):
     def stop(self) -> None:
         """Stop all underlying services. Idempotent."""
         if not self._started:
-            _logger.warning("Trigger facade service is not started")
+            # 幂等 stop() 的正常 no-op，不是异常情况：降 DEBUG，别在退出路径上
+            # 留下一串没人处理得了的 WARNING。
+            _logger.debug("trigger facade service is not started; stop() is a no-op")
             return
 
         _logger.info("Stopping trigger facade service...")
@@ -206,7 +208,12 @@ class TriggerFacadeService(Generic[K]):
             for key, cfg in configs.items()
             if cfg is not None and not cfg.is_void()
         }
-        _logger.debug("Indexed trigger configs:\n%s", pprint.pformat(indexed))
+        # 一行说清「索引了哪些键、几个」；``pprint.pformat`` 一个 N 键 dict 会铺成
+        # 4N+ 行，而 MultilineFormatter 给每一行都加一遍日志头（reload() 每次都调）。
+        _logger.debug(
+            "trigger configs indexed: n=%d keys=%s",
+            len(indexed), sorted(str(key) for key in indexed),
+        )
         return indexed
 
     def _filter_scheduler_configs(self) -> Dict[K, TriggerConfig]:

@@ -40,8 +40,11 @@ __all__ = [
     "IngestSourceCreate",
     "IngestSourceForm",
     "IngestSourceUpdate",
+    "dedupe_rules_from_text",
     "form_from_source",
     "import_rules_from_text",
+    "normalize_dedupe_rules",
+    "normalize_import_rules",
 ]
 
 
@@ -53,22 +56,24 @@ def _safe_call(fn: Any) -> Any:
         return None
 
 
-def _normalize_import_rules(value: Any) -> List[Dict[str, Any]]:
-    """把写路径的 ``import_rules`` 归一成 ``list[dict]``。
+def _normalize_rules(value: Any, field: str = "import_rules") -> List[Dict[str, Any]]:
+    """把写路径的规则列（``import_rules`` / ``dedupe_rules``）归一成 ``list[dict]``。
 
     写路径不静默降级（见 ``CONVENTIONS.md`` · 枚举容错）：给了非法形态就抛
     ``ValueError``，而不是把用户的规则悄悄丢掉。空 / ``None`` 视为
     "没有规则"（与 schema DEFAULT ``'[]'`` 一致）。
+
+    ``field`` 只进错误消息（两条规则列共用一份实现，报错要说是哪一列）。
     """
     if value is None:
         return []
     if not isinstance(value, (list, tuple)):
-        raise ValueError(f"import_rules must be a list, got {type(value).__name__}")
+        raise ValueError(f"{field} must be a list, got {type(value).__name__}")
     rules: List[Dict[str, Any]] = []
     for index, item in enumerate(value):
         if not isinstance(item, Mapping):
             raise ValueError(
-                f"import_rules[{index}] must be an object, "
+                f"{field}[{index}] must be an object, "
                 f"got {type(item).__name__}"
             )
         # 深拷贝：规则是嵌套结构（match / set / albums…），浅拷贝会让表单、
@@ -77,8 +82,36 @@ def _normalize_import_rules(value: Any) -> List[Dict[str, Any]]:
     return rules
 
 
+def _normalize_import_rules(value: Any) -> List[Dict[str, Any]]:
+    """``import_rules`` 那一列的归一化（``_normalize_rules`` 的具名入口）。"""
+    return _normalize_rules(value, "import_rules")
+
+
+def normalize_import_rules(value: Any) -> List[Dict[str, Any]]:
+    """**已解析的** ``import_rules`` 形态 → 规范化数组；非法形态抛 ``ValueError``。
+
+    ``import_rules_from_text`` 收的是用户手写的 JSON **文本**；本函数收的是
+    已经解好的 Python 对象（``list`` / ``tuple`` / ``None``）。两者是同一列
+    的两个入口，校验与错误消息完全一样（都走 ``_normalize_rules``）：
+
+    * ``cli.commands.source`` 的 ``--import_rules`` 需要它 —— 命令行取值先过
+      ``ast.literal_eval``，``'[{"tags": ["x"]}]'`` 到 handler 手里已经是一个
+      list，再按文本校验就只会得到"expected JSON text"这种无意义的拒绝；
+    * IPC / presenter 传数组时走的也是这条。
+
+    "文本还是对象"的判断由调用方（更知道输入从哪来）做，不在这里猜 ——
+    一个 ``str`` 在两条路上都可能出现，而口径不一样。
+    """
+    return _normalize_rules(value, "import_rules")
+
+
+def normalize_dedupe_rules(value: Any) -> List[Dict[str, Any]]:
+    """``dedupe_rules`` 那一列的对象入口（与 :func:`normalize_import_rules` 同源）。"""
+    return _normalize_rules(value, "dedupe_rules")
+
+
 def import_rules_from_text(text: str) -> List[Dict[str, Any]]:
-    """JSON **文本** → ``list[dict]``（CLI ``--import-rules`` / UI 编辑框的入口）。
+    """JSON **文本** → ``list[dict]``（CLI ``--import_rules`` / UI 编辑框的入口）。
 
     与 :func:`_normalize_import_rules` 的分工：那个收的是已经解析好的
     Python 对象（IPC / presenter 传数组），这个收的是用户手写的文本。
@@ -98,6 +131,26 @@ def import_rules_from_text(text: str) -> List[Dict[str, Any]]:
             f"(line {exc.lineno}, column {exc.colno})"
         ) from exc
     return _normalize_import_rules(parsed)
+
+
+def dedupe_rules_from_text(text: str) -> List[Dict[str, Any]]:
+    """JSON **文本** → ``list[dict]``（去重规则的文本入口）。
+
+    与 :func:`import_rules_from_text` 逐条同源：空文本 → ``[]``，非空但解析
+    不了 / 不是数组 / 元素不是对象 → ``ValueError``（消息可直接展示）。
+    唯一的差别是错误消息里写的是 ``dedupe rules``。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"dedupe rules are not valid JSON: {exc.msg} "
+            f"(line {exc.lineno}, column {exc.colno})"
+        ) from exc
+    return _normalize_rules(parsed, "dedupe_rules")
 
 
 # noinspection broad-exception
@@ -165,6 +218,10 @@ class IngestSourceCreate:
     #: 导入规则（JSON 数组，存储形态）。元素是 dict，语义见
     #: ``service/importer/rules.py`` 与建表脚本里的结构示例；空列表 = 不处理。
     import_rules: List[Dict[str, Any]] = field(default_factory=list)
+    #: 去重规则（JSON 数组，存储形态）。与 ``import_rules`` 同一套条件组；
+    #: 动作为「是否参与去重 + 重复 / 保留各打哪些标签」。语义见
+    #: ``service/dedupe/rules.py``；空列表 = 用默认口径去重。
+    dedupe_rules: List[Dict[str, Any]] = field(default_factory=list)
     subfolder_recursion: bool = False
     subfolder_recursion_depth: Optional[int] = None
     trigger_config: Optional[Dict[str, Any]] = None
@@ -182,6 +239,7 @@ class IngestSourceCreate:
         self.file_types = list(self.file_types or [])
         self.tags = list(self.tags or [])
         self.import_rules = _normalize_import_rules(self.import_rules)
+        self.dedupe_rules = _normalize_rules(self.dedupe_rules, "dedupe_rules")
         if self.trigger_config is not None:
             self.trigger_config = _normalize_trigger_dict(self.trigger_config)
 
@@ -215,6 +273,7 @@ class IngestSourceUpdate:
     file_types: PatchField[List[str]] = UNSET
     tags: PatchField[List[str]] = UNSET
     import_rules: PatchField[List[Dict[str, Any]]] = UNSET
+    dedupe_rules: PatchField[List[Dict[str, Any]]] = UNSET
     subfolder_recursion: PatchField[bool] = UNSET
     subfolder_recursion_depth: PatchField[int] = UNSET
     trigger_config: PatchField[Dict[str, Any]] = UNSET
@@ -239,6 +298,10 @@ class IngestSourceUpdate:
         if self.import_rules is not UNSET and self.import_rules is not None:
             self.import_rules = _normalize_import_rules(
                 cast(List[Dict[str, Any]], self.import_rules)
+            )
+        if self.dedupe_rules is not UNSET and self.dedupe_rules is not None:
+            self.dedupe_rules = _normalize_rules(
+                cast(List[Dict[str, Any]], self.dedupe_rules), "dedupe_rules"
             )
         if self.trigger_config is not UNSET and self.trigger_config is not None:
             self.trigger_config = _normalize_trigger_dict(self.trigger_config)
@@ -300,6 +363,10 @@ class IngestSourceForm:
     #: 导入规则（JSON 数组的 Python 形态）。编辑面是 JSON 文本，见
     #: 界面用下拉 / 输入逐条编辑；命令行用 :func:`import_rules_from_text`。
     import_rules: List[Dict[str, Any]] = field(default_factory=list)
+    #: 去重规则（JSON 数组的 Python 形态）。命令行 / Web 走
+    #: :func:`dedupe_rules_from_text`；Qt 详情页**暂不**编辑它（见
+    #: ``ui/presenter/source_form.py`` 的 ``form_to_update``）。
+    dedupe_rules: List[Dict[str, Any]] = field(default_factory=list)
     file_type_check: FileTypeCheckMode = FileTypeCheckMode.SUFFIX
     subfolder_recursion: bool = False
     subfolder_recursion_depth: Optional[int] = None
@@ -329,6 +396,7 @@ class IngestSourceForm:
         self.file_types = list(self.file_types or [])
         self.tags = list(self.tags or [])
         self.import_rules = _normalize_import_rules(self.import_rules)
+        self.dedupe_rules = _normalize_rules(self.dedupe_rules, "dedupe_rules")
 
         normalized = coerce_enum(
             self.update_mode,
@@ -445,6 +513,7 @@ def form_from_source(source: IngestSource) -> IngestSourceForm:
         source_path=source.source_path,
         file_types=list(source.file_types),
         import_rules=list(source.import_rules),
+        dedupe_rules=list(source.dedupe_rules),
         file_type_check=source.file_type_check,
         subfolder_recursion=source.subfolder_recursion,
         subfolder_recursion_depth=source.subfolder_recursion_depth,

@@ -7,6 +7,7 @@ Scheduler service: schedules timed demo using APScheduler based boot scheduled t
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timezone as _dt_timezone
 from typing import Callable, Dict, Mapping, Optional, TypeVar
 
@@ -269,11 +270,12 @@ class SchedulerService(TriggerHandler[K]):
             )
             return None
         interval_kwargs.setdefault("timezone", self._timezone)
+        # 与 CronTrigger 那条同理：打「每 30 分钟」而不是 kwargs 的键名。
+        scheduled = getattr(config, "scheduled", None)
         self.logger.debug(
-            "%r uses IntervalTrigger (timezone=%s, keys=%s)",
-            key,
-            self._timezone,
-            sorted(interval_kwargs.keys()),
+            "%r IntervalTrigger: every=%s seconds=%s tz=%s",
+            key, getattr(scheduled, "interval", None) or "-",
+            interval_kwargs.get("seconds"), self._timezone,
         )
         return IntervalTrigger(**interval_kwargs)
 
@@ -306,12 +308,16 @@ class SchedulerService(TriggerHandler[K]):
     # ------------------------------------------------------------------ #
     def _trigger_update(self, key: K) -> None:
         """Trigger callback that performs the actual update operation."""
-        self.logger.debug(
-            "Scheduled trigger fired; starting update for %r", key
-        )
+        # 「定时任务到底跑了没有」在默认级别必须看得见 —— INFO；后面跟一条带耗时
+        # 的 DEBUG，失败则 exception（带 key）。
+        self.logger.info("Scheduled trigger fired: key=%r", key)
+        started = time.monotonic()
         # noinspection PyBroadException
         try:
-            self.update_callback(key)
-            self.logger.debug("%r update completed", key)
+            result = self.update_callback(key)
+            self.logger.debug(
+                "Scheduled trigger done: key=%r elapsed=%.3fs result=%r",
+                key, time.monotonic() - started, result,
+            )
         except Exception as exc:
             self.logger.exception("Error updating %r: %s", key, exc)
